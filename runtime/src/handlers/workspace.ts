@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { constants, type BigIntStats } from "node:fs";
-import { lstat, open, opendir, realpath, rename, stat, unlink } from "node:fs/promises";
+import { link, lstat, open, opendir, realpath, rename, stat, unlink } from "node:fs/promises";
 import { basename, dirname, extname, isAbsolute, join, relative, sep } from "node:path";
 import { z } from "zod";
 import { RuntimeApplicationError } from "../protocol/errors.js";
@@ -17,7 +17,7 @@ const Location = Selected.extend({ path: z.string().max(1024).default("") });
 const Open = z.object({ path: z.string().min(1).max(4096) }).strict();
 type Workspace = { id: string; root: string; identity: BigIntStats };
 type Change = {
-  id: string; grantId: string; path: string; before: string; after: string;
+  id: string; grantId: string; path: string; before: string; after: string; operation: "edit" | "create";
   status: "pending" | "applying" | "applied" | "rejected" | "failed";
   decide: (approved: boolean) => void;
 };
@@ -173,28 +173,49 @@ export function createWorkspace() {
   }
   function changeState(conversationId: number) {
     const change = changes.get(conversationId);
-    return change ? { id: change.id, path: change.path, status: change.status } : null;
+    return change ? { id: change.id, path: change.path, status: change.status, operation: change.operation } : null;
   }
-  async function propose(conversationId: number, input: { grantId: string; path: string; oldText: string; newText: string }, signal: AbortSignal) {
+  async function creationTarget(workspace: Workspace, path: string, signal: AbortSignal) {
+    const segments = parts(path);
+    if (!segments.length || segments.some(part => /[<>"|?*]/.test(part) || /^(?:CON|PRN|AUX|NUL|COM[0-9¹²³]|LPT[0-9¹²³])(?:\.|$)/i.test(part))) fail("WORKSPACE_PATH_DENIED");
+    if (!previewable(segments.at(-1)!)) fail("WORKSPACE_FILE_UNSUPPORTED");
+    const parent = await resolve(workspace, segments.slice(0, -1).join("/"), signal);
+    if (!parent.info.isDirectory()) fail("WORKSPACE_NOT_DIRECTORY");
+    const target = join(parent.target, segments.at(-1)!);
+    try { await lstat(target); }
+    catch (cause) {
+      if (cause instanceof Error && "code" in cause && cause.code === "ENOENT") return { target, info: parent.info };
+      throw cause;
+    }
+    fail("WORKSPACE_FILE_EXISTS");
+  }
+  async function propose(conversationId: number, input: { grantId: string; path: string } & ({ oldText: string; newText: string } | { content: string }), signal: AbortSignal) {
     const grant = authorized(conversationId, input.grantId, signal);
     if (input.path.split("/").some(part => part.startsWith("."))) fail("WORKSPACE_PATH_DENIED");
     const previous = changes.get(conversationId);
     if (previous && (previous.status === "pending" || previous.status === "applying")) fail("WORKSPACE_CHANGE_BUSY");
-    const file = await readVerified({ workspaceId: grant.workspaceId, path: input.path }, signal);
-    authorized(conversationId, grant.id, signal);
-    const index = file.text.indexOf(input.oldText);
-    if (!input.oldText || index < 0 || file.text.indexOf(input.oldText, index + 1) >= 0) fail("WORKSPACE_EDIT_NOT_UNIQUE");
-    const after = file.text.slice(0, index) + input.newText + file.text.slice(index + input.oldText.length);
-    if (after === file.text) fail("WORKSPACE_EDIT_UNCHANGED");
-    if (Buffer.byteLength(after) > WORKSPACE_FILE_LIMIT || Buffer.from(after).toString("utf8") !== after || /[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(after)) fail("WORKSPACE_FILE_UNSUPPORTED");
     const workspace = current(grant.workspaceId, signal);
-    const original = await resolve(workspace, input.path, signal);
-    if (!unchanged(file.identity, original.info)) fail("WORKSPACE_FILE_CHANGED");
-    if (original.info.nlink !== 1n) fail("WORKSPACE_PATH_DENIED");
+    const creating = "content" in input;
+    let before = "", after: string, original: { target: string; info: BigIntStats };
+    if (creating) {
+      original = await creationTarget(workspace, input.path, signal);
+      after = input.content;
+    } else {
+      const file = await readVerified({ workspaceId: grant.workspaceId, path: input.path }, signal);
+      const index = file.text.indexOf(input.oldText);
+      if (!input.oldText || index < 0 || file.text.indexOf(input.oldText, index + 1) >= 0) fail("WORKSPACE_EDIT_NOT_UNIQUE");
+      before = file.text;
+      after = before.slice(0, index) + input.newText + before.slice(index + input.oldText.length);
+      if (after === before) fail("WORKSPACE_EDIT_UNCHANGED");
+      original = await resolve(workspace, input.path, signal);
+      if (!unchanged(file.identity, original.info)) fail("WORKSPACE_FILE_CHANGED");
+      if (original.info.nlink !== 1n) fail("WORKSPACE_PATH_DENIED");
+    }
+    if (Buffer.byteLength(after) > WORKSPACE_FILE_LIMIT || Buffer.from(after).toString("utf8") !== after || /[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(after)) fail("WORKSPACE_FILE_UNSUPPORTED");
     authorized(conversationId, grant.id, signal);
     let decide = (_approved: boolean) => {};
     const decision = new Promise<boolean>(resolve => { decide = resolve; });
-    const change: Change = { id: randomUUID(), grantId: grant.id, path: input.path, before: file.text, after, status: "pending", decide };
+    const change: Change = { id: randomUUID(), grantId: grant.id, path: input.path, before, after, operation: creating ? "create" : "edit", status: "pending", decide };
     changes.set(conversationId, change);
     const abort = () => decide(false);
     signal.addEventListener("abort", abort, { once: true });
@@ -204,26 +225,32 @@ export function createWorkspace() {
         signal.throwIfAborted();
         authorized(conversationId, grant.id, signal);
         change.status = "rejected";
-        return { changeId: change.id, path: input.path, status: change.status };
+        return { changeId: change.id, path: input.path, operation: change.operation, status: change.status };
       }
       change.status = "applying";
       authorized(conversationId, grant.id, signal);
-      const latest = await readVerified({ workspaceId: grant.workspaceId, path: input.path }, signal);
-      const checked = await resolve(workspace, input.path, signal);
-      if (latest.text !== change.before || !unchanged(original.info, checked.info) || !unchanged(latest.identity, checked.info) || checked.info.nlink !== 1n) fail("WORKSPACE_FILE_CHANGED");
+      const checked = creating ? await creationTarget(workspace, input.path, signal) : await resolve(workspace, input.path, signal);
+      if (creating) {
+        if (!same(original.info, checked.info)) fail("WORKSPACE_FILE_CHANGED");
+      } else {
+        const latest = await readVerified({ workspaceId: grant.workspaceId, path: input.path }, signal);
+        if (latest.text !== change.before || !unchanged(original.info, checked.info) || !unchanged(latest.identity, checked.info) || checked.info.nlink !== 1n) fail("WORKSPACE_FILE_CHANGED");
+      }
       const temporaryPath = join(dirname(checked.target), ".pi-studio-" + randomUUID() + ".tmp");
       const handle = await open(temporaryPath, "wx", 0o600);
       temporary = temporaryPath;
-      try { await handle.writeFile(change.after, "utf8"); await handle.chmod(Number(checked.info.mode & 0o777n)); await handle.sync(); }
+      try { await handle.writeFile(change.after, "utf8"); if (!creating) await handle.chmod(Number(checked.info.mode & 0o777n)); await handle.sync(); }
       finally { await handle.close(); }
-      const final = await resolve(workspace, input.path, signal);
-      if (!unchanged(checked.info, final.info) || final.info.nlink !== 1n) fail("WORKSPACE_FILE_CHANGED");
+      const final = creating ? await creationTarget(workspace, input.path, signal) : await resolve(workspace, input.path, signal);
+      if (creating ? !same(checked.info, final.info) : !unchanged(checked.info, final.info) || final.info.nlink !== 1n) fail("WORKSPACE_FILE_CHANGED");
       authorized(conversationId, grant.id, signal);
-      // The accepted replacement is the commit point; cancellation cannot undo a submitted rename.
-      await rename(temporary, final.target);
-      temporary = undefined;
+      // Hard-link publication refuses an occupied target atomically; rename is only for approved replacements.
+      if (creating) {
+        try { await link(temporary, final.target); }
+        catch (cause) { if (cause instanceof Error && "code" in cause && cause.code === "EEXIST") fail("WORKSPACE_FILE_EXISTS"); throw cause; }
+      } else { await rename(temporary, final.target); temporary = undefined; }
       change.status = "applied";
-      return { changeId: change.id, path: input.path, status: change.status };
+      return { changeId: change.id, path: input.path, operation: change.operation, status: change.status };
     } catch (cause) { change.status = "failed"; throw cause; }
     finally {
       signal.removeEventListener("abort", abort);

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 
-export type FileChange = { id: string; path: string; status: "pending" | "applying" | "applied" | "rejected" | "failed" };
+export type FileChange = { id: string; path: string; operation?: "edit" | "create"; status: "pending" | "applying" | "applied" | "rejected" | "failed" };
 type Preview = FileChange & { before: string; after: string };
 const labels = { pending: "待批准", applying: "写入中", applied: "已写入", rejected: "已拒绝", failed: "未完成，请检查文件与历史" };
 
@@ -65,16 +65,16 @@ export default function ConversationFileChange({ conversationId, change, locked,
     <span className="file-change-path" title={change.path}>{change.path}</span><span>{labels[change.status]}</span>
     <button ref={trigger} type="button" onClick={() => { dialog.current?.showModal(); if (!preview) void load(); }}>查看差异</button>
     <dialog ref={dialog} className="context-usage-dialog file-change-dialog" aria-label="审阅文件修改" onClose={() => trigger.current?.focus()}>
-      <header><strong>{change.path}</strong><button type="button" aria-label="关闭文件差异" onClick={() => dialog.current?.close()}>×</button></header>
+      <header><strong>{change.operation === "create" ? "新建 · " : ""}{change.path}</strong><button type="button" aria-label="关闭文件差异" onClick={() => dialog.current?.close()}>×</button></header>
       {loading && <p role="status">正在读取差异...</p>}
       {preview && <><Diff before={preview.before} after={preview.after} />
-        <details className="chat-notes"><summary>完整文件</summary><p>原内容</p><pre className="transcript-content">{preview.before}</pre><p>修改后</p><pre className="transcript-content">{preview.after}</pre></details></>}
+        <details className="chat-notes"><summary>完整文件</summary>{change.operation !== "create" && <><p>原内容</p><pre className="transcript-content">{preview.before}</pre></>}<p>{change.operation === "create" ? "新文件" : "修改后"}</p><pre className="transcript-content">{preview.after}</pre></details></>}
       <footer><span role="status">{labels[change.status]}</span><div className="provider-actions">
         {change.status === "pending" && <><button type="button" disabled={locked || acting} onClick={() => void decide(false)}>拒绝</button>
           <button type="button" className="primary" disabled={locked || acting || loading || !preview} onClick={() => void decide(true)}>批准并写入</button></>}
         {!preview && !loading && <button type="button" onClick={() => void load()}>刷新差异</button>}
       </div></footer>
-      <p className="context-basis muted">仅替换此文件。原内容已变化时拒绝写入；写入开始后停止或撤销可能无法撤回。</p>
+      <p className="context-basis muted">{change.operation === "create" ? "仅新建此文件，同名路径已存在时拒绝写入。" : "仅替换此文件，原内容已变化时拒绝写入。"}写入开始后停止或撤销可能无法撤回。</p>
       {error && <p className="error" role="alert">{error}</p>}
     </dialog>
   </div>;

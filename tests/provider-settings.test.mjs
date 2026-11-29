@@ -600,7 +600,7 @@ test("迟到授权和旧状态不能覆盖当前会话或已撤销权限，目�
   assert.equal(await trigger.evaluate(element => element === document.activeElement), true);
 }, true));
 
-test("文件修改先读取差异才可批准，丢失回复核对结果，深浅窄窗支持安全审阅", async () => fixture(async page => {
+test("文件修改与新建先读取完整差异才可批准，丢失回复核对结果，深浅窄窗支持审阅", async () => fixture(async page => {
   await page.getByLabel('消息内容').fill('保留待审阅草稿');
   await page.evaluate(() => {
     window.fixture.fileChanges[1] = { id: 'edit-one', path: 'docs/README.md', status: 'pending' };
@@ -637,6 +637,30 @@ test("文件修改先读取差异才可批准，丢失回复核对结果，深�
   await page.keyboard.press('Escape');
   assert.equal(await page.getByLabel('消息内容').inputValue(), '保留待审阅草稿');
   assert.equal((await page.locator('body').innerText()).includes('synthetic-file-private'), false);
+  await page.evaluate(() => {
+    window.fixture.fileChanges[1] = { id: 'create-one', path: 'docs/new.md', operation: 'create', status: 'pending' };
+    window.fixture.filePreviews['create-one'] = { before: '', after: '# 新建内容\n' };
+  });
+  await page.getByTitle('docs/new.md', { exact: true }).waitFor();
+  await page.getByRole('button', { name: '查看差异', exact: true }).click();
+  await dialog.getByText('新建 · docs/new.md', { exact: true }).waitFor();
+  await dialog.getByLabel('文件差异', { exact: true }).waitFor();
+  assert.match(await dialog.innerText(), /同名路径已存在时拒绝写入/);
+  assert.equal(await dialog.locator('.diff-removed').innerText(), '');
+  await dialog.getByText('完整文件', { exact: true }).click();
+  assert.equal(await dialog.locator('pre.transcript-content').count(), 1);
+  await approve.click();
+  await dialog.getByText('已写入', { exact: true }).waitFor();
+  await page.keyboard.press('Escape');
+  await page.evaluate(() => {
+    window.fixture.entries[1] = [
+      { id: 1, kind: 'pi.assistant', data: null, model: [{ role: 'assistant', content: [{ type: 'toolCall', name: 'workspace_propose_create', arguments: { path: 'docs/new.md', content: '# 新建内容\n' } }], stopReason: 'toolUse' }] },
+      { id: 2, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'workspace_propose_create', content: [{ type: 'text', text: JSON.stringify({ path: 'docs/new.md', operation: 'create', status: 'applied' }) }] }] },
+    ];
+  });
+  await page.getByRole('button', { name: '刷新历史', exact: true }).click();
+  await page.getByText('新建提案', { exact: true }).waitFor();
+  await page.getByText('docs/new.md：已批准并新建。', { exact: true }).waitFor();
 }, true));
 
 test("迟到差异和决定不串会话，旧轮询不恢复待批准，新提案不被旧操作锁住", async () => fixture(async page => {

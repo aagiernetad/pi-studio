@@ -110,7 +110,7 @@ async function fixture(context: TestContext) {
     enableThinking(text: string) { thinking = text; },
     finishThinking() { finishThinking(); },
     setScript(code: string, repeat = false, tool: "codemode" | "python" = "codemode") { script = code; repeatScript = repeat; scriptTool = tool; toolArguments = null; },
-    setTool(name: "workspace_list" | "workspace_read" | "workspace_propose_edit", args: Record<string, unknown>) { script = ""; repeatScript = false; scriptTool = name; toolArguments = args; },
+    setTool(name: "workspace_list" | "workspace_read" | "workspace_propose_edit" | "workspace_propose_create", args: Record<string, unknown>) { script = ""; repeatScript = false; scriptTool = name; toolArguments = args; },
     async pendingChange() {
       const deadline = Date.now() + 5000;
       while (true) {
@@ -453,6 +453,44 @@ test("native file edits await explicit review, bind the conversation and apply o
   assert.equal(await readFile(path, "utf8"), "后续外部修改", "duplicate approval cannot execute the edit again");
   const history = await f.request("conversation.entries", { conversationId: f.conversation.id, limit: 20 });
   assert.ok(history.success); assert.match(JSON.stringify(history.result), /pi.tool-result.*applied/);
+});
+
+test("native create proposals publish only after approval, never overwrite occupied paths and keep directory boundaries", { timeout: 20_000 }, async context => {
+  const f = await fixture(context);
+  const root = join(f.directory, "project"); await mkdir(root); await mkdir(join(root, "docs"));
+  const chosen = await f.request("workspace.open", { path: root }); assert.ok(chosen.success);
+  const allowed = await f.request("conversation.workspace.authorize", { conversationId: f.conversation.id, workspaceId: (chosen.result.workspace as { id: string }).id }); assert.ok(allowed.success);
+  const grantId = (allowed.result.grant as { id: string }).id;
+  async function start(path: string, content = "# 新文件\r\n内容😀\r\n") {
+    f.setTool("workspace_propose_create", { grantId, path, content });
+    const submitted = await f.request("conversation.chat.submit", f.input("新建文档")); assert.ok(submitted.success);
+    return submitted.result.submissionId;
+  }
+  const submitted = await start("docs/note.md");
+  const change = await f.pendingChange();
+  await assert.rejects(readFile(join(root, "docs", "note.md")), { code: "ENOENT" });
+  const preview = await f.request("conversation.workspace.change", { conversationId: f.conversation.id, changeId: change.id }); assert.ok(preview.success);
+  assert.equal(preview.result.operation, "create"); assert.equal(preview.result.before, "");
+  const decision = { conversationId: f.conversation.id, changeId: change.id, approved: true };
+  assert.ok((await f.request("conversation.workspace.decide", decision)).success);
+  await f.settled(submitted);
+  assert.equal(await readFile(join(root, "docs", "note.md"), "utf8"), preview.result.after);
+  assert.deepEqual(await readdir(join(root, "docs")), ["note.md"]);
+  assert.match(JSON.stringify(f.calls.at(-1)?.messages), /create.*applied/);
+  assert.ok((await f.request("conversation.workspace.decide", decision)).success);
+  const occupied = await start("docs/note.md", "must not overwrite"); await f.settled(occupied);
+  assert.match(JSON.stringify(f.calls.at(-1)?.messages), /WORKSPACE_FILE_EXISTS/);
+  const racing = await start("docs/racing.md"); const racedChange = await f.pendingChange();
+  await writeFile(join(root, "docs", "racing.md"), "external file");
+  await f.request("conversation.workspace.decide", { ...decision, changeId: racedChange.id }); await f.settled(racing);
+  assert.equal(await readFile(join(root, "docs", "racing.md"), "utf8"), "external file");
+  assert.match(JSON.stringify(f.calls.at(-1)?.messages), /WORKSPACE_FILE_EXISTS/);
+  for (const path of ["../outside.md", ".env.json", "CON.txt", "docs/NUL.md", "docs/bad?.md", "missing/new.md"]) {
+    await f.settled(await start(path));
+    assert.match(JSON.stringify(f.calls.at(-1)?.messages), /WORKSPACE_PATH_DENIED|WORKSPACE_EDIT_FAILED/);
+  }
+  await assert.rejects(readFile(join(f.directory, "outside.md")), { code: "ENOENT" });
+  assert.deepEqual((await readdir(root)).sort(), ["docs"]);
 });
 
 test("file proposals reject stale content and ambiguous edits; rejection, revocation, stop and restart never auto-approve", { timeout: 20_000 }, async context => {
