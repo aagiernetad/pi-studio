@@ -384,6 +384,27 @@ async fn provider_config_delete(
 }
 
 #[tauri::command]
+async fn conversation_workspace_authorize(
+    state: State<'_, RuntimeState>,
+    input: Value,
+) -> Result<Value, String> {
+    call_runtime(
+        state.client.clone(),
+        "conversation.workspace.authorize",
+        input,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn conversation_workspace_revoke(
+    state: State<'_, RuntimeState>,
+    input: Value,
+) -> Result<Value, String> {
+    call_runtime(state.client.clone(), "conversation.workspace.revoke", input).await
+}
+
+#[tauri::command]
 async fn conversation_chat_submit(
     state: State<'_, RuntimeState>,
     input: Value,
@@ -534,6 +555,8 @@ pub fn run() {
             provider_config_set,
             provider_config_delete,
             conversation_chat_submit,
+            conversation_workspace_authorize,
+            conversation_workspace_revoke,
             conversation_chat_resume,
             conversation_context_reset,
             conversation_chat_status,

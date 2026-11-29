@@ -16,6 +16,8 @@ import {
 import { configuredProvider, listProviderConfigs } from "./provider-config.js";
 import { installChatPolicy } from "./chat-policy.js";
 import { createSandbox } from "./sandbox.js";
+import { createWorkspace } from "../handlers/workspace.js";
+import { createWorkspaceTools } from "./workspace-tools.js";
 
 /**
  * Pi Durable 应用级宿主。
@@ -28,6 +30,8 @@ export class DurableHost {
     readonly harness: Harness,
     readonly models: ReturnType<typeof builtinModels>,
     readonly sandbox: ReturnType<typeof createSandbox>,
+    readonly workspace: ReturnType<typeof createWorkspace>,
+    readonly workspaceTools: ReturnType<typeof createWorkspaceTools>,
   ) {}
 
   static async open(dataDir: string, credentials?: CredentialStore): Promise<DurableHost> {
@@ -51,8 +55,11 @@ export class DurableHost {
     const models = builtinModels({ credentials });
     installChatPolicy(models);
     const sandbox = createSandbox();
+    const workspace = createWorkspace();
+    const workspaceTools = createWorkspaceTools(workspace);
     const registry = createRegistry();
     registry.install(sandbox.extension);
+    registry.install(workspaceTools);
 
     const harness = await Harness.open(
       storage,
@@ -83,7 +90,7 @@ export class DurableHost {
     // 恢复持久化任务
     harness.resume();
 
-    return new DurableHost(harness, models, sandbox);
+    return new DurableHost(harness, models, sandbox, workspace, workspaceTools);
   }
 
   // 获取内部 Root Conversation

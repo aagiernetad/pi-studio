@@ -48,7 +48,7 @@ async function main(): Promise<void> {
     // 正式 Conversation IPC
     registerConversationHandlers(registry, durableHost);
     registerChatHandlers(registry, durableHost);
-    registerWorkspaceHandlers(registry);
+    registerWorkspaceHandlers(registry, durableHost.workspace);
 
     const dispatcher = new RuntimeRequestDispatcher(registry);
 

@@ -34,11 +34,13 @@ async function fixture(run, withChat = false) {
             state.chooseArgs ??= []; state.chooseArgs.push(structuredClone(args));
             if (state.cancelWorkspace) return { cancelled: true };
             state.workspace = state.nextWorkspace ?? { id: 'workspace-one', name: '示例项目' };
+            state.directoryGrants = {};
             if (state.loseWorkspaceChoice) { state.loseWorkspaceChoice = false; throw 'IPC_TIMEOUT: synthetic-workspace-private'; }
             return { workspace: structuredClone(state.workspace) };
           }
           if (command === "workspace_close") {
             state.workspace = null;
+            state.directoryGrants = {};
             if (state.loseWorkspaceClose) { state.loseWorkspaceClose = false; throw 'IPC_TIMEOUT: synthetic-close-private'; }
             return { closed: true };
           }
@@ -127,9 +129,25 @@ async function fixture(run, withChat = false) {
             return { items: [...(state.entries[args.conversationId] ?? [])], nextCursor: state.paginated ? { before: 1 } : null };
           }
           if (command === "conversation_chat_status") {
-            const result = structuredClone(chatStatus(args.conversationId));
+            const result = structuredClone({ ...chatStatus(args.conversationId), workspace: state.workspace ?? null,
+              workspaceGrant: state.directoryGrants?.[args.conversationId] ?? null });
             if (state.holdStatus === args.conversationId) await new Promise(resolve => { state.releaseStatus = resolve; });
             return result;
+          }
+          if (command === "conversation_workspace_authorize") {
+            state.directoryGrantArgs ??= []; state.directoryGrantArgs.push(structuredClone(args.input));
+            if (chatStatus(args.input.conversationId).running) throw 'CONVERSATION_BUSY: synthetic-busy';
+            state.directoryGrants ??= {};
+            const grant = state.directoryGrants[args.input.conversationId] ??= { id: 'grant-' + args.input.conversationId,
+              workspaceId: args.input.workspaceId, name: state.workspace.name };
+            if (state.holdDirectoryGrantReply) await new Promise(resolve => { state.releaseDirectoryGrant = resolve; });
+            return { grant: structuredClone(grant) };
+          }
+          if (command === "conversation_workspace_revoke") {
+            state.directoryRevokeArgs ??= []; state.directoryRevokeArgs.push(structuredClone(args.input));
+            delete state.directoryGrants[args.input.conversationId];
+            if (state.loseDirectoryRevokeReply) { state.loseDirectoryRevokeReply = false; throw 'IPC_TIMEOUT: synthetic-directory-private'; }
+            return { revoked: true };
           }
           if (command === "conversation_chat_submit") {
             const input = args.input;
@@ -488,7 +506,78 @@ test("沙箱开关按会话恢复，未知提交重试保留原权限，代码�
   assert.equal(await page.locator('.transcript-list img').count(), 0);
   assert.equal((await page.locator('.transcript-list').innerText()).includes('diagnostics'), false);
   await page.evaluate(() => Object.assign(window.fixture.statuses[1], { running: false, failureReason: 'turn_limit' }));
-  await chat.getByText('已达到本轮计算上限，可发送新消息继续。', { exact: true }).waitFor();
+  await chat.getByText('已达到本轮工具调用上限，可发送新消息继续。', { exact: true }).waitFor();
+}, true));
+
+test("目录授权只影响当前会话，生成期间可以撤销，文件结果只显示文本", async () => fixture(async page => {
+  const trigger = page.getByRole('button', { name: '会话目录权限', exact: true });
+  await page.getByLabel('消息内容').fill('保留目录分析草稿');
+  await trigger.click();
+  const dialog = page.getByRole('dialog', { name: '会话目录权限', exact: true });
+  assert.equal(await dialog.getByRole('button', { name: '授权只读访问', exact: true }).isDisabled(), true);
+  await dialog.getByRole('button', { name: '选择目录', exact: true }).click();
+  await dialog.getByText('示例项目', { exact: true }).waitFor();
+  assert.match(await dialog.innerText(), /发送给模型服务商/);
+  await dialog.getByRole('button', { name: '授权只读访问', exact: true }).click();
+  await dialog.getByRole('button', { name: '撤销授权', exact: true }).waitFor();
+  assert.deepEqual(await page.evaluate(() => window.fixture.chooseArgs[0]), {});
+  await dialog.getByRole('button', { name: '关闭目录权限', exact: true }).click();
+  assert.equal(await page.getByLabel('消息内容').inputValue(), '保留目录分析草稿');
+  await page.getByRole('button', { name: /会话乙/ }).click();
+  assert.equal(await trigger.innerText(), '目录');
+  await page.getByRole('button', { name: /会话甲/ }).click();
+  await page.getByText('目录已授权', { exact: true }).waitFor();
+  await page.evaluate(() => {
+    window.fixture.entries[1] = [
+      { id: 1, kind: 'pi.assistant', data: null, model: [{ role: 'assistant', content: [{ type: 'toolCall', name: 'workspace_read', arguments: { path: 'README.md' } }], stopReason: 'toolUse' }] },
+      { id: 2, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'workspace_read', content: [{ type: 'text', text: JSON.stringify({ path: 'README.md', text: '<img src=x>授权内容', nextOffset: 2000, totalCharacters: 3000 }) }] }] },
+    ];
+    Object.assign(window.fixture.statuses[1], { running: true, phase: 'reading' });
+    window.fixture.loseDirectoryRevokeReply = true;
+  });
+  await page.getByRole('button', { name: '刷新历史', exact: true }).click();
+  await page.getByText('正在读取文件...', { exact: true }).waitFor();
+  const result = page.locator('article').filter({ hasText: '文件结果' }).locator('pre.transcript-content');
+  assert.match(await result.innerText(), /<img src=x>授权内容\n（部分内容）/);
+  assert.equal(await page.locator('.transcript-list img').count(), 0);
+  await trigger.click();
+  assert.equal(await dialog.getByRole('button', { name: '切换目录', exact: true }).isDisabled(), true);
+  await dialog.getByRole('button', { name: '撤销授权', exact: true }).click();
+  await dialog.getByRole('button', { name: '授权只读访问', exact: true }).waitFor();
+  assert.equal(await dialog.getByRole('alert').count(), 0);
+  assert.equal((await page.locator('body').innerText()).includes('synthetic-directory-private'), false);
+}, true));
+
+test("迟到授权和旧状态不能覆盖当前会话或已撤销权限，目录弹窗支持窄窗", async () => fixture(async page => {
+  await page.evaluate(() => { window.fixture.workspace = { id: 'root-one', name: '项目目录' }; window.fixture.holdDirectoryGrantReply = true; });
+  const trigger = page.getByRole('button', { name: '会话目录权限', exact: true });
+  const dialog = page.getByRole('dialog', { name: '会话目录权限', exact: true });
+  await trigger.click();
+  await dialog.getByText('项目目录', { exact: true }).waitFor();
+  await dialog.getByRole('button', { name: '授权只读访问', exact: true }).click();
+  await page.waitForFunction(() => typeof window.fixture.releaseDirectoryGrant === 'function');
+  await dialog.getByRole('button', { name: '关闭目录权限', exact: true }).click();
+  await page.getByRole('button', { name: /会话乙/ }).click();
+  await page.getByLabel('消息内容').fill('乙草稿');
+  await page.evaluate(() => { window.fixture.holdDirectoryGrantReply = false; window.fixture.releaseDirectoryGrant(); });
+  assert.equal(await trigger.innerText(), '目录');
+  assert.equal(await page.getByLabel('消息内容').inputValue(), '乙草稿');
+  await page.getByRole('button', { name: /会话甲/ }).click();
+  await page.getByText('目录已授权', { exact: true }).waitFor();
+  await page.evaluate(() => { window.fixture.holdStatus = 1; });
+  await page.waitForFunction(() => typeof window.fixture.releaseStatus === 'function');
+  await trigger.click();
+  await dialog.getByRole('button', { name: '撤销授权', exact: true }).click();
+  await page.evaluate(async () => { window.fixture.holdStatus = null; window.fixture.releaseStatus(); await new Promise(requestAnimationFrame); await new Promise(requestAnimationFrame); });
+  await dialog.getByRole('button', { name: '授权只读访问', exact: true }).waitFor();
+  for (const theme of ['light', 'dark']) {
+    await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, theme);
+    await page.setViewportSize({ width: 390, height: 844 });
+    const box = await dialog.boundingBox();
+    assert.ok(box.x >= 0 && box.x + box.width <= 390 && box.y >= 0 && box.y + box.height <= 844);
+  }
+  await page.keyboard.press('Escape');
+  assert.equal(await trigger.evaluate(element => element === document.activeElement), true);
 }, true));
 
 test("切换会话不终止原生成，迟到状态不覆盖当前会话，返回后可停止", async () => fixture(async (page) => {

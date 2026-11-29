@@ -27,6 +27,7 @@ pnpm tauri dev
 - 勾选“沙箱计算”，助手可运行 Python 或 JavaScript，查看折叠代码和计算结果；计算与数据分析优先使用 Python。每次执行限时 3 秒，Python WASM 内存 256 MiB、JavaScript 内存 32 MiB，每次发送最多三轮模型请求。脚本无法访问本机文件、终端、网络或服务商凭据，普通聊天默认关闭此工具。
 - Python 使用随依赖提供的 CPython 3.11.3 / WASI，支持 math、statistics、csv、json 等标准库；每次执行独立，使用 print 返回结果。不需要系统 Python 或 Docker；当前不包含 NumPy / pandas，也不开放安装包和文件写入。
 - “工作区”通过系统对话框选择目录，支持目录浏览、筛选和只读文件预览。当前限 UTF-8 文本 / 代码、单文件 64 KiB、每目录最多 200 项；预览内容不会自动发送给模型，重启需重新选择目录。
+- 输入区“目录”可为当前会话单独授权只读访问。助手随后可按需浏览目录、分页读取非隐藏文本，内容会进入对话并发送给模型服务商。生成中也可撤销；切换 / 关闭工作目录、重启均清除授权，分支会话需要重新授权。撤销不删除已有历史内容。
 - “大纲”搜索当前已加载问题，沿分页加载更早问题；Alt + ↑ / ↓ 可跳转问题，输入时不接管快捷键。
 - 草稿只在本次打开期间保留。生成中退出后，未完成请求可能在重启恢复并再次调用模型；需要结束时先停止生成。
 
@@ -45,4 +46,4 @@ pnpm run ui:test
 
 React → Tauri Rust commands/events → JSONL IPC V1 → Node Runtime → Pi Durable / SQLite。Node 是 Durable Storage 的唯一所有者，Pi Durable 负责执行、调度、Checkpoint 与恢复。服务商和 Harness 共享一套 Models。
 
-当前支持文本聊天与隔离 Python / JavaScript 计算，尚不向 Agent 开放文件或终端工具，也未实现 Router / Worker 自主工作流。计算沙箱不等于本机 Shell 的操作系统隔离，未来文件写入和命令执行仍需独立授权与隔离。架构边界见 [ADR-0001](docs/architecture/0001-runtime-boundaries.md)，逐步实现与验证记录见 docs/development。
+当前支持文本聊天、隔离 Python / JavaScript 计算和显式授权的目录只读工具，尚未开放文件写入、终端或 Router / Worker 自主工作流。目录工具复用 Node 路径边界校验，不向计算沙箱挂载本机文件，也不是针对恶意本地进程的操作系统隔离。未来文件写入和命令执行仍需独立授权与隔离。架构边界见 [ADR-0001](docs/architecture/0001-runtime-boundaries.md)，逐步实现与验证记录见 docs/development。

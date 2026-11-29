@@ -17,6 +17,8 @@ const SubmitParams = ConversationParams.extend({
 });
 const ResumeParams = ConversationParams.extend({ requestId: z.uuid() });
 const ResetParams = ConversationParams.extend({ requestId: z.uuid() });
+const AuthorizeParams = ConversationParams.extend({ workspaceId: z.uuid() });
+const RevokeParams = ConversationParams.extend({ grantId: z.uuid() });
 const resumableReasons = new Set(["aborted", "model_error", "interrupted", "restart_limit", "no_model"]);
 
 export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: DurableHost): void {
@@ -41,6 +43,22 @@ export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: Dur
     if (!auth) throw new RuntimeApplicationError("PROVIDER_NOT_CONFIGURED", "Provider authentication is not configured.");
     if (auth.type !== "api_key") throw new RuntimeApplicationError("CHAT_UNSUPPORTED", "Chat currently requires API key authentication.");
   }
+  registry.register("conversation.workspace.authorize", async (request, context) => {
+    const input = params(AuthorizeParams, request.params);
+    const conversation = await visible(input.conversationId);
+    const live = await host.harness.snapshot(LiveDoc, conversation.id, BACKGROUND_CONTEXT);
+    if (live?.run) throw new RuntimeApplicationError("CONVERSATION_BUSY", "Wait or stop before granting directory access.");
+    const grant = host.workspace.authorize(conversation.id, input.workspaceId, context.signal);
+    context.emit("conversation.workspace.changed", { conversationId: conversation.id });
+    return { grant };
+  });
+  registry.register("conversation.workspace.revoke", async (request, context) => {
+    const input = params(RevokeParams, request.params);
+    const conversation = await visible(input.conversationId);
+    const result = host.workspace.revoke(conversation.id, input.grantId, context.signal);
+    context.emit("conversation.workspace.changed", { conversationId: conversation.id });
+    return result;
+  });
   registry.register("conversation.chat.submit", async (request, context) => {
     const input = params(SubmitParams, request.params);
     const conversation = await visible(input.conversationId);
@@ -76,14 +94,16 @@ export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: Dur
         if (concurrent) return concurrent.id;
         // 凭据读取期间目录可能已刷新；按提交落盘时的能力再次校验。
         checkThinkingLevel();
+        const grant = host.workspace.authorization(conversation.id);
+        const extensions = [...(input.sandbox ? [host.sandbox.extension] : []), ...(grant ? [host.workspaceTools] : [])];
+        const tools = extensions.flatMap(extension => extension.tools ?? []);
         const id = await conversation.submit(tx, {
           type: "input", requestId: input.requestId, content: input.content, whenBusy: "reject",
-          entry: { kind: "studio.chat-input", data: { providerId: input.providerId, modelId: input.modelId, thinkingLevel: input.thinkingLevel, sandbox: input.sandbox } },
+          entry: { kind: "studio.chat-input", data: { providerId: input.providerId, modelId: input.modelId, thinkingLevel: input.thinkingLevel, sandbox: input.sandbox, workspaceGrantId: grant?.id ?? null } },
         });
         await configure(tx, conversation.id, {
           model: { provider: input.providerId, modelId: input.modelId },
-          tools: input.sandbox ? host.sandbox.extension.tools : [], extensions: input.sandbox ? [host.sandbox.extension] : [],
-          modelTools: input.sandbox ? host.sandbox.extension.tools : [], thinkingLevel: input.thinkingLevel, maxTurns: input.sandbox ? 3 : 1,
+          tools, extensions, modelTools: tools, thinkingLevel: input.thinkingLevel, maxTurns: tools.length ? 3 : 1,
         });
         return id;
       }, BACKGROUND_CONTEXT);
@@ -184,17 +204,20 @@ export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: Dur
       const live = await tx.doc(LiveDoc, conversation.id);
       const content = live.run ? live.generation?.message?.content ?? [] : [];
       const thinking = content.flatMap(item => item.type === "thinking" && !item.redacted ? [item.thinking] : []).join("\n");
-      let phase: "waiting" | "thinking" | "responding" | "computing" | null = live.run ? "waiting" : null;
+      let phase: "waiting" | "thinking" | "responding" | "computing" | "reading" | null = live.run ? "waiting" : null;
       for (const item of content) {
         if (item.type === "thinking" && (item.thinking || item.redacted)) phase = "thinking";
         if (item.type === "text" && item.text) phase = "responding";
       }
-      if (live.run && live.tools?.some(tool => tool.status !== "done")) phase = "computing";
+      const pendingTool = live.tools?.find(tool => tool.status !== "done");
+      if (live.run && pendingTool) phase = pendingTool.name.startsWith("workspace_") ? "reading" : "computing";
       return {
         conversationId, running: Boolean(live.run), latestEntryId: latest ?? null,
         model: agent.model ? { providerId: agent.model.provider, modelId: agent.model.modelId } : null,
         thinkingLevel: agent.thinkingLevel ?? "off",
         sandbox: Array.isArray(agent.extensions) && agent.extensions.includes("codemode"),
+        workspace: host.workspace.state().workspace,
+        workspaceGrant: host.workspace.authorization(conversation.id),
         failureReason: contextReset ? null : live.runFailure?.reason ?? null,
         canResume: !contextReset && !live.run && Boolean(live.runFailure && resumableReasons.has(live.runFailure.reason)),
         contextReset,

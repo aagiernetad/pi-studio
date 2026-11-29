@@ -482,6 +482,59 @@ mod tests {
             .unwrap();
         assert!(!denied.success);
         assert_eq!(denied.error.unwrap().code, "WORKSPACE_PATH_DENIED");
+        let created = client
+            .request(
+                "conversation.create",
+                json!({ "requestId": "6d587e55-0eb9-408c-a9f2-b86ec5108d67" }),
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+        assert!(created.success);
+        let conversation_id = created.result.unwrap()["conversation"]["id"]
+            .as_u64()
+            .unwrap();
+        let granted = client
+            .request(
+                "conversation.workspace.authorize",
+                json!({ "conversationId": conversation_id, "workspaceId": id }),
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+        assert!(granted.success);
+        let grant = granted.result.unwrap()["grant"].clone();
+        assert_eq!(grant["workspaceId"], id);
+        assert!(grant.get("root").is_none());
+        let snapshot = client
+            .request(
+                "conversation.chat.status",
+                json!({ "conversationId": conversation_id }),
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+        assert!(snapshot.success);
+        assert_eq!(snapshot.result.unwrap()["workspaceGrant"], grant);
+        let revoked = client
+            .request(
+                "conversation.workspace.revoke",
+                json!({ "conversationId": conversation_id, "grantId": grant["id"] }),
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+        assert!(revoked.success);
+        let snapshot = client
+            .request(
+                "conversation.chat.status",
+                json!({ "conversationId": conversation_id }),
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+        assert!(snapshot.success);
+        assert!(snapshot.result.unwrap()["workspaceGrant"].is_null());
         let closed = client
             .request(
                 "workspace.close",

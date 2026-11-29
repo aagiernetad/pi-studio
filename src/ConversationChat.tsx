@@ -1,6 +1,7 @@
 import StudioIcon from "./StudioIcon";
 import ConversationModelPicker from "./ConversationModelPicker";
 import ConversationContextUsage from "./ConversationContextUsage";
+import ConversationDirectory, { type DirectoryState } from "./ConversationDirectory";
 import ThinkingBlock from "./ThinkingBlock";
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -15,7 +16,9 @@ type Status = {
   contextReset: boolean;
   thinkingLevel?: ThinkingLevel;
   sandbox?: boolean;
-  phase?: "waiting" | "thinking" | "responding" | "computing" | null;
+  phase?: "waiting" | "thinking" | "responding" | "computing" | "reading" | null;
+  workspace?: DirectoryState["workspace"];
+  workspaceGrant?: DirectoryState["workspaceGrant"];
   partialThinking?: string;
   thinkingTruncated?: boolean;
 };
@@ -60,7 +63,7 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
   const [modelError, setModelError] = useState("");
   const [error, setError] = useState(draft?.input ? "上次发送结果尚未确认，可重试同一请求核对，不会重复发送。" : "");
   const [content, setContent] = useState(draft?.content ?? "");
-  const [action, setAction] = useState<"send" | "stop" | "resume" | "reset" | null>(null);
+  const [action, setAction] = useState<"send" | "stop" | "resume" | "reset" | "workspace" | null>(null);
   const [hasPending, setHasPending] = useState(Boolean(draft?.input));
   const [hasPendingResume, setHasPendingResume] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
@@ -72,6 +75,7 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
   const pendingResume = useRef<{ conversationId: number; requestId: string } | null>(null);
   const pendingReset = useRef<{ conversationId: number; requestId: string } | null>(null);
   const minimumEntryId = useRef<number | null>(null);
+  const directoryVersion = useRef(0);
   const savedModel = useRef<Status["model"]>(null);
   const availableProviders = useRef<Provider[]>([]);
   const onEntries = useRef(onEntriesChanged);
@@ -116,9 +120,11 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
     let first = true;
     let latest: number | null | undefined;
     async function poll() {
+      const permissionVersion = directoryVersion.current;
       try {
         const next = await invoke<Status>("conversation_chat_status", { conversationId });
         if (!active) return;
+        if (permissionVersion !== directoryVersion.current) return;
         if (minimumEntryId.current !== null && (next.latestEntryId === null || next.latestEntryId < minimumEntryId.current)) return;
         setStatus(next);
         setStatusError("");
@@ -255,6 +261,9 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
         <label className="appearance-checkbox" title="运行隔离 Python / JavaScript，无法访问本机文件、终端或网络。每次发送最多调用模型三轮。">
           <input type="checkbox" checked={sandbox} disabled={disabled} onChange={event => setSandbox(event.target.checked)} />沙箱计算
         </label>
+        <ConversationDirectory conversationId={conversationId} state={{ workspace: status?.workspace ?? null, workspaceGrant: status?.workspaceGrant ?? null }}
+          disabled={disabled} locked={action !== null} onBusy={busy => { working.current = busy; setAction(busy ? "workspace" : null); }}
+          onChange={next => { directoryVersion.current++; setStatus(previous => previous ? { ...previous, ...next } : previous); }} />
         <button type="button" className="primary" disabled={!status || status.running || action !== null || hasPendingResume || confirmReset || hasPendingReset || modelsLoading || !content.trim() || (!hasPending && (!selected || !supported(selected.api)))} onClick={() => void send()}>
           {action === "send" ? "提交中..." : hasPending ? "重试同一请求" : "发送消息"}<StudioIcon name="send" />
         </button>
@@ -278,14 +287,15 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
       {status?.contextReset && <p className="provider-notice" role="status">已开始新上下文。此前消息仍可在历史中查看。</p>}
       {(status?.canResume || hasPendingResume) && <p className="muted">继续使用上次发送时的模型{status?.model ? `（${status.model.providerId} / ${status.model.modelId}）` : ""}{status?.thinkingLevel && status.thinkingLevel !== "off" ? `及推理强度“${thinkingLabels[status.thinkingLevel]}”` : ""}，不新增用户消息；会再次调用模型，可能产生费用。</p>}
       <details className="chat-notes"><summary>对话说明</summary><div><p className="muted">草稿在本次打开期间按会话保留。</p>      <p className="muted">发送会调用所选服务商，可能产生费用。开启沙箱计算后，助手可运行 Python 或 JavaScript；每次执行限时 3 秒，Python 内存 256 MiB、JavaScript 内存 32 MiB，每次发送最多调用模型三轮。Python 支持标准库，每次执行状态独立；沙箱无法访问本机文件、终端或网络。</p>
+      <p className="muted">通过“目录”单独授权当前会话读取本机文本；启用目录或计算工具后，每次发送最多调用模型三轮。撤销只阻止后续读取，已进入对话的文件内容仍会随上下文发送。</p>
       <p className="muted">生成期间退出后，未完成请求会在重启时恢复，可能再次调用模型；需要结束时请先停止生成。</p>
 </div></details>
       {status?.running && <div className="chat-live">
-        <p role="status">{status.phase === "computing" ? "正在计算..." : status.phase === "thinking" ? "正在思考..." : status.phase === "responding" ? "正在回复..." : "正在生成回复..."}</p>
+        <p role="status">{status.phase === "reading" ? "正在读取文件..." : status.phase === "computing" ? "正在计算..." : status.phase === "thinking" ? "正在思考..." : status.phase === "responding" ? "正在回复..." : "正在生成回复..."}</p>
         <ThinkingBlock text={status.partialThinking ?? ""} truncated={status.thinkingTruncated} />
         {status.partialText && <pre className="transcript-content">{status.partialText}</pre>}
       </div>}
-      {!status?.running && status?.failureReason && <p role="status" className="muted">{status.failureReason === "aborted" ? "生成已停止，已产生的历史会保留。" : status.failureReason === "turn_limit" ? "已达到本轮计算上限，可发送新消息继续。" : "本轮未完成回复，请检查模型、凭据或网络后再发送。"}</p>}
+      {!status?.running && status?.failureReason && <p role="status" className="muted">{status.failureReason === "aborted" ? "生成已停止，已产生的历史会保留。" : status.failureReason === "turn_limit" ? "已达到本轮工具调用上限，可发送新消息继续。" : "本轮未完成回复，请检查模型、凭据或网络后再发送。"}</p>}
       {(error || catalogError || modelError || statusError) && <div role="alert" className="error">{error || catalogError || modelError || statusError}</div>}
     </div>
   );

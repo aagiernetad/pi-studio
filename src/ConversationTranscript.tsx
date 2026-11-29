@@ -49,6 +49,18 @@ function modelText(value: unknown): string | null {
     const record: Record<string, unknown> = item;
     if (record.role !== "user" && record.role !== "assistant" && record.role !== "toolResult") continue;
     if (record.stopReason === "error") { text.push("模型请求失败，请检查凭据、模型权限或网络。"); continue; }
+    if (record.role === "toolResult" && ["workspace_list", "workspace_read"].includes(String(record.toolName)) && Array.isArray(record.content)) {
+      const raw = record.content.filter(part => part?.type === "text").map(part => part.text).join("\n");
+      try {
+        const result: unknown = JSON.parse(raw);
+        if (result && typeof result === "object") {
+          const value = result as Record<string, unknown>;
+          if (typeof value.text === "string") { text.push(value.text + (value.nextOffset !== null ? "\n（部分内容）" : "")); continue; }
+          if (Array.isArray(value.items)) { text.push(value.items.map(item => typeof item?.name === "string" ? item.name + (item.kind === "directory" ? "/" : "") : "").join("\n") +
+            (value.nextOffset !== null || value.truncated ? "\n（部分目录）" : "")); continue; }
+        }
+      } catch { /* Native errors remain plain text. */ }
+    }
     if (typeof record.content === "string") text.push(record.content);
     else if (Array.isArray(record.content)) for (const part of record.content) {
       if (part && typeof part === "object" && part.type === "text" && typeof part.text === "string") text.push(part.text);
@@ -69,13 +81,17 @@ function modelThinking(value: unknown): string {
   return thinking.join("\n");
 }
 
-function sandboxScripts(value: unknown): { code: string; language: string }[] {
+function toolCalls(value: unknown): { code: string; language: string }[] {
   if (!Array.isArray(value)) return [];
   return value.flatMap(message => message?.role === "assistant" && Array.isArray(message.content)
     ? message.content.flatMap((part: unknown) => {
       if (!part || typeof part !== "object" || !("type" in part) || part.type !== "toolCall" ||
-        !("name" in part) || (part.name !== "codemode" && part.name !== "python") || !("arguments" in part)) return [];
+        !("name" in part) || !["codemode", "python", "workspace_list", "workspace_read"].includes(String(part.name)) || !("arguments" in part)) return [];
       const args = part.arguments;
+      if (part.name === "workspace_list" || part.name === "workspace_read") {
+        return args && typeof args === "object" && "path" in args && typeof args.path === "string"
+          ? [{ code: args.path || "/", language: part.name === "workspace_read" ? "读取文件" : "浏览目录" }] : [];
+      }
       return args && typeof args === "object" && "code" in args && typeof args.code === "string"
         ? [{ code: args.code, language: part.name === "python" ? "Python" : "JavaScript" }] : [];
     }) : []);
@@ -320,17 +336,18 @@ export default function ConversationTranscript({
               tabIndex={-1}
             >
               <div className="transcript-entry-header">
-                <strong>{entry.kind === "studio.chat-input" || entry.kind === "pi.user" ? "你" : entry.kind === "pi.assistant" ? "助手" : entry.kind === "pi.reset" ? "新上下文" : entry.kind === "pi.tool-result" ? "计算结果" : entry.kind}</strong>
+                <strong>{entry.kind === "studio.chat-input" || entry.kind === "pi.user" ? "你" : entry.kind === "pi.assistant" ? "助手" : entry.kind === "pi.reset" ? "新上下文" : entry.kind === "pi.tool-result" ?
+                  Array.isArray(entry.model) && entry.model.some(message => typeof message?.toolName === "string" && message.toolName.startsWith("workspace_")) ? "文件结果" : "计算结果" : entry.kind}</strong>
 
               </div>
 
               {entry.kind === "pi.assistant" && <ThinkingBlock text={modelThinking(entry.model)} />}
-              {sandboxScripts(entry.model).map((script, index) => <details className="chat-notes" key={index}>
+              {toolCalls(entry.model).map((script, index) => <details className="chat-notes" key={index}>
                 <summary>{script.language}</summary><pre className="transcript-content">{script.code}</pre>
               </details>)}
               {entry.kind === "pi.reset" ? <p className="muted">此前消息保留在历史中，后续模型请求从这里开始。</p> : modelText(entry.model) !== null && ["studio.chat-input", "pi.user", "pi.assistant"].includes(entry.kind) ?
                 <ChatMessage text={modelText(entry.model) ?? ""} markdown={entry.kind === "pi.assistant"} /> :
-                entry.kind === "pi.assistant" && (modelThinking(entry.model) || sandboxScripts(entry.model).length) ? null : <pre className="transcript-content">{modelText(entry.model) ?? formatContent(entry.data)}</pre>}
+                entry.kind === "pi.assistant" && (modelThinking(entry.model) || toolCalls(entry.model).length) ? null : <pre className="transcript-content">{modelText(entry.model) ?? formatContent(entry.data)}</pre>}
 
               {entry.kind === "pi.assistant" && <ResponseMetrics messages={entry.model} />}
 

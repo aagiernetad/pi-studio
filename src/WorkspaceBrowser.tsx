@@ -121,7 +121,7 @@ export default function WorkspaceBrowser() {
     <header className="file-workspace-heading">
       <div><h2>工作区</h2>{workspace && <span>{workspace.name} <small>只读</small></span>}</div>
       <div className="provider-actions">
-        <button type="button" disabled={action !== null} onClick={() => void change("choose")}>{action === "choose" ? "选择中..." : workspace ? "切换目录" : "选择目录"}</button>
+        <button type="button" disabled={action !== null} title="切换目录会撤销所有会话的目录授权" onClick={() => void change("choose")}>{action === "choose" ? "选择中..." : workspace ? "切换目录" : "选择目录"}</button>
         <button type="button" disabled={action !== null} onClick={() => void change("reload")}>重新载入工作区</button>
         {workspace && <button type="button" disabled={action !== null} onClick={() => void change("close")}>关闭工作区</button>}
       </div>

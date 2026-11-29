@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, writeFile, symlink } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -18,6 +18,7 @@ import { registerConversationHandlers } from "./conversation-handlers.js";
 import { configuredProvider, writeProviderConfig } from "./provider-config.js";
 import { RuntimeHandlerRegistry } from "../handlers/registry.js";
 import { RuntimeRequestDispatcher } from "../handlers/dispatcher.js";
+import { registerWorkspaceHandlers } from "../handlers/workspace.js";
 
 async function fixture(context: TestContext) {
   const directory = await mkdtemp(join(tmpdir(), "pi-studio-chat-"));
@@ -27,7 +28,8 @@ async function fixture(context: TestContext) {
   let thinking: string | null = null;
   let script: string | null = null;
   let repeatScript = false;
-  let scriptTool: "codemode" | "python" = "codemode";
+  let scriptTool = "codemode";
+  let toolArguments: Record<string, unknown> | null = null;
   let finishThinking = () => {};
   const calls: Record<string, unknown>[] = [];
   const server = createServer(async (request, response) => {
@@ -45,7 +47,7 @@ async function fixture(context: TestContext) {
       const code = script;
       if (!repeatScript) script = null;
       response.write(`data: ${JSON.stringify({ id: "chat-local", choices: [{ index: 0, delta: { role: "assistant", tool_calls: [
-        { index: 0, id: "sandbox-call-" + calls.length, type: "function", function: { name: scriptTool, arguments: JSON.stringify({ code }) } },
+        { index: 0, id: "sandbox-call-" + calls.length, type: "function", function: { name: scriptTool, arguments: JSON.stringify(toolArguments ?? { code }) } },
       ] }, finish_reason: "tool_calls" }] })}\n\n`);
       response.end("data: [DONE]\n\n");
       return;
@@ -88,6 +90,7 @@ async function fixture(context: TestContext) {
     const registry = new RuntimeHandlerRegistry();
     registerChatHandlers(registry, host);
     registerConversationHandlers(registry, host);
+    registerWorkspaceHandlers(registry, host.workspace);
     const id = randomUUID();
     return new RuntimeRequestDispatcher(registry).dispatch({ version: 1, kind: "request", id, method, params }, {
       requestId: id, receivedAt: Date.now(), signal: new AbortController().signal, emit: () => {},
@@ -106,7 +109,8 @@ async function fixture(context: TestContext) {
     disableUsage() { reportUsage = false; },
     enableThinking(text: string) { thinking = text; },
     finishThinking() { finishThinking(); },
-    setScript(code: string, repeat = false, tool: "codemode" | "python" = "codemode") { script = code; repeatScript = repeat; scriptTool = tool; },
+    setScript(code: string, repeat = false, tool: "codemode" | "python" = "codemode") { script = code; repeatScript = repeat; scriptTool = tool; toolArguments = null; },
+    setTool(name: "workspace_list" | "workspace_read", args: Record<string, unknown>) { script = ""; repeatScript = false; scriptTool = name; toolArguments = args; },
     input(content = "你好") { return { conversationId: conversation.id, requestId: randomUUID(), providerId: config.id, modelId: config.modelId, content }; },
     async reopen() { await host.close(); host = await DurableHost.open(directory, credentials); },
   };
@@ -296,6 +300,108 @@ test("Python sandbox bounds memory, output and execution time, supports cancella
   context.after(() => { if (isolated.exitCode === null) isolated.kill(); });
   isolated.stdin.end("while True: pass");
   assert.equal((await once(isolated, "close"))[0], 124, "the child deadline survives without the Runtime watchdog");
+});
+
+test("directory tools require conversation grants, page bounded text and reject hidden, linked and outside paths", { timeout: 30_000 }, async context => {
+  const f = await fixture(context);
+  const root = join(f.directory, "project");
+  await mkdir(root);
+  await writeFile(join(root, "README.md"), "# 授权文件\n" + "文".repeat(1991) + "😀末尾");
+  await writeFile(join(root, ".env.json"), "synthetic-workspace-secret");
+  await mkdir(join(root, "escape-target"));
+  await symlink(f.directory, join(root, "escape"), process.platform === "win32" ? "junction" : "dir");
+  const chosen = await f.request("workspace.open", { path: root });
+  assert.ok(chosen.success);
+  const workspace = chosen.result.workspace as { id: string; name: string };
+  const plain = await f.request("conversation.chat.submit", f.input());
+  assert.ok(plain.success); await f.settled(plain.result.submissionId);
+  assert.equal(f.calls[0]?.tools, undefined, "choosing a directory alone grants no model access");
+  const authorized = await f.request("conversation.workspace.authorize", { conversationId: f.conversation.id, workspaceId: workspace.id });
+  assert.ok(authorized.success);
+  const grant = authorized.result.grant as { id: string };
+  const again = await f.request("conversation.workspace.authorize", { conversationId: f.conversation.id, workspaceId: workspace.id });
+  assert.ok(again.success); assert.deepEqual(again.result.grant, authorized.result.grant);
+  async function run(name: "workspace_list" | "workspace_read", path: string, offset = 0) {
+    f.setTool(name, { grantId: grant.id, path, offset });
+    const submitted = await f.request("conversation.chat.submit", f.input("读取授权目录"));
+    assert.ok(submitted.success);
+    assert.equal((await f.settled(submitted.result.submissionId)).status, "done");
+    const messages = f.calls.at(-1)?.messages as { role: string; content: string }[];
+    return [...messages].reverse().find(message => message.role === "tool")?.content ?? "";
+  }
+  const listing = JSON.parse(await run("workspace_list", "")) as { items: { name: string }[] };
+  assert.deepEqual(listing.items.map(item => item.name), ["escape-target", "README.md"]);
+  const first = JSON.parse(await run("workspace_read", "README.md")) as { text: string; nextOffset: number };
+  const last = JSON.parse(await run("workspace_read", "README.md", first.nextOffset)) as { text: string; nextOffset: null };
+  assert.equal(first.text + last.text, "# 授权文件\n" + "文".repeat(1991) + "😀末尾");
+  assert.equal(last.nextOffset, null);
+  for (const path of ["../outside.txt", "escape/host-only.txt", ".env.json"]) {
+    assert.match(await run("workspace_read", path), /WORKSPACE_PATH_DENIED/);
+  }
+  assert.equal(JSON.stringify(f.calls).includes("synthetic-workspace-secret"), false);
+  assert.equal(JSON.stringify(f.calls).includes(root), false);
+  const history = await f.request("conversation.entries", { conversationId: f.conversation.id, limit: 20 });
+  assert.ok(history.success);
+  const entries = history.result.items as { id: number; kind: string }[];
+  const entryId = Math.max(...entries.filter(entry => entry.kind === "pi.assistant").map(entry => entry.id));
+  const forked = await f.request("conversation.fork", { conversationId: f.conversation.id, entryId, requestId: randomUUID() });
+  assert.ok(forked.success);
+  const forkId = (forked.result.conversation as { id: number }).id;
+  assert.equal(f.host.workspace.authorization(forkId), null);
+  // Native forks inherit tool configuration, but must never inherit the process-local directory capability.
+  const fork = await f.host.conversation(forkId as ConversationId); assert.ok(fork);
+  f.setTool("workspace_read", { grantId: grant.id, path: "README.md" });
+  const submission = await fork.submit({ type: "input", content: "尝试使用父会话授权" }, BACKGROUND_CONTEXT);
+  f.host.harness.resume(); await f.settled(submission.id);
+  assert.match(JSON.stringify(f.calls.at(-1)?.messages), /WORKSPACE_NOT_AUTHORIZED/);
+  await f.reopen();
+  assert.equal(f.host.workspace.state().workspace, null);
+  assert.equal(f.host.workspace.authorization(f.conversation.id), null);
+});
+
+test("revocation rejects an in-flight directory result and stale revocation cannot remove a renewed grant", { timeout: 20_000 }, async context => {
+  const f = await fixture(context);
+  const root = join(f.directory, "project"); await mkdir(root);
+  await writeFile(join(root, "README.md"), "withheld-after-revocation");
+  const chosen = await f.request("workspace.open", { path: root }); assert.ok(chosen.success);
+  const workspaceId = (chosen.result.workspace as { id: string }).id;
+  const allowed = await f.request("conversation.workspace.authorize", { conversationId: f.conversation.id, workspaceId });
+  assert.ok(allowed.success);
+  const grantId = (allowed.result.grant as { id: string }).id;
+  let release = () => {};
+  let entered = () => {};
+  const ready = new Promise<void>(resolve => { entered = resolve; });
+  const waiting = new Promise<void>(resolve => { release = resolve; });
+  context.after(release);
+  const original = f.host.workspace.read;
+  f.host.workspace.read = async (input, signal) => {
+    const value = await original(input, signal); entered();
+    signal.addEventListener("abort", release, { once: true });
+    try { if (!signal.aborted) await waiting; return value; }
+    finally { signal.removeEventListener("abort", release); }
+  };
+  f.setTool("workspace_read", { grantId, path: "README.md" });
+  const input = f.input("读取文件");
+  const submitted = await f.request("conversation.chat.submit", input); assert.ok(submitted.success);
+  await ready;
+  const busy = await f.request("conversation.workspace.authorize", { conversationId: f.conversation.id, workspaceId });
+  assert.ok(!busy.success && busy.error.code === "CONVERSATION_BUSY");
+  assert.ok((await f.request("conversation.workspace.revoke", { conversationId: f.conversation.id, grantId })).success);
+  release();
+  assert.equal((await f.settled(submitted.result.submissionId)).status, "done");
+  assert.equal(JSON.stringify(f.calls).includes("withheld-after-revocation"), false);
+  assert.match(JSON.stringify(f.calls.at(-1)?.messages), /WORKSPACE_NOT_AUTHORIZED/);
+  const duplicate = await f.request("conversation.chat.submit", input);
+  assert.ok(duplicate.success && duplicate.result.submissionId === submitted.result.submissionId);
+  const renewed = await f.request("conversation.workspace.authorize", { conversationId: f.conversation.id, workspaceId });
+  assert.ok(renewed.success);
+  const nextId = (renewed.result.grant as { id: string }).id;
+  assert.notEqual(nextId, grantId);
+  const stale = await f.request("conversation.workspace.revoke", { conversationId: f.conversation.id, grantId });
+  assert.ok(!stale.success && stale.error.code === "WORKSPACE_NOT_AUTHORIZED");
+  assert.equal(f.host.workspace.authorization(f.conversation.id)?.id, nextId);
+  await f.request("workspace.close", { workspaceId });
+  assert.equal(f.host.workspace.authorization(f.conversation.id), null);
 });
 
 test("native chat submits idempotently, carries context and restores transcript and model after reopen", { timeout: 20_000 }, async (context) => {
