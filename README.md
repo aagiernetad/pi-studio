@@ -28,6 +28,7 @@ pnpm tauri dev
 - Python 使用随依赖提供的 CPython 3.11.3 / WASI，支持 math、statistics、csv、json 等标准库；每次执行独立，使用 print 返回结果。不需要系统 Python 或 Docker；当前不包含 NumPy / pandas，也不开放安装包和文件写入。
 - “工作区”通过系统对话框选择目录，支持目录浏览、筛选和只读文件预览。当前限 UTF-8 文本 / 代码、单文件 64 KiB、每目录最多 200 项；预览内容不会自动发送给模型，重启需重新选择目录。
 - 输入区“目录”可为当前会话单独授权只读访问。助手随后可按需浏览目录、分页读取非隐藏文本，内容会进入对话并发送给模型服务商。生成中也可撤销；切换 / 关闭工作目录、重启均清除授权，分支会话需要重新授权。撤销不删除已有历史内容。
+- 助手可对已授权目录中的现有文本文件提交修改提案。点击“查看差异”审阅，再选择“批准并写入”或“拒绝”；批准前不会写文件，原文件已变化时拒绝覆盖。支持查看完整文件，等待期间可停止生成或撤销目录权限；重启不自动执行未完成提案。当前不支持新建、删除或批量修改。
 - “大纲”搜索当前已加载问题，沿分页加载更早问题；Alt + ↑ / ↓ 可跳转问题，输入时不接管快捷键。
 - 草稿只在本次打开期间保留。生成中退出后，未完成请求可能在重启恢复并再次调用模型；需要结束时先停止生成。
 
@@ -46,4 +47,4 @@ pnpm run ui:test
 
 React → Tauri Rust commands/events → JSONL IPC V1 → Node Runtime → Pi Durable / SQLite。Node 是 Durable Storage 的唯一所有者，Pi Durable 负责执行、调度、Checkpoint 与恢复。服务商和 Harness 共享一套 Models。
 
-当前支持文本聊天、隔离 Python / JavaScript 计算和显式授权的目录只读工具，尚未开放文件写入、终端或 Router / Worker 自主工作流。目录工具复用 Node 路径边界校验，不向计算沙箱挂载本机文件，也不是针对恶意本地进程的操作系统隔离。未来文件写入和命令执行仍需独立授权与隔离。架构边界见 [ADR-0001](docs/architecture/0001-runtime-boundaries.md)，逐步实现与验证记录见 docs/development。
+当前支持文本聊天、隔离 Python / JavaScript 计算、目录读取和逐次批准的文本修改，尚未开放终端或 Router / Worker 自主工作流。目录工具复用 Node 路径边界校验，不向计算沙箱挂载本机文件，也不是针对恶意本地进程的操作系统隔离。命令执行仍需独立授权与隔离。架构边界见 [ADR-0001](docs/architecture/0001-runtime-boundaries.md)，逐步实现与验证记录见 docs/development。

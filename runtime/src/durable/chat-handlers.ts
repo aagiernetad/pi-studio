@@ -19,6 +19,8 @@ const ResumeParams = ConversationParams.extend({ requestId: z.uuid() });
 const ResetParams = ConversationParams.extend({ requestId: z.uuid() });
 const AuthorizeParams = ConversationParams.extend({ workspaceId: z.uuid() });
 const RevokeParams = ConversationParams.extend({ grantId: z.uuid() });
+const ChangeParams = ConversationParams.extend({ changeId: z.uuid() });
+const DecideParams = ChangeParams.extend({ approved: z.boolean() });
 const resumableReasons = new Set(["aborted", "model_error", "interrupted", "restart_limit", "no_model"]);
 
 export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: DurableHost): void {
@@ -56,6 +58,18 @@ export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: Dur
     const input = params(RevokeParams, request.params);
     const conversation = await visible(input.conversationId);
     const result = host.workspace.revoke(conversation.id, input.grantId, context.signal);
+    context.emit("conversation.workspace.changed", { conversationId: conversation.id });
+    return result;
+  });
+  registry.register("conversation.workspace.change", async (request, context) => {
+    const input = params(ChangeParams, request.params);
+    const conversation = await visible(input.conversationId);
+    return host.workspace.changePreview(conversation.id, input.changeId, context.signal);
+  });
+  registry.register("conversation.workspace.decide", async (request, context) => {
+    const input = params(DecideParams, request.params);
+    const conversation = await visible(input.conversationId);
+    const result = host.workspace.decideChange(conversation.id, input.changeId, input.approved, context.signal);
     context.emit("conversation.workspace.changed", { conversationId: conversation.id });
     return result;
   });
@@ -204,13 +218,15 @@ export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: Dur
       const live = await tx.doc(LiveDoc, conversation.id);
       const content = live.run ? live.generation?.message?.content ?? [] : [];
       const thinking = content.flatMap(item => item.type === "thinking" && !item.redacted ? [item.thinking] : []).join("\n");
-      let phase: "waiting" | "thinking" | "responding" | "computing" | "reading" | null = live.run ? "waiting" : null;
+      let phase: "waiting" | "thinking" | "responding" | "computing" | "reading" | "approval" | null = live.run ? "waiting" : null;
       for (const item of content) {
         if (item.type === "thinking" && (item.thinking || item.redacted)) phase = "thinking";
         if (item.type === "text" && item.text) phase = "responding";
       }
       const pendingTool = live.tools?.find(tool => tool.status !== "done");
       if (live.run && pendingTool) phase = pendingTool.name.startsWith("workspace_") ? "reading" : "computing";
+      const fileChange = host.workspace.changeState(conversation.id);
+      if (live.run && fileChange?.status === "pending") phase = "approval";
       return {
         conversationId, running: Boolean(live.run), latestEntryId: latest ?? null,
         model: agent.model ? { providerId: agent.model.provider, modelId: agent.model.modelId } : null,
@@ -218,6 +234,7 @@ export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: Dur
         sandbox: Array.isArray(agent.extensions) && agent.extensions.includes("codemode"),
         workspace: host.workspace.state().workspace,
         workspaceGrant: host.workspace.authorization(conversation.id),
+        fileChange,
         failureReason: contextReset ? null : live.runFailure?.reason ?? null,
         canResume: !contextReset && !live.run && Boolean(live.runFailure && resumableReasons.has(live.runFailure.reason)),
         contextReset,

@@ -49,12 +49,15 @@ function modelText(value: unknown): string | null {
     const record: Record<string, unknown> = item;
     if (record.role !== "user" && record.role !== "assistant" && record.role !== "toolResult") continue;
     if (record.stopReason === "error") { text.push("模型请求失败，请检查凭据、模型权限或网络。"); continue; }
-    if (record.role === "toolResult" && ["workspace_list", "workspace_read"].includes(String(record.toolName)) && Array.isArray(record.content)) {
+    if (record.role === "toolResult" && ["workspace_list", "workspace_read", "workspace_propose_edit"].includes(String(record.toolName)) && Array.isArray(record.content)) {
       const raw = record.content.filter(part => part?.type === "text").map(part => part.text).join("\n");
       try {
         const result: unknown = JSON.parse(raw);
         if (result && typeof result === "object") {
           const value = result as Record<string, unknown>;
+          if (record.toolName === "workspace_propose_edit" && typeof value.path === "string" && (value.status === "applied" || value.status === "rejected")) {
+            text.push(value.path + (value.status === "applied" ? "：已批准并写入。" : "：已拒绝，文件未修改。")); continue;
+          }
           if (typeof value.text === "string") { text.push(value.text + (value.nextOffset !== null ? "\n（部分内容）" : "")); continue; }
           if (Array.isArray(value.items)) { text.push(value.items.map(item => typeof item?.name === "string" ? item.name + (item.kind === "directory" ? "/" : "") : "").join("\n") +
             (value.nextOffset !== null || value.truncated ? "\n（部分目录）" : "")); continue; }
@@ -86,11 +89,11 @@ function toolCalls(value: unknown): { code: string; language: string }[] {
   return value.flatMap(message => message?.role === "assistant" && Array.isArray(message.content)
     ? message.content.flatMap((part: unknown) => {
       if (!part || typeof part !== "object" || !("type" in part) || part.type !== "toolCall" ||
-        !("name" in part) || !["codemode", "python", "workspace_list", "workspace_read"].includes(String(part.name)) || !("arguments" in part)) return [];
+        !("name" in part) || !["codemode", "python", "workspace_list", "workspace_read", "workspace_propose_edit"].includes(String(part.name)) || !("arguments" in part)) return [];
       const args = part.arguments;
-      if (part.name === "workspace_list" || part.name === "workspace_read") {
+      if (part.name === "workspace_list" || part.name === "workspace_read" || part.name === "workspace_propose_edit") {
         return args && typeof args === "object" && "path" in args && typeof args.path === "string"
-          ? [{ code: args.path || "/", language: part.name === "workspace_read" ? "读取文件" : "浏览目录" }] : [];
+          ? [{ code: args.path || "/", language: part.name === "workspace_propose_edit" ? "修改提案" : part.name === "workspace_read" ? "读取文件" : "浏览目录" }] : [];
       }
       return args && typeof args === "object" && "code" in args && typeof args.code === "string"
         ? [{ code: args.code, language: part.name === "python" ? "Python" : "JavaScript" }] : [];

@@ -434,6 +434,15 @@ pre,code,kbd { font-family:var(--mono-font); }
 .context-usage-dialog footer button { padding:6px 8px; font-size:11px; }
 .directory-access { min-width:0; }
 .directory-dialog { inset:0; margin:auto; max-height:calc(100vh - 24px); }
+.file-change { display:flex; flex-wrap:wrap; align-items:center; gap:8px; padding:6px 0 10px; font-size:12px; }
+.file-change-path { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:50%; color:var(--accent); }
+.file-change-dialog { inset:0; margin:auto; width:800px; max-height:calc(100vh - 24px); }
+.file-change-dialog header strong { overflow-wrap:anywhere; min-width:0; }
+.file-change-dialog footer { flex-wrap:wrap; align-items:center; }
+.file-diff { max-height:45vh; overflow:auto; tab-size:4; font:12px/1.7 var(--code-font,monospace); background:var(--field); padding:12px; border-radius:var(--r); }
+.file-diff span { display:block; min-width:max-content; }
+.diff-removed { background:color-mix(in srgb,#ed7575 12%,transparent); color:var(--text); }
+.diff-added { background:color-mix(in srgb,#4abf91 16%,transparent); color:var(--text); }
 [data-motion-paused="true"] .context-usage-dialog { animation-play-state:paused !important; }
 @media(max-width:900px) { .context-usage { margin-left:0; } }
 @media(forced-colors:active) { .context-vial { border-color:ButtonText; } .context-vial i { background:Highlight; } }

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { constants, type BigIntStats } from "node:fs";
-import { lstat, open, opendir, realpath, stat } from "node:fs/promises";
-import { basename, extname, isAbsolute, join, relative, sep } from "node:path";
+import { lstat, open, opendir, realpath, rename, stat, unlink } from "node:fs/promises";
+import { basename, dirname, extname, isAbsolute, join, relative, sep } from "node:path";
 import { z } from "zod";
 import { RuntimeApplicationError } from "../protocol/errors.js";
 import type { RuntimeHandlerRegistry } from "./registry.js";
@@ -16,6 +16,11 @@ const Selected = z.object({ workspaceId: z.uuid() }).strict();
 const Location = Selected.extend({ path: z.string().max(1024).default("") });
 const Open = z.object({ path: z.string().min(1).max(4096) }).strict();
 type Workspace = { id: string; root: string; identity: BigIntStats };
+type Change = {
+  id: string; grantId: string; path: string; before: string; after: string;
+  status: "pending" | "applying" | "applied" | "rejected" | "failed";
+  decide: (approved: boolean) => void;
+};
 function fail(code: string): never { throw new RuntimeApplicationError(code, "Workspace operation could not be completed."); }
 function parse<T>(schema: z.ZodType<T>, input: unknown): T {
   const result = schema.safeParse(input);
@@ -29,12 +34,18 @@ function parts(path: string): string[] {
   return values;
 }
 const same = (a: BigIntStats, b: BigIntStats) => a.dev === b.dev && a.ino === b.ino;
+const unchanged = (a: BigIntStats, b: BigIntStats) => same(a, b) && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
 
 /** One process-local directory scope, shared by manual preview and explicitly authorized conversations. */
 export function createWorkspace() {
   let selected: Workspace | null = null;
   let selection = 0;
   const grants = new Map<number, { id: string; workspaceId: string }>();
+  const changes = new Map<number, Change>();
+  function discardChanges() {
+    for (const change of changes.values()) change.decide(false);
+    changes.clear();
+  }
   const publicWorkspace = () => selected ? { id: selected.id, name: basename(selected.root) || selected.root } : null;
   function current(id: string, signal: AbortSignal): Workspace {
     signal.throwIfAborted();
@@ -80,6 +91,7 @@ export function createWorkspace() {
     if (revision !== selection) fail("WORKSPACE_CHANGED");
     selected = { id: randomUUID(), root, identity };
     grants.clear();
+    discardChanges();
     return { workspace: publicWorkspace() };
   }
   function close(input: unknown, signal: AbortSignal) {
@@ -87,6 +99,7 @@ export function createWorkspace() {
     current(workspaceId, signal);
     selected = null;
     grants.clear();
+    discardChanges();
     selection++;
     return { closed: true };
   }
@@ -113,7 +126,7 @@ export function createWorkspace() {
     items.sort((a, b) => Number(b.kind === "directory") - Number(a.kind === "directory") || a.name.localeCompare(b.name, "zh-CN"));
     return { workspaceId, path, items, truncated };
   }
-  async function read(input: unknown, signal: AbortSignal) {
+  async function readVerified(input: unknown, signal: AbortSignal) {
     const { workspaceId, path } = parse(Location, input);
     const workspace = current(workspaceId, signal);
     if (!path || !previewable(basename(path))) fail("WORKSPACE_FILE_UNSUPPORTED");
@@ -135,14 +148,18 @@ export function createWorkspace() {
       }
       if (length > WORKSPACE_FILE_LIMIT) fail("WORKSPACE_FILE_TOO_LARGE");
       let text: string;
-      try { text = new TextDecoder("utf-8", { fatal: true }).decode(buffer.subarray(0, length)); }
+      try { text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(buffer.subarray(0, length)); }
       catch { fail("WORKSPACE_FILE_UNSUPPORTED"); }
       if (/[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(text)) fail("WORKSPACE_FILE_UNSUPPORTED");
       const final = await resolve(workspace, path, signal);
       const after = await handle.stat({ bigint: true });
-      if (!same(opened, final.info) || opened.size !== after.size || opened.mtimeNs !== after.mtimeNs) fail("WORKSPACE_FILE_CHANGED");
-      return { workspaceId, path, name: basename(path), bytes: length, text };
+      if (!unchanged(opened, final.info) || !unchanged(opened, after)) fail("WORKSPACE_FILE_CHANGED");
+      return { workspaceId, path, name: basename(path), bytes: length, text, identity: opened };
     } finally { await handle.close(); }
+  }
+  async function read(input: unknown, signal: AbortSignal) {
+    const file = await readVerified(input, signal);
+    return { workspaceId: file.workspaceId, path: file.path, name: file.name, bytes: file.bytes, text: file.text };
   }
   function authorization(conversationId: number) {
     const grant = grants.get(conversationId);
@@ -154,8 +171,83 @@ export function createWorkspace() {
     if (!grant || grant.id !== grantId) fail("WORKSPACE_NOT_AUTHORIZED");
     return grant;
   }
+  function changeState(conversationId: number) {
+    const change = changes.get(conversationId);
+    return change ? { id: change.id, path: change.path, status: change.status } : null;
+  }
+  async function propose(conversationId: number, input: { grantId: string; path: string; oldText: string; newText: string }, signal: AbortSignal) {
+    const grant = authorized(conversationId, input.grantId, signal);
+    if (input.path.split("/").some(part => part.startsWith("."))) fail("WORKSPACE_PATH_DENIED");
+    const previous = changes.get(conversationId);
+    if (previous && (previous.status === "pending" || previous.status === "applying")) fail("WORKSPACE_CHANGE_BUSY");
+    const file = await readVerified({ workspaceId: grant.workspaceId, path: input.path }, signal);
+    authorized(conversationId, grant.id, signal);
+    const index = file.text.indexOf(input.oldText);
+    if (!input.oldText || index < 0 || file.text.indexOf(input.oldText, index + 1) >= 0) fail("WORKSPACE_EDIT_NOT_UNIQUE");
+    const after = file.text.slice(0, index) + input.newText + file.text.slice(index + input.oldText.length);
+    if (after === file.text) fail("WORKSPACE_EDIT_UNCHANGED");
+    if (Buffer.byteLength(after) > WORKSPACE_FILE_LIMIT || Buffer.from(after).toString("utf8") !== after || /[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(after)) fail("WORKSPACE_FILE_UNSUPPORTED");
+    const workspace = current(grant.workspaceId, signal);
+    const original = await resolve(workspace, input.path, signal);
+    if (!unchanged(file.identity, original.info)) fail("WORKSPACE_FILE_CHANGED");
+    if (original.info.nlink !== 1n) fail("WORKSPACE_PATH_DENIED");
+    authorized(conversationId, grant.id, signal);
+    let decide = (_approved: boolean) => {};
+    const decision = new Promise<boolean>(resolve => { decide = resolve; });
+    const change: Change = { id: randomUUID(), grantId: grant.id, path: input.path, before: file.text, after, status: "pending", decide };
+    changes.set(conversationId, change);
+    const abort = () => decide(false);
+    signal.addEventListener("abort", abort, { once: true });
+    let temporary: string | undefined;
+    try {
+      if (!await decision) {
+        signal.throwIfAborted();
+        authorized(conversationId, grant.id, signal);
+        change.status = "rejected";
+        return { changeId: change.id, path: input.path, status: change.status };
+      }
+      change.status = "applying";
+      authorized(conversationId, grant.id, signal);
+      const latest = await readVerified({ workspaceId: grant.workspaceId, path: input.path }, signal);
+      const checked = await resolve(workspace, input.path, signal);
+      if (latest.text !== change.before || !unchanged(original.info, checked.info) || !unchanged(latest.identity, checked.info) || checked.info.nlink !== 1n) fail("WORKSPACE_FILE_CHANGED");
+      const temporaryPath = join(dirname(checked.target), ".pi-studio-" + randomUUID() + ".tmp");
+      const handle = await open(temporaryPath, "wx", 0o600);
+      temporary = temporaryPath;
+      try { await handle.writeFile(change.after, "utf8"); await handle.chmod(Number(checked.info.mode & 0o777n)); await handle.sync(); }
+      finally { await handle.close(); }
+      const final = await resolve(workspace, input.path, signal);
+      if (!unchanged(checked.info, final.info) || final.info.nlink !== 1n) fail("WORKSPACE_FILE_CHANGED");
+      authorized(conversationId, grant.id, signal);
+      // The accepted replacement is the commit point; cancellation cannot undo a submitted rename.
+      await rename(temporary, final.target);
+      temporary = undefined;
+      change.status = "applied";
+      return { changeId: change.id, path: input.path, status: change.status };
+    } catch (cause) { change.status = "failed"; throw cause; }
+    finally {
+      signal.removeEventListener("abort", abort);
+      if (temporary) await unlink(temporary).catch(() => {});
+    }
+  }
   return {
-    state, choose, close, list, read, authorization, authorized,
+    state, choose, close, list, read, authorization, authorized, propose, changeState,
+    changePreview(conversationId: number, changeId: string, signal: AbortSignal) {
+      const change = changes.get(conversationId);
+      if (!change || change.id !== changeId) fail("WORKSPACE_CHANGE_NOT_FOUND");
+      authorized(conversationId, change.grantId, signal);
+      return { ...changeState(conversationId)!, before: change.before, after: change.after };
+    },
+    decideChange(conversationId: number, changeId: string, approved: boolean, signal: AbortSignal) {
+      const change = changes.get(conversationId);
+      if (!change || change.id !== changeId) fail("WORKSPACE_CHANGE_NOT_FOUND");
+      authorized(conversationId, change.grantId, signal);
+      if (change.status === "pending") {
+        change.status = approved ? "applying" : "rejected";
+        change.decide(approved);
+      } else if ((approved && change.status === "rejected") || (!approved && change.status !== "rejected")) fail("WORKSPACE_CHANGE_DECIDED");
+      return { change: changeState(conversationId) };
+    },
     authorize(conversationId: number, workspaceId: string, signal: AbortSignal) {
       current(workspaceId, signal);
       if (grants.get(conversationId)?.workspaceId !== workspaceId) grants.set(conversationId, { id: randomUUID(), workspaceId });
@@ -166,6 +258,8 @@ export function createWorkspace() {
       const current = grants.get(conversationId);
       if (current && current.id !== grantId) fail("WORKSPACE_NOT_AUTHORIZED");
       grants.delete(conversationId);
+      changes.get(conversationId)?.decide(false);
+      changes.delete(conversationId);
       return { revoked: true };
     },
   };

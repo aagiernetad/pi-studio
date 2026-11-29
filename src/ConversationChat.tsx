@@ -2,6 +2,7 @@ import StudioIcon from "./StudioIcon";
 import ConversationModelPicker from "./ConversationModelPicker";
 import ConversationContextUsage from "./ConversationContextUsage";
 import ConversationDirectory, { type DirectoryState } from "./ConversationDirectory";
+import ConversationFileChange, { type FileChange } from "./ConversationFileChange";
 import ThinkingBlock from "./ThinkingBlock";
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -16,7 +17,8 @@ type Status = {
   contextReset: boolean;
   thinkingLevel?: ThinkingLevel;
   sandbox?: boolean;
-  phase?: "waiting" | "thinking" | "responding" | "computing" | "reading" | null;
+  phase?: "waiting" | "thinking" | "responding" | "computing" | "reading" | "approval" | null;
+  fileChange?: FileChange | null;
   workspace?: DirectoryState["workspace"];
   workspaceGrant?: DirectoryState["workspaceGrant"];
   partialThinking?: string;
@@ -243,6 +245,9 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
   const disabled = !status || status.running || action !== null || hasPending || hasPendingResume || confirmReset || hasPendingReset;
   return (
     <div className="chat-panel" aria-label="模型对话">
+      {status?.fileChange && <ConversationFileChange key={status.fileChange.id} conversationId={conversationId} change={status.fileChange}
+        locked={action !== null} onBusy={busy => { working.current = busy; setAction(busy ? "workspace" : null); }}
+        onChange={next => { directoryVersion.current++; setStatus(previous => previous ? { ...previous, fileChange: next } : previous); }} />}
       <textarea aria-label="消息内容" value={content} maxLength={8000} rows={3} disabled={disabled}
         placeholder="输入消息..." title="Ctrl / ⌘ + Enter 发送，Enter 换行" aria-describedby="chat-shortcut" onKeyDown={(event) => {
           if (event.key !== "Enter" || (!event.ctrlKey && !event.metaKey) || event.nativeEvent.isComposing) return;
@@ -291,7 +296,7 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
       <p className="muted">生成期间退出后，未完成请求会在重启时恢复，可能再次调用模型；需要结束时请先停止生成。</p>
 </div></details>
       {status?.running && <div className="chat-live">
-        <p role="status">{status.phase === "reading" ? "正在读取文件..." : status.phase === "computing" ? "正在计算..." : status.phase === "thinking" ? "正在思考..." : status.phase === "responding" ? "正在回复..." : "正在生成回复..."}</p>
+        <p role="status">{status.phase === "approval" ? "等待批准文件修改..." : status.phase === "reading" ? "正在读取文件..." : status.phase === "computing" ? "正在计算..." : status.phase === "thinking" ? "正在思考..." : status.phase === "responding" ? "正在回复..." : "正在生成回复..."}</p>
         <ThinkingBlock text={status.partialThinking ?? ""} truncated={status.thinkingTruncated} />
         {status.partialText && <pre className="transcript-content">{status.partialText}</pre>}
       </div>}

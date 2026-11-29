@@ -516,6 +516,24 @@ mod tests {
             .unwrap();
         assert!(snapshot.success);
         assert_eq!(snapshot.result.unwrap()["workspaceGrant"], grant);
+        // Read permission and a guessed proposal ID never authorize a write.
+        for (method, params) in [
+            (
+                "conversation.workspace.change",
+                json!({ "conversationId": conversation_id, "changeId": "4df2c3a1-f8cf-44b5-8acd-394bcb1301d7" }),
+            ),
+            (
+                "conversation.workspace.decide",
+                json!({ "conversationId": conversation_id, "changeId": "4df2c3a1-f8cf-44b5-8acd-394bcb1301d7", "approved": true }),
+            ),
+        ] {
+            let refused = client
+                .request(method, params, Duration::from_secs(10))
+                .await
+                .unwrap();
+            assert!(!refused.success);
+            assert_eq!(refused.error.unwrap().code, "WORKSPACE_CHANGE_NOT_FOUND");
+        }
         let revoked = client
             .request(
                 "conversation.workspace.revoke",

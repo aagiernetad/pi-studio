@@ -18,7 +18,7 @@ async function fixture(run, withChat = false) {
     await context.addInitScript((chat) => {
       const state = window.fixture = { calls: [], stored: {}, configs: {}, failSave: false, delay: 0,
         entries: { 1: [], 2: [] }, modelArgs: [], statuses: {}, submissions: {}, submitArgs: [], resumeArgs: [], renameArgs: [], resetArgs: [], forkArgs: [], forks: {},
-        usages: {}, conversations: chat ? [{ id: 1, title: "会话甲", createdAt: 1 }, { id: 2, title: "会话乙", createdAt: 2 }] : [] };
+        usages: {}, fileChanges: {}, filePreviews: {}, conversations: chat ? [{ id: 1, title: "会话甲", createdAt: 1 }, { id: 2, title: "会话乙", createdAt: 2 }] : [] };
       const chatStatus = (id) => state.statuses[id] ??= { running: false, latestEntryId: null, partialText: "", model: null, failureReason: null, canResume: false, contextReset: false };
       window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
       window.__TAURI_INTERNALS__ = {
@@ -35,12 +35,14 @@ async function fixture(run, withChat = false) {
             if (state.cancelWorkspace) return { cancelled: true };
             state.workspace = state.nextWorkspace ?? { id: 'workspace-one', name: '示例项目' };
             state.directoryGrants = {};
+            state.fileChanges = {};
             if (state.loseWorkspaceChoice) { state.loseWorkspaceChoice = false; throw 'IPC_TIMEOUT: synthetic-workspace-private'; }
             return { workspace: structuredClone(state.workspace) };
           }
           if (command === "workspace_close") {
             state.workspace = null;
             state.directoryGrants = {};
+            state.fileChanges = {};
             if (state.loseWorkspaceClose) { state.loseWorkspaceClose = false; throw 'IPC_TIMEOUT: synthetic-close-private'; }
             return { closed: true };
           }
@@ -130,7 +132,7 @@ async function fixture(run, withChat = false) {
           }
           if (command === "conversation_chat_status") {
             const result = structuredClone({ ...chatStatus(args.conversationId), workspace: state.workspace ?? null,
-              workspaceGrant: state.directoryGrants?.[args.conversationId] ?? null });
+              workspaceGrant: state.directoryGrants?.[args.conversationId] ?? null, fileChange: state.fileChanges[args.conversationId] ?? null });
             if (state.holdStatus === args.conversationId) await new Promise(resolve => { state.releaseStatus = resolve; });
             return result;
           }
@@ -146,8 +148,26 @@ async function fixture(run, withChat = false) {
           if (command === "conversation_workspace_revoke") {
             state.directoryRevokeArgs ??= []; state.directoryRevokeArgs.push(structuredClone(args.input));
             delete state.directoryGrants[args.input.conversationId];
+            delete state.fileChanges[args.input.conversationId];
             if (state.loseDirectoryRevokeReply) { state.loseDirectoryRevokeReply = false; throw 'IPC_TIMEOUT: synthetic-directory-private'; }
             return { revoked: true };
+          }
+          if (command === "conversation_workspace_change") {
+            const result = structuredClone({ ...state.fileChanges[args.input.conversationId], ...state.filePreviews[args.input.changeId] });
+            if (state.failFilePreview) throw 'WORKSPACE_CHANGE_NOT_FOUND: synthetic-file-private';
+            if (state.holdFilePreview) await new Promise(resolve => { state.releaseFilePreview = resolve; });
+            return result;
+          }
+          if (command === "conversation_workspace_decide") {
+            state.fileDecisionArgs ??= []; state.fileDecisionArgs.push(structuredClone(args.input));
+            const change = state.fileChanges[args.input.conversationId];
+            if (change.id !== args.input.changeId) throw 'WORKSPACE_CHANGE_NOT_FOUND: synthetic-file-private';
+            change.status = args.input.approved ? 'applied' : 'rejected';
+            const result = { change: structuredClone(change) };
+            Object.assign(chatStatus(args.input.conversationId), { running: false, phase: null });
+            if (state.holdFileDecisionReply) await new Promise(resolve => { state.releaseFileDecision = resolve; });
+            if (state.loseFileDecisionReply) { state.loseFileDecisionReply = false; throw 'IPC_TIMEOUT: synthetic-file-private'; }
+            return result;
           }
           if (command === "conversation_chat_submit") {
             const input = args.input;
@@ -578,6 +598,93 @@ test("迟到授权和旧状态不能覆盖当前会话或已撤销权限，目�
   }
   await page.keyboard.press('Escape');
   assert.equal(await trigger.evaluate(element => element === document.activeElement), true);
+}, true));
+
+test("文件修改先读取差异才可批准，丢失回复核对结果，深浅窄窗支持安全审阅", async () => fixture(async page => {
+  await page.getByLabel('消息内容').fill('保留待审阅草稿');
+  await page.evaluate(() => {
+    window.fixture.fileChanges[1] = { id: 'edit-one', path: 'docs/README.md', status: 'pending' };
+    window.fixture.filePreviews['edit-one'] = { before: '# 原说明\r\n<img src=x>\r\n', after: '# 新说明\r\n<img src=x>\r\n' };
+    Object.assign(window.fixture.statuses[1], { running: true, phase: 'approval' });
+    window.fixture.holdFilePreview = true;
+    window.fixture.loseFileDecisionReply = true;
+  });
+  await page.getByText('等待批准文件修改...', { exact: true }).waitFor();
+  await page.getByRole('button', { name: '查看差异', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: '审阅文件修改', exact: true });
+  const approve = dialog.getByRole('button', { name: '批准并写入', exact: true });
+  assert.equal(await approve.isDisabled(), true);
+  assert.equal(await page.evaluate(() => window.fixture.fileDecisionArgs?.length ?? 0), 0);
+  await page.waitForFunction(() => typeof window.fixture.releaseFilePreview === 'function');
+  await page.evaluate(() => { window.fixture.holdFilePreview = false; window.fixture.releaseFilePreview(); });
+  await approve.waitFor({ state: 'visible' });
+  await page.waitForFunction(() => ![...document.querySelectorAll('dialog button')].find(button => button.textContent === '批准并写入')?.disabled);
+  assert.match(await dialog.getByLabel('文件差异', { exact: true }).innerText(), /− # 原说明/);
+  assert.match(await dialog.getByLabel('文件差异', { exact: true }).innerText(), /\+ # 新说明/);
+  assert.equal(await dialog.locator('img').count(), 0);
+  await dialog.getByText('完整文件', { exact: true }).click();
+  assert.equal(await dialog.locator('pre.transcript-content').count(), 2);
+  for (const theme of ['light', 'dark']) {
+    await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, theme);
+    await page.setViewportSize({ width: 390, height: 844 });
+    const box = await dialog.boundingBox();
+    assert.ok(box.x >= 0 && box.x + box.width <= 390 && box.y >= 0 && box.y + box.height <= 844);
+  }
+  await approve.click();
+  await dialog.getByText('已写入', { exact: true }).waitFor();
+  assert.equal(await dialog.getByRole('alert').count(), 0);
+  assert.deepEqual(await page.evaluate(() => window.fixture.fileDecisionArgs), [{ conversationId: 1, changeId: 'edit-one', approved: true }]);
+  await page.keyboard.press('Escape');
+  assert.equal(await page.getByLabel('消息内容').inputValue(), '保留待审阅草稿');
+  assert.equal((await page.locator('body').innerText()).includes('synthetic-file-private'), false);
+}, true));
+
+test("迟到差异和决定不串会话，旧轮询不恢复待批准，新提案不被旧操作锁住", async () => fixture(async page => {
+  await page.evaluate(() => {
+    window.fixture.fileChanges[1] = { id: 'edit-one', path: 'README.md', status: 'pending' };
+    window.fixture.filePreviews['edit-one'] = { before: '原内容', after: '修改内容' };
+    Object.assign(window.fixture.statuses[1], { running: true, phase: 'approval' });
+    window.fixture.holdFilePreview = true;
+  });
+  await page.getByRole('button', { name: '查看差异', exact: true }).click();
+  await page.waitForFunction(() => typeof window.fixture.releaseFilePreview === 'function');
+  await page.keyboard.press('Escape');
+  await page.getByRole('button', { name: /会话乙/ }).click();
+  await page.getByLabel('消息内容').fill('乙草稿');
+  await page.evaluate(() => { window.fixture.holdFilePreview = false; window.fixture.releaseFilePreview(); });
+  assert.equal(await page.getByRole('button', { name: '查看差异', exact: true }).count(), 0);
+  assert.equal(await page.getByLabel('消息内容').inputValue(), '乙草稿');
+  await page.getByRole('button', { name: /会话甲/ }).click();
+  await page.getByRole('button', { name: '查看差异', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: '审阅文件修改', exact: true });
+  await dialog.getByLabel('文件差异', { exact: true }).waitFor();
+  await page.evaluate(() => { window.fixture.holdStatus = 1; });
+  await page.waitForFunction(() => typeof window.fixture.releaseStatus === 'function');
+  await dialog.getByRole('button', { name: '拒绝', exact: true }).click();
+  await dialog.getByText('已拒绝', { exact: true }).waitFor();
+  await page.evaluate(() => { window.fixture.holdStatus = null; window.fixture.releaseStatus(); });
+  assert.equal(await dialog.getByRole('button', { name: '批准并写入', exact: true }).count(), 0);
+  await page.keyboard.press('Escape');
+  await page.evaluate(() => {
+    window.fixture.fileChanges[1] = { id: 'edit-two', path: 'two.md', status: 'pending' };
+    window.fixture.filePreviews['edit-two'] = { before: 'a', after: 'b' };
+    window.fixture.holdFileDecisionReply = true;
+  });
+  await page.getByTitle('two.md', { exact: true }).waitFor();
+  await page.getByRole('button', { name: '查看差异', exact: true }).click();
+  await dialog.getByLabel('文件差异', { exact: true }).waitFor();
+  await dialog.getByRole('button', { name: '批准并写入', exact: true }).click();
+  await page.waitForFunction(() => typeof window.fixture.releaseFileDecision === 'function');
+  await page.evaluate(() => {
+    window.fixture.fileChanges[1] = { id: 'edit-three', path: 'three.md', status: 'pending' };
+    window.fixture.filePreviews['edit-three'] = { before: 'c', after: 'd' };
+  });
+  await page.getByTitle('three.md', { exact: true }).waitFor();
+  await page.evaluate(() => { window.fixture.holdFileDecisionReply = false; window.fixture.releaseFileDecision(); });
+  await page.getByRole('button', { name: '查看差异', exact: true }).click();
+  await dialog.getByLabel('文件差异', { exact: true }).waitFor();
+  assert.equal(await dialog.getByRole('button', { name: '批准并写入', exact: true }).isEnabled(), true);
+  assert.match(await dialog.innerText(), /three.md/);
 }, true));
 
 test("切换会话不终止原生成，迟到状态不覆盖当前会话，返回后可停止", async () => fixture(async (page) => {

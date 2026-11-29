@@ -65,6 +65,7 @@ export default function ConversationDirectory({ conversationId, state, disabled,
       <header><strong>会话目录</strong><button type="button" aria-label="关闭目录权限" onClick={() => dialog.current?.close()}>×</button></header>
       <p className="context-model">{state.workspace?.name ?? "尚未选择目录"}</p>
       <p>授权后，助手可读取目录内的非隐藏文本，并将内容写入对话、发送给模型服务商。撤销不会删除已有内容。</p>
+      <p>文件修改需逐次查看差异并批准，读取授权不会自动允许写入。</p>
       <div className="provider-actions">
         <button type="button" disabled={disabled || action !== ""} onClick={() => void change("choose")}>{action === "choose" ? "选择中..." : state.workspace ? "切换目录" : "选择目录"}</button>
         {state.workspaceGrant ? <button type="button" disabled={locked || action !== ""} onClick={() => void change("revoke")}>{action === "revoke" ? "撤销中..." : "撤销授权"}</button> :

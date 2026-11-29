@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, mkdir, rm, writeFile, symlink } from "node:fs/promises";
+import { mkdtemp, mkdir, link, readFile, readdir, rm, writeFile, symlink } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -110,7 +110,18 @@ async function fixture(context: TestContext) {
     enableThinking(text: string) { thinking = text; },
     finishThinking() { finishThinking(); },
     setScript(code: string, repeat = false, tool: "codemode" | "python" = "codemode") { script = code; repeatScript = repeat; scriptTool = tool; toolArguments = null; },
-    setTool(name: "workspace_list" | "workspace_read", args: Record<string, unknown>) { script = ""; repeatScript = false; scriptTool = name; toolArguments = args; },
+    setTool(name: "workspace_list" | "workspace_read" | "workspace_propose_edit", args: Record<string, unknown>) { script = ""; repeatScript = false; scriptTool = name; toolArguments = args; },
+    async pendingChange() {
+      const deadline = Date.now() + 5000;
+      while (true) {
+        const status = await request("conversation.chat.status", { conversationId: conversation.id });
+        assert.ok(status.success);
+        const change = status.result.fileChange as { id: string; path: string; status: string } | null;
+        if (change?.status === "pending") { assert.equal(status.result.phase, "approval"); return change; }
+        assert.ok(Date.now() < deadline, "the native edit tool reaches approval");
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+    },
     input(content = "你好") { return { conversationId: conversation.id, requestId: randomUUID(), providerId: config.id, modelId: config.modelId, content }; },
     async reopen() { await host.close(); host = await DurableHost.open(directory, credentials); },
   };
@@ -402,6 +413,105 @@ test("revocation rejects an in-flight directory result and stale revocation cann
   assert.equal(f.host.workspace.authorization(f.conversation.id)?.id, nextId);
   await f.request("workspace.close", { workspaceId });
   assert.equal(f.host.workspace.authorization(f.conversation.id), null);
+});
+
+test("native file edits await explicit review, bind the conversation and apply once while preserving BOM and CRLF", { timeout: 20_000 }, async context => {
+  const f = await fixture(context);
+  const root = join(f.directory, "project"); await mkdir(root);
+  const path = join(root, "README.md");
+  const before = "\uFEFF# 项目\r\n原内容😀\r\n";
+  await writeFile(path, before);
+  const chosen = await f.request("workspace.open", { path: root }); assert.ok(chosen.success);
+  const allowed = await f.request("conversation.workspace.authorize", { conversationId: f.conversation.id, workspaceId: (chosen.result.workspace as { id: string }).id });
+  assert.ok(allowed.success);
+  f.setTool("workspace_propose_edit", { grantId: (allowed.result.grant as { id: string }).id, path: "README.md", oldText: "原内容😀", newText: "已审阅的内容😀" });
+  const input = f.input("修改项目说明");
+  const submitted = await f.request("conversation.chat.submit", input); assert.ok(submitted.success);
+  const change = await f.pendingChange();
+  assert.equal(await readFile(path, "utf8"), before, "a proposal never writes before approval");
+  assert.equal(f.calls.length, 1, "the same native tool task waits for the user");
+  const preview = await f.request("conversation.workspace.change", { conversationId: f.conversation.id, changeId: change.id });
+  assert.ok(preview.success);
+  assert.equal(preview.result.before, before);
+  assert.equal(preview.result.after, before.replace("原内容😀", "已审阅的内容😀"));
+  assert.equal(JSON.stringify(preview).includes(root), false);
+  const other = await createUserConversation(f.host.harness, randomUUID(), "另一会话");
+  const foreign = await f.request("conversation.workspace.decide", { conversationId: other.id, changeId: change.id, approved: true });
+  assert.ok(!foreign.success && foreign.error.code === "WORKSPACE_CHANGE_NOT_FOUND");
+  const decision = { conversationId: f.conversation.id, changeId: change.id, approved: true };
+  const approved = await Promise.all([f.request("conversation.workspace.decide", decision), f.request("conversation.workspace.decide", decision)]);
+  assert.ok(approved.every(result => result.success));
+  assert.equal((await f.settled(submitted.result.submissionId)).status, "done");
+  assert.equal(await readFile(path, "utf8"), preview.result.after);
+  assert.deepEqual(await readdir(root), ["README.md"], "the replacement leaves no temporary files");
+  assert.match(JSON.stringify(f.calls.at(-1)?.messages), /applied/);
+  assert.equal(f.calls.length, 2);
+  await writeFile(path, "后续外部修改");
+  assert.ok((await f.request("conversation.workspace.decide", decision)).success);
+  const duplicate = await f.request("conversation.chat.submit", input); assert.ok(duplicate.success);
+  assert.equal(duplicate.result.submissionId, submitted.result.submissionId);
+  assert.equal(await readFile(path, "utf8"), "后续外部修改", "duplicate approval cannot execute the edit again");
+  const history = await f.request("conversation.entries", { conversationId: f.conversation.id, limit: 20 });
+  assert.ok(history.success); assert.match(JSON.stringify(history.result), /pi.tool-result.*applied/);
+});
+
+test("file proposals reject stale content and ambiguous edits; rejection, revocation, stop and restart never auto-approve", { timeout: 20_000 }, async context => {
+  const f = await fixture(context);
+  const root = join(f.directory, "project"); await mkdir(root);
+  const path = join(root, "README.md"); await writeFile(path, "original");
+  const chosen = await f.request("workspace.open", { path: root }); assert.ok(chosen.success);
+  const workspaceId = (chosen.result.workspace as { id: string }).id;
+  let grantId = "";
+  async function authorize() {
+    const response = await f.request("conversation.workspace.authorize", { conversationId: f.conversation.id, workspaceId });
+    assert.ok(response.success); grantId = (response.result.grant as { id: string }).id;
+  }
+  await authorize();
+  async function start() {
+    f.setTool("workspace_propose_edit", { grantId, path: "README.md", oldText: "original", newText: "replacement" });
+    const submitted = await f.request("conversation.chat.submit", f.input("提出修改")); assert.ok(submitted.success);
+    return { submissionId: submitted.result.submissionId, change: await f.pendingChange() };
+  }
+  const stale = await start();
+  await writeFile(path, "external edit");
+  assert.ok((await f.request("conversation.workspace.decide", { conversationId: f.conversation.id, changeId: stale.change.id, approved: true })).success);
+  await f.settled(stale.submissionId);
+  assert.equal(await readFile(path, "utf8"), "external edit");
+  assert.match(JSON.stringify(f.calls.at(-1)?.messages), /WORKSPACE_FILE_CHANGED/);
+  await writeFile(path, "original");
+  const rejected = await start();
+  assert.ok((await f.request("conversation.workspace.decide", { conversationId: f.conversation.id, changeId: rejected.change.id, approved: false })).success);
+  await f.settled(rejected.submissionId);
+  assert.match(JSON.stringify(f.calls.at(-1)?.messages), /rejected/);
+  const revoked = await start();
+  await f.request("conversation.workspace.revoke", { conversationId: f.conversation.id, grantId });
+  await f.settled(revoked.submissionId);
+  assert.equal(f.host.workspace.changeState(f.conversation.id), null);
+  await authorize();
+  const stopped = await start();
+  await f.request("conversation.chat.abort", { conversationId: f.conversation.id });
+  await f.settled(stopped.submissionId);
+  const interrupted = await start();
+  await f.reopen(); await f.settled(interrupted.submissionId);
+  assert.equal(f.host.workspace.changeState(f.conversation.id), null);
+  assert.equal(await readFile(path, "utf8"), "original");
+  const staleApproval = await f.request("conversation.workspace.decide", { conversationId: f.conversation.id, changeId: interrupted.change.id, approved: true });
+  assert.ok(!staleApproval.success);
+  const reopened = await f.request("workspace.open", { path: root }); assert.ok(reopened.success);
+  const renewed = await f.request("conversation.workspace.authorize", { conversationId: f.conversation.id, workspaceId: (reopened.result.workspace as { id: string }).id });
+  assert.ok(renewed.success); grantId = (renewed.result.grant as { id: string }).id;
+  await writeFile(path, "original original");
+  f.setTool("workspace_propose_edit", { grantId, path: "README.md", oldText: "original", newText: "replacement" });
+  const ambiguous = await f.request("conversation.chat.submit", f.input()); assert.ok(ambiguous.success);
+  await f.settled(ambiguous.result.submissionId);
+  assert.match(JSON.stringify(f.calls.at(-1)?.messages), /WORKSPACE_EDIT_NOT_UNIQUE/);
+  assert.equal(await readFile(path, "utf8"), "original original");
+  await link(path, join(root, "alias.md"));
+  f.setTool("workspace_propose_edit", { grantId, path: "README.md", oldText: "original original", newText: "replacement" });
+  const linked = await f.request("conversation.chat.submit", f.input()); assert.ok(linked.success);
+  await f.settled(linked.result.submissionId);
+  assert.match(JSON.stringify(f.calls.at(-1)?.messages), /WORKSPACE_PATH_DENIED/);
+  assert.equal(await readFile(path, "utf8"), "original original");
 });
 
 test("native chat submits idempotently, carries context and restores transcript and model after reopen", { timeout: 20_000 }, async (context) => {
