@@ -28,6 +28,7 @@ async function fixture(context: TestContext) {
   let thinking: string | null = null;
   let script: string | null = null;
   let repeatScript = false;
+  let scriptRounds = Infinity;
   let scriptTool = "codemode";
   let toolArguments: Record<string, unknown> | null = null;
   let finishThinking = () => {};
@@ -45,7 +46,7 @@ async function fixture(context: TestContext) {
     response.writeHead(200, { "content-type": "text/event-stream" });
     if (script !== null && (JSON.stringify(body.tools) ?? "").includes('"' + scriptTool + '"')) {
       const code = script;
-      if (!repeatScript) script = null;
+      if (!repeatScript || --scriptRounds === 0) script = null;
       response.write(`data: ${JSON.stringify({ id: "chat-local", choices: [{ index: 0, delta: { role: "assistant", tool_calls: [
         { index: 0, id: "sandbox-call-" + calls.length, type: "function", function: { name: scriptTool, arguments: JSON.stringify(toolArguments ?? { code }) } },
       ] }, finish_reason: "tool_calls" }] })}\n\n`);
@@ -109,7 +110,8 @@ async function fixture(context: TestContext) {
     disableUsage() { reportUsage = false; },
     enableThinking(text: string) { thinking = text; },
     finishThinking() { finishThinking(); },
-    setScript(code: string, repeat = false, tool: "codemode" | "python" = "codemode") { script = code; repeatScript = repeat; scriptTool = tool; toolArguments = null; },
+    setScript(code: string, repeat = false, tool: "codemode" | "python" = "codemode") { script = code; repeatScript = repeat; scriptRounds = Infinity; scriptTool = tool; toolArguments = null; },
+    setScriptRounds(code: string, rounds: number) { script = code; repeatScript = true; scriptRounds = rounds; scriptTool = "codemode"; toolArguments = null; },
     setTool(name: "workspace_list" | "workspace_read" | "workspace_propose_edit" | "workspace_propose_create", args: Record<string, unknown>) { script = ""; repeatScript = false; scriptTool = name; toolArguments = args; },
     async pendingChange() {
       const deadline = Date.now() + 5000;
@@ -219,6 +221,40 @@ test("sandbox clamps model-requested deadlines and output, contains memory exhau
   const limited = await f.request("conversation.chat.status", { conversationId: f.conversation.id });
   assert.ok(limited.success && limited.result.failureReason === "turn_limit");
   assert.equal(f.calls.length - before, 3, "Durable bounds repeated tool rounds without a second scheduler");
+});
+
+test("native tool-round budget permits multi-step work, caps loops and survives retries, reopen and stop", { timeout: 20_000 }, async context => {
+  const f = await fixture(context);
+  const input = { ...f.input("分步计算后总结"), sandbox: true, toolRounds: 6 };
+  f.setScriptRounds("return 21 * 2;", 4);
+  const submitted = await f.request("conversation.chat.submit", input); assert.ok(submitted.success);
+  assert.equal((await f.settled(submitted.result.submissionId)).status, "done");
+  assert.equal(f.calls.length, 5, "four native tool rounds can finish with a model answer under budget six");
+  const conflict = await f.request("conversation.chat.submit", { ...input, toolRounds: 3 });
+  assert.ok(!conflict.success && conflict.error.code === "REQUEST_ID_CONFLICT");
+  await f.reopen();
+  const status = await f.request("conversation.chat.status", { conversationId: f.conversation.id }); assert.ok(status.success);
+  assert.equal(status.result.toolRounds, 6); assert.equal(status.result.toolProgress, null);
+  const duplicate = await f.request("conversation.chat.submit", input); assert.ok(duplicate.success);
+  assert.equal(duplicate.result.submissionId, submitted.result.submissionId); assert.equal(f.calls.length, 5);
+  for (const toolRounds of [0, 13, 1.5]) {
+    const invalid = await f.request("conversation.chat.submit", { ...f.input(), sandbox: true, toolRounds });
+    assert.ok(!invalid.success && invalid.error.code === "INVALID_PARAMS");
+  }
+  f.setScript("return 1;", true);
+  const looping = await f.request("conversation.chat.submit", { ...f.input(), sandbox: true, toolRounds: 6 }); assert.ok(looping.success);
+  assert.equal((await f.settled(looping.result.submissionId)).status, "unanswered");
+  assert.equal(f.calls.length, 11, "the native limit ends repeated tool requests at six");
+  f.setScript("while (true) {}", true);
+  const running = await f.request("conversation.chat.submit", { ...f.input(), sandbox: true, toolRounds: 12 }); assert.ok(running.success);
+  const deadline = Date.now() + 5000;
+  while (true) {
+    const snapshot = await f.request("conversation.chat.status", { conversationId: f.conversation.id }); assert.ok(snapshot.success);
+    if (snapshot.result.phase === "computing") { assert.deepEqual(snapshot.result.toolProgress, { used: 1, limit: 12 }); break; }
+    assert.ok(Date.now() < deadline); await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  await f.request("conversation.chat.abort", { conversationId: f.conversation.id });
+  assert.equal((await f.settled(running.result.submissionId)).status, "unanswered");
 });
 
 test("Python sandbox runs standard-library calculations without host files, environment, network or processes", { timeout: 30_000 }, async context => {

@@ -443,6 +443,8 @@ pre,code,kbd { font-family:var(--mono-font); }
 .file-diff span { display:block; min-width:max-content; }
 .diff-removed { background:color-mix(in srgb,#ed7575 12%,transparent); color:var(--text); }
 .diff-added { background:color-mix(in srgb,#4abf91 16%,transparent); color:var(--text); }
+.tool-rounds { display:inline-flex; align-items:center; gap:5px; font-size:11px; white-space:nowrap; }
+.tool-rounds select { width:48px; padding:4px; min-height:28px; font-size:11px; }
 [data-motion-paused="true"] .context-usage-dialog { animation-play-state:paused !important; }
 @media(max-width:900px) { .context-usage { margin-left:0; } }
 @media(forced-colors:active) { .context-vial { border-color:ButtonText; } .context-vial i { background:Highlight; } }

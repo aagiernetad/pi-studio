@@ -180,6 +180,7 @@ async function fixture(run, withChat = false) {
             current.model = { providerId: input.providerId, modelId: input.modelId };
             current.thinkingLevel = input.thinkingLevel ?? "off";
             current.sandbox = input.sandbox ?? false;
+            current.toolRounds = current.sandbox || state.directoryGrants?.[input.conversationId] ? input.toolRounds ?? 3 : 3;
             if (state.nextContextUsage) { state.contextUsages ??= {}; state.contextUsages[input.conversationId] = { ...structuredClone(state.nextContextUsage), conversationId: input.conversationId, latestEntryId: id * 2 }; }
             current.running = !!state.slowChat;
             current.canResume = false;
@@ -483,24 +484,31 @@ test("聊天超时重试保留同一请求，历史直接显示消息正文", as
   assert.equal(await chat.getByLabel('消息内容').inputValue(), '');
 }, true));
 
-test("沙箱开关按会话恢复，未知提交重试保留原权限，代码与结果按纯文本显示", async () => fixture(async page => {
+test("沙箱和工具轮次按会话恢复，未知提交重试保留原参数，代码与结果按纯文本显示", async () => fixture(async page => {
   const chat = page.locator('.chat-panel');
   const checkbox = chat.getByRole('checkbox', { name: '沙箱计算', exact: true });
   assert.equal(await checkbox.isChecked(), false);
   await checkbox.check();
+  const rounds = chat.getByRole('combobox', { name: '工具轮次', exact: true });
+  assert.equal(await rounds.inputValue(), '3');
+  assert.equal(await rounds.locator('option').count(), 12);
+  await rounds.selectOption('6');
   await page.evaluate(() => { window.fixture.failSubmitOnce = true; });
   await chat.getByLabel('消息内容').fill('帮我计算');
   await chat.getByRole('button', { name: '发送消息', exact: true }).click();
   await chat.getByRole('button', { name: '重试同一请求', exact: true }).waitFor();
   assert.equal(await checkbox.isDisabled(), true);
+  assert.equal(await rounds.isDisabled(), true);
   await page.getByRole('button', { name: /会话乙/ }).click();
   assert.equal(await checkbox.isChecked(), false);
   await page.getByRole('button', { name: /会话甲/ }).click();
   assert.equal(await checkbox.isChecked(), true);
+  assert.equal(await rounds.inputValue(), '6');
   await chat.getByRole('button', { name: '重试同一请求', exact: true }).click();
   const inputs = await page.evaluate(() => window.fixture.submitArgs);
   assert.deepEqual(inputs[0], inputs[1]);
   assert.equal(inputs[0].sandbox, true);
+  assert.equal(inputs[0].toolRounds, 6);
   await page.evaluate(() => {
     window.fixture.entries[1] = [
       { id: 2, kind: 'pi.assistant', data: null, model: [{ role: 'assistant', content: [
@@ -509,10 +517,16 @@ test("沙箱开关按会话恢复，未知提交重试保留原权限，代码�
       ], stopReason: 'toolUse' }] },
       { id: 3, kind: 'pi.tool-result', data: { diagnostics: [] }, model: [{ role: 'toolResult', toolName: 'codemode', content: [{ type: 'text', text: '<img src=x>\n42' }], isError: false }] },
     ];
-    Object.assign(window.fixture.statuses[1], { running: true, phase: 'computing' });
+    Object.assign(window.fixture.statuses[1], { running: true, phase: 'computing', toolProgress: { used: 2, limit: 6 } });
   });
   await page.getByRole('button', { name: '刷新历史', exact: true }).click();
-  await chat.getByText('正在计算...', { exact: true }).waitFor();
+  await chat.getByRole('status').filter({ hasText: /正在计算.*工具 2 \/ 6/ }).waitFor();
+  for (const theme of ['light', 'dark']) {
+    await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, theme);
+    await page.setViewportSize({ width: 390, height: 844 });
+    const box = await rounds.boundingBox();
+    assert.ok(box.x >= 0 && box.x + box.width <= 390);
+  }
   const calculation = page.locator('.transcript-list details.chat-notes').filter({ hasText: 'JavaScript' });
   assert.equal(await calculation.getAttribute('open'), null);
   await calculation.locator('summary').click();

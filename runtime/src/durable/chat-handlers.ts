@@ -14,6 +14,7 @@ const SubmitParams = ConversationParams.extend({
   modelId: z.string().trim().min(1).max(256), content: z.string().trim().min(1).max(8000),
   thinkingLevel: z.enum(["off", "minimal", "low", "medium", "high", "xhigh", "max"]).default("off"),
   sandbox: z.boolean().default(false),
+  toolRounds: z.number().int().min(1).max(12).default(3),
 });
 const ResumeParams = ConversationParams.extend({ requestId: z.uuid() });
 const ResetParams = ConversationParams.extend({ requestId: z.uuid() });
@@ -91,6 +92,7 @@ export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: Dur
       if (prior.type !== "input" || !metadata || typeof metadata !== "object" || Array.isArray(metadata) ||
         metadata.providerId !== input.providerId || metadata.modelId !== input.modelId ||
         (metadata.thinkingLevel ?? "off") !== input.thinkingLevel || (metadata.sandbox ?? false) !== input.sandbox ||
+        (metadata.toolRounds ?? 3) !== input.toolRounds ||
         entry?.model?.[0]?.role !== "user" || entry.model[0].content !== input.content) {
         throw new RuntimeApplicationError("REQUEST_ID_CONFLICT", "Request id was used for another input.");
       }
@@ -113,11 +115,11 @@ export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: Dur
         const tools = extensions.flatMap(extension => extension.tools ?? []);
         const id = await conversation.submit(tx, {
           type: "input", requestId: input.requestId, content: input.content, whenBusy: "reject",
-          entry: { kind: "studio.chat-input", data: { providerId: input.providerId, modelId: input.modelId, thinkingLevel: input.thinkingLevel, sandbox: input.sandbox, workspaceGrantId: grant?.id ?? null } },
+          entry: { kind: "studio.chat-input", data: { providerId: input.providerId, modelId: input.modelId, thinkingLevel: input.thinkingLevel, sandbox: input.sandbox, toolRounds: input.toolRounds, workspaceGrantId: grant?.id ?? null } },
         });
         await configure(tx, conversation.id, {
           model: { provider: input.providerId, modelId: input.modelId },
-          tools, extensions, modelTools: tools, thinkingLevel: input.thinkingLevel, maxTurns: tools.length ? 3 : 1,
+          tools, extensions, modelTools: tools, thinkingLevel: input.thinkingLevel, maxTurns: tools.length ? input.toolRounds : 1,
         });
         return id;
       }, BACKGROUND_CONTEXT);
@@ -215,6 +217,7 @@ export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: Dur
       const latest = await tx.latestEntryId(conversation.id);
       const contextReset = Boolean(latest && (await tx.entry(latest))?.kind === ResetEntry.kind);
       const agent = await tx.doc(AgentDoc, conversation.id);
+      const toolsEnabled = Array.isArray(agent.tools) && agent.tools.length > 0;
       const live = await tx.doc(LiveDoc, conversation.id);
       const content = live.run ? live.generation?.message?.content ?? [] : [];
       const thinking = content.flatMap(item => item.type === "thinking" && !item.redacted ? [item.thinking] : []).join("\n");
@@ -232,6 +235,8 @@ export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: Dur
         model: agent.model ? { providerId: agent.model.provider, modelId: agent.model.modelId } : null,
         thinkingLevel: agent.thinkingLevel ?? "off",
         sandbox: Array.isArray(agent.extensions) && agent.extensions.includes("codemode"),
+        toolRounds: toolsEnabled ? agent.maxTurns ?? 3 : 3,
+        toolProgress: live.run && toolsEnabled ? { used: live.run.turns, limit: agent.maxTurns ?? 3 } : null,
         workspace: host.workspace.state().workspace,
         workspaceGrant: host.workspace.authorization(conversation.id),
         fileChange,
