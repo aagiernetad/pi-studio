@@ -348,12 +348,6 @@ test("Python sandbox bounds memory, output and execution time, supports cancella
   context.after(() => { if (isolated.exitCode === null) isolated.kill(); });
   isolated.stdin.end("while True: pass");
   assert.equal((await once(isolated, "close"))[0], 124, "the child deadline survives without the Runtime watchdog");
-  const stop = new AbortController();
-  const checks = [f.host.sandbox.checkPython("x = 1", stop.signal), f.host.sandbox.checkPython("x = 2", stop.signal)];
-  const stopped = checks.map(check => assert.rejects(check, { name: "AbortError" }));
-  await assert.rejects(f.host.sandbox.checkPython("x = 3", stop.signal), /Sandbox is busy/);
-  stop.abort(); await Promise.all(stopped);
-  assert.equal((await f.host.sandbox.checkPython("x = 4", new AbortController().signal)).valid, true, "cancellation releases the shared worker slots after exit");
 });
 
 test("directory tools require conversation grants, page bounded text and reject hidden, linked and outside paths", { timeout: 30_000 }, async context => {
@@ -428,7 +422,7 @@ test("syntax checking keeps directory grants and path boundaries and never falls
   const input = f.input("检查已授权文件的语法");
   const admitted = await f.request("conversation.chat.submit", input); assert.ok(admitted.success);
   await f.settled(admitted.result.submissionId);
-  assert.equal(JSON.stringify(f.calls[0]?.tools).includes('"workspace_check"'), true, "Python syntax checking is available without desktop helpers");
+  assert.equal(JSON.stringify(f.calls[0]?.tools).includes('"workspace_check"'), canCheckJavaScript());
   // Exercise the registered native tool even where desktop isolation is unavailable.
   // Such a recovered configuration must reject safely rather than execute on the host.
   const check = f.host.workspaceTools.tools?.find(tool => tool.name === "workspace_check"); assert.ok(check);
@@ -451,18 +445,6 @@ test("syntax checking keeps directory grants and path boundaries and never falls
     await writeFile(join(root, "index.mjs"), "const = 1;");
     assert.match(await run({ grantId, path: "index.mjs" }), /"valid":false.*SyntaxError/);
   } else assert.match(output, /CHECK_UNAVAILABLE/);
-  const python = "\ufeff名称 = '中文😀'\nif 1 is 1: pass\nraise RuntimeError('must not execute')\n";
-  await writeFile(join(root, "main.py"), python);
-  const pyReport = JSON.parse(await run({ grantId, path: "main.py" })) as { valid: boolean; sha256: string; format: string };
-  assert.equal(pyReport.valid, true); assert.equal(pyReport.format, "python");
-  assert.equal(pyReport.sha256, createHash("sha256").update(python).digest("hex"));
-  await writeFile(join(root, "main.py"), "def broken(:\n    pass\n");
-  assert.match(await run({ grantId, path: "main.py" }), /"valid":false.*SyntaxError/);
-  // The file limit is distinct from the 16000-character general computation tool limit.
-  await writeFile(join(root, "main.py"), "#" + "x".repeat(65535));
-  assert.match(await run({ grantId, path: "main.py" }), /"valid":true/);
-  await writeFile(join(root, "main.py"), "#" + "x".repeat(65536));
-  assert.match(await run({ grantId, path: "main.py" }), /WORKSPACE_FILE_TOO_LARGE/);
   for (const [path, error] of [[".hidden.js", "WORKSPACE_FILE_UNSUPPORTED"], ["../outside.js", "WORKSPACE_FILE_UNSUPPORTED"],
     ["escape/outside.js", "WORKSPACE_PATH_DENIED"], ["README.md", "WORKSPACE_FILE_UNSUPPORTED"], ["large.js", "WORKSPACE_FILE_TOO_LARGE"]]) {
     assert.match(await run({ grantId, path }), new RegExp(error!));

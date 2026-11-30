@@ -29,7 +29,7 @@ pnpm tauri dev
 - “工作区”通过系统对话框选择目录，支持目录浏览、筛选和只读文件预览。当前限 UTF-8 文本 / 代码、单文件 64 KiB、每目录最多 200 项；预览内容不会自动发送给模型，重启需重新选择目录。
 - 输入区“目录”可为当前会话单独授权只读访问。助手随后可按需浏览目录、分页读取非隐藏文本，内容会进入对话并发送给模型服务商。生成中也可撤销；切换 / 关闭工作目录、重启均清除授权，分支会话需要重新授权。撤销不删除已有历史内容。
 - 助手可对已授权目录中的现有文本文件提交修改提案，也可在已有目录中提议新建文本文件。点击“查看差异”审阅，再选择“批准并写入”或“拒绝”；批准前不会写文件，原文件已变化或新建路径已存在时拒绝覆盖。支持查看完整文件，等待期间可停止生成或撤销目录权限；重启不自动执行未完成提案。当前不支持新建目录、删除或批量修改。
-- 授权目录后可让助手“检查 main.py 的语法”或“检查 index.mjs 的语法”，也可在批准修改后检查。支持单个 .py / .js / .mjs / .cjs 文件，沿用 64 KiB 限制；结果展示语法诊断。Python 使用现有 CPython 3.11 WASM 沙箱，JavaScript 使用 Windows 桌面的 AppContainer 固定 Node --check；均不执行被检查脚本、不加载项目依赖、不修改文件，无需 Docker 或系统 Python。它不代表测试或类型检查通过；.js 按项目选择 module / commonjs，.mjs / .cjs 按扩展名识别。Python 3.12 及更新语法可能无法通过当前解释器的检查。
+- Windows 桌面中，授权目录后可让助手“检查 index.mjs 的语法”，也可在批准修改后检查。支持单个 .js / .mjs / .cjs 文件，沿用 64 KiB 限制；结果展示语法诊断。检查在系统 AppContainer 内运行固定 Node --check，不执行脚本、不加载项目依赖、不修改文件，无需 Docker。它不代表测试或类型检查通过；.js 按项目选择 module / commonjs，.mjs / .cjs 按扩展名识别。
 - 启用工具后可调整“工具轮次”：默认 3 轮，可选 1～12 轮，生成时显示已开始的轮次和上限。同一轮可包含多个工具调用；达到上限后结束生成，可能尚无最终总结，可发送新消息继续。提高上限可能增加模型费用，不会扩大工具权限或跳过文件批准。
 - “大纲”搜索当前已加载问题，沿分页加载更早问题；Alt + ↑ / ↓ 可跳转问题，输入时不接管快捷键。
 - 草稿只在本次打开期间保留。生成中退出后，未完成请求可能在重启恢复并再次调用模型；需要结束时先停止生成。
@@ -49,4 +49,6 @@ pnpm run ui:test
 
 React → Tauri Rust commands/events → JSONL IPC V1 → Node Runtime → Pi Durable / SQLite。Node 是 Durable Storage 的唯一所有者，Pi Durable 负责执行、调度、Checkpoint 与恢复。服务商和 Harness 共享一套 Models。
 
-当前支持文本聊天、隔离 Python / JavaScript 计算、目录读取、逐次批准的文本修改和 Python / JavaScript 隔离语法检查，尚未开放终端或 Router / Worker 自主工作流。目录工具复用 Node 路径边界校验，不向计算或检查进程挂载本机项目，也不是针对恶意本地进程的文件访问隔离。普通使用不要求 Docker；后续项目命令仍需独立授权与隔离，Docker 仅作为可选后端。架构边界见 [ADR-0001](docs/architecture/0001-runtime-boundaries.md)，逐步实现与验证记录见 docs/development。
+项目采用 TypeScript / React、Rust 和 Node.js 开发，常规开发流程不需要系统 Python。WASM Python 计算工具属于可选产品能力，不是项目开发语言或必须安装的运行环境。
+
+当前支持文本聊天、隔离 Python / JavaScript 计算、目录读取、逐次批准的文本修改和 Windows 隔离语法检查，尚未开放终端或 Router / Worker 自主工作流。目录工具复用 Node 路径边界校验，不向计算或检查进程挂载本机项目，也不是针对恶意本地进程的文件访问隔离。普通使用不要求 Docker；后续项目命令仍需独立授权与隔离，Docker 仅作为可选后端。架构边界见 [ADR-0001](docs/architecture/0001-runtime-boundaries.md)，逐步实现与验证记录见 docs/development。

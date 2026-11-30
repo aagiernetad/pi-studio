@@ -7,6 +7,7 @@ import { RuntimeHandlerRegistry } from "../handlers/registry.js";
 import { supportsConnectionTest } from "../handlers/provider-test.js";
 import { getUserConversation } from "./conversations.js";
 import type { DurableHost } from "./host.js";
+import { canCheckJavaScript } from "./javascript-check.js";
 
 const ConversationParams = z.object({ conversationId: z.number().int().positive() }).strict();
 const SubmitParams = ConversationParams.extend({
@@ -112,7 +113,7 @@ export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: Dur
         checkThinkingLevel();
         const grant = host.workspace.authorization(conversation.id);
         const extensions = [...(input.sandbox ? [host.sandbox.extension] : []), ...(grant ? [host.workspaceTools] : [])];
-        const tools = extensions.flatMap(extension => extension.tools ?? []);
+        const tools = extensions.flatMap(extension => extension.tools ?? []).filter(tool => tool.name !== "workspace_check" || canCheckJavaScript());
         const id = await conversation.submit(tx, {
           type: "input", requestId: input.requestId, content: input.content, whenBusy: "reject",
           entry: { kind: "studio.chat-input", data: { providerId: input.providerId, modelId: input.modelId, thinkingLevel: input.thinkingLevel, sandbox: input.sandbox, toolRounds: input.toolRounds, workspaceGrantId: grant?.id ?? null } },
