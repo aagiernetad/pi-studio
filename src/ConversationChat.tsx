@@ -300,7 +300,7 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
       {status?.contextReset && <p className="provider-notice" role="status">已开始新上下文。此前消息仍可在历史中查看。</p>}
       {(status?.canResume || hasPendingResume) && <p className="muted">继续使用上次发送时的模型{status?.model ? `（${status.model.providerId} / ${status.model.modelId}）` : ""}{status?.thinkingLevel && status.thinkingLevel !== "off" ? `及推理强度“${thinkingLabels[status.thinkingLevel]}”` : ""}，不新增用户消息；会再次调用模型，可能产生费用。</p>}
       <details className="chat-notes"><summary>对话说明</summary><div><p className="muted">草稿在本次打开期间按会话保留。</p>      <p className="muted">发送会调用所选服务商，可能产生费用。开启沙箱计算后，助手可运行 Python 或 JavaScript；每次执行限时 3 秒，Python 内存 256 MiB、JavaScript 内存 32 MiB。Python 支持标准库，每次执行状态独立；沙箱无法访问本机文件、终端或网络。</p>
-      <p className="muted">工具轮次默认 3 轮，可调整为 1～12 轮；同一轮可包含多个调用，到达上限后结束生成，可能没有最终总结。提高上限可能增加模型费用。通过“目录”单独授权文件访问，修改和新建仍需逐次批准。撤销只阻止后续读取，已进入对话的文件内容仍会随上下文发送。</p>
+      <p className="muted">工具轮次默认 3 轮，可调整为 1～12 轮；同一轮可包含多个调用，到达上限后暂停，可点击“继续上次生成”沿用上次轮次上限继续。提高上限或继续生成可能增加模型费用。通过“目录”单独授权文件访问，修改和新建仍需逐次批准。撤销只阻止后续读取，已进入对话的文件内容仍会随上下文发送。</p>
       <p className="muted">生成期间退出后，未完成请求会在重启时恢复，可能再次调用模型；需要结束时请先停止生成。</p>
 </div></details>
       {status?.running && <div className="chat-live">
@@ -309,7 +309,7 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
         <ThinkingBlock text={status.partialThinking ?? ""} truncated={status.thinkingTruncated} />
         {status.partialText && <pre className="transcript-content">{status.partialText}</pre>}
       </div>}
-      {!status?.running && status?.failureReason && <p role="status" className="muted">{status.failureReason === "aborted" ? "生成已停止，已产生的历史会保留。" : status.failureReason === "turn_limit" ? "已达到本轮工具调用上限，可发送新消息继续。" : "本轮未完成回复，请检查模型、凭据或网络后再发送。"}</p>}
+      {!status?.running && status?.failureReason && <p role="status" className="muted">{status.failureReason === "aborted" ? "生成已停止，已产生的历史会保留。" : status.failureReason === "turn_limit" ? "已达到本轮工具轮次上限，可点击“继续上次生成”接着完成。" : "本轮未完成回复，请检查模型、凭据或网络后再发送。"}</p>}
       {(error || catalogError || modelError || statusError) && <div role="alert" className="error">{error || catalogError || modelError || statusError}</div>}
     </div>
   );

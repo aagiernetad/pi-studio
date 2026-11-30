@@ -23,7 +23,7 @@ const AuthorizeParams = ConversationParams.extend({ workspaceId: z.uuid() });
 const RevokeParams = ConversationParams.extend({ grantId: z.uuid() });
 const ChangeParams = ConversationParams.extend({ changeId: z.uuid() });
 const DecideParams = ChangeParams.extend({ approved: z.boolean() });
-const resumableReasons = new Set(["aborted", "model_error", "interrupted", "restart_limit", "no_model"]);
+const resumableReasons = new Set(["aborted", "model_error", "interrupted", "restart_limit", "no_model", "turn_limit"]);
 
 export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: DurableHost): void {
   async function visible(id: number) {

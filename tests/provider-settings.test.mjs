@@ -539,8 +539,12 @@ test("沙箱和工具轮次按会话恢复，未知提交重试保留原参数�
   assert.match(await result.locator('pre.transcript-content').innerText(), /42/);
   assert.equal(await page.locator('.transcript-list img').count(), 0);
   assert.equal((await page.locator('.transcript-list').innerText()).includes('diagnostics'), false);
-  await page.evaluate(() => Object.assign(window.fixture.statuses[1], { running: false, failureReason: 'turn_limit' }));
-  await chat.getByText('已达到本轮工具调用上限，可发送新消息继续。', { exact: true }).waitFor();
+  await page.evaluate(() => Object.assign(window.fixture.statuses[1], { running: false, failureReason: 'turn_limit', canResume: true }));
+  await chat.getByText('已达到本轮工具轮次上限，可点击“继续上次生成”接着完成。', { exact: true }).waitFor();
+  const sent = await page.evaluate(() => window.fixture.submitArgs.length);
+  await chat.getByRole('button', { name: '继续上次生成', exact: true }).click();
+  assert.equal(await page.evaluate(() => window.fixture.resumeArgs.length), 1);
+  assert.equal(await page.evaluate(() => window.fixture.submitArgs.length), sent);
 }, true));
 
 test("目录授权只影响当前会话，生成期间可以撤销，文件结果只显示文本", async () => fixture(async page => {
