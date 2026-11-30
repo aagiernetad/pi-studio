@@ -113,7 +113,7 @@ async function fixture(context: TestContext) {
     finishThinking() { finishThinking(); },
     setScript(code: string, repeat = false, tool: "codemode" | "python" = "codemode") { script = code; repeatScript = repeat; scriptRounds = Infinity; scriptTool = tool; toolArguments = null; },
     setScriptRounds(code: string, rounds: number) { script = code; repeatScript = true; scriptRounds = rounds; scriptTool = "codemode"; toolArguments = null; },
-    setTool(name: "workspace_list" | "workspace_read" | "workspace_search" | "workspace_propose_edit" | "workspace_propose_create" | "workspace_check", args: Record<string, unknown>) { script = ""; repeatScript = false; scriptTool = name; toolArguments = args; },
+    setTool(name: "agent_analyze" | "workspace_list" | "workspace_read" | "workspace_search" | "workspace_propose_edit" | "workspace_propose_create" | "workspace_check", args: Record<string, unknown>, repeat = false) { script = ""; repeatScript = repeat; scriptRounds = Infinity; scriptTool = name; toolArguments = args; },
     async pendingChange() {
       const deadline = Date.now() + 5000;
       while (true) {
@@ -126,9 +126,102 @@ async function fixture(context: TestContext) {
       }
     },
     input(content = "你好") { return { conversationId: conversation.id, requestId: randomUUID(), providerId: config.id, modelId: config.modelId, content }; },
+    children(id = conversation.id) { return host.harness.commit(async tx => (await tx.scanConversations({ ownerConversationId: id as ConversationId }, 20)).items, BACKGROUND_CONTEXT); },
     async reopen() { await host.close(); host = await DurableHost.open(directory, credentials); },
   };
 }
+
+test("analysis worker is opt-in, gets only explicit input and no tools, returns native usage without double-counting", { timeout: 20_000 }, async context => {
+  const f = await fixture(context);
+  const plain = await f.request("conversation.chat.submit", f.input("parent-private-history")); assert.ok(plain.success); await f.settled(plain.result.submissionId);
+  assert.equal(f.calls[0]?.tools, undefined);
+  f.enableUsage(); f.setTool("agent_analyze", { task: "分析提供的函数：return 6 * 7;" });
+  const input = { ...f.input("请独立分析"), analysis: true, sandbox: true };
+  const submitted = await f.request("conversation.chat.submit", input); assert.ok(submitted.success);
+  assert.equal((await f.settled(submitted.result.submissionId)).status, "done");
+  assert.equal(f.calls.length, 4);
+  const worker = f.calls[2]!;
+  assert.equal(worker.tools, undefined); assert.equal(worker.model, f.config.modelId);
+  assert.equal(JSON.stringify(worker.messages).includes("parent-private-history"), false);
+  assert.equal(JSON.stringify(worker.messages).includes("分析提供的函数"), true);
+  const children = await f.children(); assert.equal(children.length, 1); const child = children[0]!;
+  assert.ok(child.owner?.taskId); assert.equal(child.owner.conversationId, f.conversation.id);
+  const agent = await f.host.harness.snapshot(AgentDoc, child.id, BACKGROUND_CONTEXT);
+  assert.deepEqual(agent?.tools, []); assert.deepEqual(agent?.extensions, []); assert.equal(agent?.maxTurns, 1);
+  assert.equal(f.host.workspace.authorization(child.id), null);
+  for (const method of ["conversation.get", "conversation.entries", "conversation.chat.status"]) {
+    const hidden = await f.request(method, { conversationId: child.id }); assert.ok(!hidden.success && hidden.error.code === "CONVERSATION_NOT_FOUND");
+  }
+  const messages = f.calls.at(-1)?.messages as { role: string; content: string }[];
+  const report = JSON.parse(messages.find(message => message.role === "tool")!.content) as { answer: string; usage: { inputTokens: number; outputTokens: number } };
+  assert.equal(report.answer, "本地回复完成"); assert.equal(report.usage.inputTokens, 10); assert.equal(report.usage.outputTokens, 5);
+  const parentUsage = await f.host.harness.snapshot(UsageDoc, f.conversation.id as ConversationId, BACKGROUND_CONTEXT);
+  assert.equal(parentUsage?.tools.agent_analyze, undefined);
+  const all = await f.host.harness.usage(BACKGROUND_CONTEXT);
+  assert.equal(all.models[`${f.config.id}/${f.config.modelId}`]?.totalTokens, 34);
+  const conflict = await f.request("conversation.chat.submit", { ...input, analysis: false }); assert.ok(!conflict.success && conflict.error.code === "REQUEST_ID_CONFLICT");
+  const duplicate = await f.request("conversation.chat.submit", input); assert.ok(duplicate.success && duplicate.result.submissionId === submitted.result.submissionId);
+  assert.equal(f.calls.length, 4);
+});
+
+test("analysis worker budget persists over reopen and manual continues but a new input can delegate again", { timeout: 20_000 }, async context => {
+  const f = await fixture(context);
+  f.setTool("agent_analyze", { task: "一次独立分析" }, true);
+  const submitted = await f.request("conversation.chat.submit", { ...f.input(), analysis: true, toolRounds: 2 }); assert.ok(submitted.success);
+  assert.equal((await f.settled(submitted.result.submissionId)).status, "unanswered");
+  assert.equal((await f.children()).length, 1);
+  const limitedHistory = await f.request("conversation.entries", { conversationId: f.conversation.id, limit: 20 }); assert.ok(limitedHistory.success);
+  assert.match(JSON.stringify(limitedHistory.result.items), /ANALYSIS_LIMIT/);
+  await f.reopen();
+  const status = await f.request("conversation.chat.status", { conversationId: f.conversation.id }); assert.ok(status.success && status.result.analysis && status.result.canResume);
+  const continued = await f.request("conversation.chat.resume", { conversationId: f.conversation.id, requestId: randomUUID() }); assert.ok(continued.success);
+  await f.settled(continued.result.submissionId); assert.equal((await f.children()).length, 1);
+  f.setTool("agent_analyze", { task: "新的用户输入可重新分析" });
+  const next = await f.request("conversation.chat.submit", { ...f.input(), analysis: true }); assert.ok(next.success);
+  assert.equal((await f.settled(next.result.submissionId)).status, "done"); assert.equal((await f.children()).length, 2);
+});
+
+test("analysis worker concurrency is bounded and native stop cascades to children and releases capacity", { timeout: 20_000 }, async context => {
+  const f = await fixture(context);
+  const second = await createUserConversation(f.host.harness, randomUUID(), "第二会话");
+  const third = await createUserConversation(f.host.harness, randomUUID(), "第三会话");
+  f.setMode("slow"); f.setTool("agent_analyze", { task: "等待取消的独立分析" }, true);
+  const running = [];
+  for (const conversationId of [f.conversation.id, second.id]) {
+    const submitted = await f.request("conversation.chat.submit", { ...f.input(), conversationId, analysis: true }); assert.ok(submitted.success); running.push(submitted.result.submissionId);
+  }
+  const deadline = Date.now() + 5000;
+  while (f.calls.filter(call => !call.tools).length < 2) { assert.ok(Date.now() < deadline); await new Promise(resolve => setTimeout(resolve, 10)); }
+  const firstChild = (await f.children())[0]!; const secondChild = (await f.children(second.id))[0]!;
+  const status = await f.request("conversation.chat.status", { conversationId: f.conversation.id }); assert.ok(status.success && status.result.phase === "analyzing");
+  const busy = await f.request("conversation.chat.submit", { ...f.input(), conversationId: third.id, analysis: true, toolRounds: 2 }); assert.ok(busy.success);
+  await f.settled(busy.result.submissionId); assert.equal((await f.children(third.id)).length, 0);
+  assert.match(JSON.stringify(f.calls.at(-1)?.messages), /ANALYSIS_BUSY/);
+  for (const conversationId of [f.conversation.id, second.id]) assert.ok((await f.request("conversation.chat.abort", { conversationId })).success);
+  for (const submission of running) assert.equal((await f.settled(submission)).status, "unanswered");
+  for (const child of [firstChild, secondChild]) {
+    const live = await f.host.harness.snapshot(LiveDoc, child.id, BACKGROUND_CONTEXT); assert.equal(live?.run, undefined);
+    const tool = await f.host.harness.getTask(child.owner!.taskId, BACKGROUND_CONTEXT); assert.equal(tool?.state.status, "terminal");
+  }
+  f.setMode("success"); f.setTool("agent_analyze", { task: "取消后重新使用容量" });
+  const next = await f.request("conversation.chat.submit", { ...f.input(), conversationId: third.id, analysis: true }); assert.ok(next.success);
+  assert.equal((await f.settled(next.result.submissionId)).status, "done"); assert.equal((await f.children(third.id)).length, 1);
+});
+
+test("analysis worker recovery reuses its owned conversation and request after host restart", { timeout: 20_000 }, async context => {
+  const f = await fixture(context);
+  f.setMode("slow"); f.setTool("agent_analyze", { task: "重启恢复的独立分析" });
+  const submitted = await f.request("conversation.chat.submit", { ...f.input(), analysis: true }); assert.ok(submitted.success);
+  const deadline = Date.now() + 5000;
+  while (f.calls.length < 2) { assert.ok(Date.now() < deadline); await new Promise(resolve => setTimeout(resolve, 10)); }
+  const child = (await f.children())[0]!;
+  f.setMode("success"); await f.reopen();
+  assert.equal((await f.settled(submitted.result.submissionId)).status, "done");
+  assert.deepEqual((await f.children()).map(item => item.id), [child.id]);
+  const restored = await f.host.conversation(child.id); assert.ok(restored);
+  const entries = await restored.entries({}, 20, undefined, BACKGROUND_CONTEXT);
+  assert.equal(entries.items.filter(entry => entry.kind === "pi.user").length, 1);
+});
 
 test("opt-in native sandbox isolates host capabilities, VM globals and conversation stores, and persists tool results", { timeout: 30_000 }, async context => {
   const f = await fixture(context);

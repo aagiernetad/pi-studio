@@ -17,16 +17,17 @@ type Status = {
   contextReset: boolean;
   thinkingLevel?: ThinkingLevel;
   sandbox?: boolean;
+  analysis?: boolean;
   toolRounds?: number;
   toolProgress?: { used: number; limit: number } | null;
-  phase?: "waiting" | "thinking" | "responding" | "computing" | "reading" | "searching" | "checking" | "approval" | null;
+  phase?: "waiting" | "thinking" | "responding" | "computing" | "reading" | "searching" | "checking" | "analyzing" | "approval" | null;
   fileChange?: FileChange | null;
   workspace?: DirectoryState["workspace"];
   workspaceGrant?: DirectoryState["workspaceGrant"];
   partialThinking?: string;
   thinkingTruncated?: boolean;
 };
-type Input = { conversationId: number; requestId: string; providerId: string; modelId: string; content: string; thinkingLevel?: ThinkingLevel; sandbox?: boolean; toolRounds?: number };
+type Input = { conversationId: number; requestId: string; providerId: string; modelId: string; content: string; thinkingLevel?: ThinkingLevel; sandbox?: boolean; analysis?: boolean; toolRounds?: number };
 export type ConversationDraft = { content: string; input: Input | null };
 export type DraftUpdate =
   | { type: "edit"; content: string }
@@ -60,6 +61,7 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
   const [modelId, setModelId] = useState("");
   const [thinkingChoice, setThinkingChoice] = useState<{ providerId: string; modelId: string; level: ThinkingLevel } | null>(null);
   const [sandbox, setSandbox] = useState(draft?.input?.sandbox ?? false);
+  const [analysis, setAnalysis] = useState(draft?.input?.analysis ?? false);
   const [toolRounds, setToolRounds] = useState(draft?.input?.toolRounds ?? 3);
   const [modelsLoading, setModelsLoading] = useState(true);
   const [status, setStatus] = useState<Status | null>(null);
@@ -136,7 +138,7 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
         if (first) {
           savedModel.current = next.model;
           if (next.model) setThinkingChoice({ ...next.model, level: next.thinkingLevel ?? "off" });
-          if (!pending.current) { setSandbox(next.sandbox ?? false); setToolRounds(next.toolRounds ?? 3); }
+          if (!pending.current) { setSandbox(next.sandbox ?? false); setAnalysis(next.analysis ?? false); setToolRounds(next.toolRounds ?? 3); }
           if (next.model && availableProviders.current.some((item) => item.id === next.model?.providerId)) { setProviderId(next.model.providerId); setModelId(next.model.modelId); }
           first = false;
         }
@@ -156,6 +158,7 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
     if (working.current || !status || status.running || modelsLoading || confirmReset || hasPendingReset) return;
     if (!pending.current) pending.current = { conversationId, requestId: crypto.randomUUID(), providerId, modelId, content: content.trim(),
       ...(thinkingLevel !== "off" ? { thinkingLevel } : {}), ...(sandbox ? { sandbox: true } : {}),
+      ...(analysis ? { analysis: true } : {}),
       ...(toolRounds !== 3 ? { toolRounds } : {}) };
     const input = pending.current;
     if (!input.content) return;
@@ -270,10 +273,13 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
         <label className="appearance-checkbox" title="运行隔离 Python / JavaScript，无法访问本机文件、终端或网络。">
           <input type="checkbox" checked={sandbox} disabled={disabled} onChange={event => setSandbox(event.target.checked)} />沙箱计算
         </label>
+        <label className="appearance-checkbox" title="允许向同一模型的独立助手委派一次分析，只共享显式任务文本；会额外调用模型。">
+          <input type="checkbox" checked={analysis} disabled={disabled} onChange={event => setAnalysis(event.target.checked)} />分析助手
+        </label>
         <ConversationDirectory conversationId={conversationId} state={{ workspace: status?.workspace ?? null, workspaceGrant: status?.workspaceGrant ?? null }}
           disabled={disabled} locked={action !== null} onBusy={busy => { working.current = busy; setAction(busy ? "workspace" : null); }}
           onChange={next => { directoryVersion.current++; setStatus(previous => previous ? { ...previous, ...next } : previous); }} />
-        {(sandbox || status?.workspaceGrant) && <label className="tool-rounds" title="每次发送允许的工具轮次上限；同一轮可含多个调用。增加上限可能增加模型费用，到达上限后需发送新消息继续。">工具轮次
+        {(sandbox || analysis || status?.workspaceGrant) && <label className="tool-rounds" title="每次发送允许的工具轮次上限；同一轮可含多个调用。增加上限可能增加模型费用，到达上限后可手动继续。">工具轮次
           <select aria-label="工具轮次" value={toolRounds} disabled={disabled} onChange={event => setToolRounds(Number(event.target.value))}>
             {Array.from({ length: 12 }, (_, index) => <option key={index + 1} value={index + 1}>{index + 1}</option>)}
           </select></label>}
@@ -301,10 +307,11 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
       {(status?.canResume || hasPendingResume) && <p className="muted">继续使用上次发送时的模型{status?.model ? `（${status.model.providerId} / ${status.model.modelId}）` : ""}{status?.thinkingLevel && status.thinkingLevel !== "off" ? `及推理强度“${thinkingLabels[status.thinkingLevel]}”` : ""}，不新增用户消息；会再次调用模型，可能产生费用。</p>}
       <details className="chat-notes"><summary>对话说明</summary><div><p className="muted">草稿在本次打开期间按会话保留。</p>      <p className="muted">发送会调用所选服务商，可能产生费用。开启沙箱计算后，助手可运行 Python 或 JavaScript；每次执行限时 3 秒，Python 内存 256 MiB、JavaScript 内存 32 MiB。Python 支持标准库，每次执行状态独立；沙箱无法访问本机文件、终端或网络。</p>
       <p className="muted">工具轮次默认 3 轮，可调整为 1～12 轮；同一轮可包含多个调用，到达上限后暂停，可点击“继续上次生成”沿用上次轮次上限继续。提高上限或继续生成可能增加模型费用。通过“目录”单独授权文件访问，修改和新建仍需逐次批准。撤销只阻止后续读取，已进入对话的文件内容仍会随上下文发送。</p>
+      <p className="muted">分析助手使用当前模型，只接收主助手显式委派的任务文本，不继承历史、文件、计算或修改权限。每条用户消息最多一次，手动继续不会重置次数，全局最多同时两个；开启会增加模型调用，用量见对应分析结果。</p>
       <p className="muted">生成期间退出后，未完成请求会在重启时恢复，可能再次调用模型；需要结束时请先停止生成。</p>
 </div></details>
       {status?.running && <div className="chat-live">
-        <p role="status">{status.phase === "approval" ? "等待批准文件修改..." : status.phase === "checking" ? "正在检查语法..." : status.phase === "searching" ? "正在搜索文件..." : status.phase === "reading" ? "正在读取文件..." : status.phase === "computing" ? "正在计算..." : status.phase === "thinking" ? "正在思考..." : status.phase === "responding" ? "正在回复..." : "正在生成回复..."}
+        <p role="status">{status.phase === "approval" ? "等待批准文件修改..." : status.phase === "analyzing" ? "分析助手正在处理..." : status.phase === "checking" ? "正在检查语法..." : status.phase === "searching" ? "正在搜索文件..." : status.phase === "reading" ? "正在读取文件..." : status.phase === "computing" ? "正在计算..." : status.phase === "thinking" ? "正在思考..." : status.phase === "responding" ? "正在回复..." : "正在生成回复..."}
           {status.toolProgress && <span className="muted"> · 工具 {status.toolProgress.used} / {status.toolProgress.limit}</span>}</p>
         <ThinkingBlock text={status.partialThinking ?? ""} truncated={status.thinkingTruncated} />
         {status.partialText && <pre className="transcript-content">{status.partialText}</pre>}

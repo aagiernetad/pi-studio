@@ -9,6 +9,7 @@ import { supportsConnectionTest } from "../handlers/provider-test.js";
 import { getUserConversation } from "./conversations.js";
 import type { DurableHost } from "./host.js";
 import { canCheckJavaScript, checkJavaScript } from "./javascript-check.js";
+import { analysisExtension } from "./analysis.js";
 
 const ConversationParams = z.object({ conversationId: z.number().int().positive() }).strict();
 const SubmitParams = ConversationParams.extend({
@@ -16,6 +17,7 @@ const SubmitParams = ConversationParams.extend({
   modelId: z.string().trim().min(1).max(256), content: z.string().trim().min(1).max(8000),
   thinkingLevel: z.enum(["off", "minimal", "low", "medium", "high", "xhigh", "max"]).default("off"),
   sandbox: z.boolean().default(false),
+  analysis: z.boolean().default(false),
   toolRounds: z.number().int().min(1).max(12).default(3),
 });
 const ResumeParams = ConversationParams.extend({ requestId: z.uuid() });
@@ -108,6 +110,7 @@ export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: Dur
       if (prior.type !== "input" || !metadata || typeof metadata !== "object" || Array.isArray(metadata) ||
         metadata.providerId !== input.providerId || metadata.modelId !== input.modelId ||
         (metadata.thinkingLevel ?? "off") !== input.thinkingLevel || (metadata.sandbox ?? false) !== input.sandbox ||
+        (metadata.analysis ?? false) !== input.analysis ||
         (metadata.toolRounds ?? 3) !== input.toolRounds ||
         entry?.model?.[0]?.role !== "user" || entry.model[0].content !== input.content) {
         throw new RuntimeApplicationError("REQUEST_ID_CONFLICT", "Request id was used for another input.");
@@ -127,11 +130,11 @@ export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: Dur
         // 凭据读取期间目录可能已刷新；按提交落盘时的能力再次校验。
         checkThinkingLevel();
         const grant = host.workspace.authorization(conversation.id);
-        const extensions = [...(input.sandbox ? [host.sandbox.extension] : []), ...(grant ? [host.workspaceTools] : [])];
+        const extensions = [...(input.sandbox ? [host.sandbox.extension] : []), ...(grant ? [host.workspaceTools] : []), ...(input.analysis ? [analysisExtension] : [])];
         const tools = extensions.flatMap(extension => extension.tools ?? []).filter(tool => tool.name !== "workspace_check" || canCheckJavaScript());
         const id = await conversation.submit(tx, {
           type: "input", requestId: input.requestId, content: input.content, whenBusy: "reject",
-          entry: { kind: "studio.chat-input", data: { providerId: input.providerId, modelId: input.modelId, thinkingLevel: input.thinkingLevel, sandbox: input.sandbox, toolRounds: input.toolRounds, workspaceGrantId: grant?.id ?? null } },
+          entry: { kind: "studio.chat-input", data: { providerId: input.providerId, modelId: input.modelId, thinkingLevel: input.thinkingLevel, sandbox: input.sandbox, analysis: input.analysis, toolRounds: input.toolRounds, workspaceGrantId: grant?.id ?? null } },
         });
         await configure(tx, conversation.id, {
           model: { provider: input.providerId, modelId: input.modelId },
@@ -237,13 +240,13 @@ export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: Dur
       const live = await tx.doc(LiveDoc, conversation.id);
       const content = live.run ? live.generation?.message?.content ?? [] : [];
       const thinking = content.flatMap(item => item.type === "thinking" && !item.redacted ? [item.thinking] : []).join("\n");
-      let phase: "waiting" | "thinking" | "responding" | "computing" | "reading" | "searching" | "checking" | "approval" | null = live.run ? "waiting" : null;
+      let phase: "waiting" | "thinking" | "responding" | "computing" | "reading" | "searching" | "checking" | "analyzing" | "approval" | null = live.run ? "waiting" : null;
       for (const item of content) {
         if (item.type === "thinking" && (item.thinking || item.redacted)) phase = "thinking";
         if (item.type === "text" && item.text) phase = "responding";
       }
       const pendingTool = live.tools?.find(tool => tool.status !== "done");
-      if (live.run && pendingTool) phase = pendingTool.name === "workspace_check" ? "checking" : pendingTool.name === "workspace_search" ? "searching" : pendingTool.name.startsWith("workspace_") ? "reading" : "computing";
+      if (live.run && pendingTool) phase = pendingTool.name === "agent_analyze" ? "analyzing" : pendingTool.name === "workspace_check" ? "checking" : pendingTool.name === "workspace_search" ? "searching" : pendingTool.name.startsWith("workspace_") ? "reading" : "computing";
       const fileChange = host.workspace.changeState(conversation.id);
       if (live.run && fileChange?.status === "pending") phase = "approval";
       return {
@@ -251,6 +254,7 @@ export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: Dur
         model: agent.model ? { providerId: agent.model.provider, modelId: agent.model.modelId } : null,
         thinkingLevel: agent.thinkingLevel ?? "off",
         sandbox: Array.isArray(agent.extensions) && agent.extensions.includes("codemode"),
+        analysis: Array.isArray(agent.extensions) && agent.extensions.includes("analysis"),
         toolRounds: toolsEnabled ? agent.maxTurns ?? 3 : 3,
         toolProgress: live.run && toolsEnabled ? { used: live.run.turns, limit: agent.maxTurns ?? 3 } : null,
         workspace: host.workspace.state().workspace,

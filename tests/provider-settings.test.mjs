@@ -187,7 +187,8 @@ async function fixture(run, withChat = false) {
             current.model = { providerId: input.providerId, modelId: input.modelId };
             current.thinkingLevel = input.thinkingLevel ?? "off";
             current.sandbox = input.sandbox ?? false;
-            current.toolRounds = current.sandbox || state.directoryGrants?.[input.conversationId] ? input.toolRounds ?? 3 : 3;
+            current.analysis = input.analysis ?? false;
+            current.toolRounds = current.sandbox || current.analysis || state.directoryGrants?.[input.conversationId] ? input.toolRounds ?? 3 : 3;
             if (state.nextContextUsage) { state.contextUsages ??= {}; state.contextUsages[input.conversationId] = { ...structuredClone(state.nextContextUsage), conversationId: input.conversationId, latestEntryId: id * 2 }; }
             current.running = !!state.slowChat;
             current.canResume = false;
@@ -489,6 +490,52 @@ test("聊天超时重试保留同一请求，历史直接显示消息正文", as
   assert.equal(args[0].requestId, args[1].requestId);
   assert.equal(await page.evaluate(() => Object.keys(window.fixture.submissions).length), 1);
   assert.equal(await chat.getByLabel('消息内容').inputValue(), '');
+}, true));
+
+test("分析助手默认关闭，未知提交保留开关，独立结果与用量保持纯文本", async () => fixture(async page => {
+  const chat = page.locator('.chat-panel');
+  const checkbox = chat.getByRole('checkbox', { name: '分析助手', exact: true });
+  assert.equal(await checkbox.isChecked(), false);
+  await checkbox.check();
+  await chat.getByRole('combobox', { name: '工具轮次', exact: true }).selectOption('6');
+  await page.evaluate(() => { window.fixture.failSubmitOnce = true; });
+  await chat.getByLabel('消息内容').fill('请独立分析这段方案');
+  await chat.getByRole('button', { name: '发送消息', exact: true }).click();
+  await chat.getByRole('button', { name: '重试同一请求', exact: true }).waitFor();
+  assert.equal(await checkbox.isDisabled(), true);
+  await page.getByRole('button', { name: /会话乙/ }).click();
+  assert.equal(await checkbox.isChecked(), false);
+  await page.getByRole('button', { name: /会话甲/ }).click();
+  assert.equal(await checkbox.isChecked(), true);
+  await chat.getByRole('button', { name: '重试同一请求', exact: true }).click();
+  const inputs = await page.evaluate(() => window.fixture.submitArgs);
+  assert.deepEqual(inputs[0], inputs[1]); assert.equal(inputs[0].analysis, true); assert.equal(inputs[0].toolRounds, 6);
+  await page.evaluate(() => {
+    window.fixture.entries[1] = [
+      { id: 2, kind: 'pi.assistant', data: null, model: [{ role: 'assistant', content: [{ type: 'toolCall', name: 'agent_analyze', arguments: { task: '检查 <script>方案</script>' } }], stopReason: 'toolUse' }] },
+      { id: 3, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'agent_analyze', content: [{ type: 'text', text: JSON.stringify({ status: 'completed', answer: '<img src=x>分析结果', truncated: true, usage: { inputTokens: 12, outputTokens: 5, totalTokens: 17, costUsd: 0.0002 } }) }] }] },
+      { id: 4, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'agent_analyze', content: [{ type: 'text', text: JSON.stringify({ status: 'incomplete', answer: '', truncated: false, usage: null }) }] }] },
+      { id: 5, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'agent_analyze', content: [{ type: 'text', text: 'ANALYSIS_LIMIT' }], isError: true }] },
+    ];
+    Object.assign(window.fixture.statuses[1], { running: true, phase: 'analyzing' });
+  });
+  await page.getByRole('button', { name: '刷新历史', exact: true }).click();
+  await chat.getByText('分析助手正在处理...', { exact: true }).waitFor();
+  const transcript = page.locator('.transcript-list');
+  await transcript.getByText('分析助手未完成。', { exact: true }).waitFor();
+  await transcript.getByText('本条消息已使用分析助手，可由主助手继续处理。', { exact: true }).waitFor();
+  await transcript.getByText('委派分析', { exact: true }).click();
+  assert.match(await transcript.innerText(), /检查 <script>方案<\/script>/);
+  assert.match(await transcript.innerText(), /<img src=x>分析结果/);
+  assert.match(await transcript.innerText(), /分析结果已截断/);
+  assert.match(await transcript.innerText(), /输入 12 · 输出 5 token · 参考费用 \$0.000200/);
+  assert.equal(await transcript.locator('img, script').count(), 0);
+  for (const theme of ['dark', 'light']) {
+    await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, theme);
+    await page.setViewportSize({ width: 390, height: 844 });
+    const box = await checkbox.boundingBox(); assert.ok(box.x >= 0 && box.x + box.width <= 390);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  }
 }, true));
 
 test("沙箱和工具轮次按会话恢复，未知提交重试保留原参数，代码与结果按纯文本显示", async () => fixture(async page => {

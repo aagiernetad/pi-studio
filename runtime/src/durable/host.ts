@@ -18,6 +18,7 @@ import { installChatPolicy } from "./chat-policy.js";
 import { createSandbox } from "./sandbox.js";
 import { createWorkspace } from "../handlers/workspace.js";
 import { createWorkspaceTools } from "./workspace-tools.js";
+import { analysisExtension } from "./analysis.js";
 
 /**
  * Pi Durable 应用级宿主。
@@ -60,6 +61,7 @@ export class DurableHost {
     const registry = createRegistry();
     registry.install(sandbox.extension);
     registry.install(workspaceTools);
+    registry.install(analysisExtension);
 
     const harness = await Harness.open(
       storage,

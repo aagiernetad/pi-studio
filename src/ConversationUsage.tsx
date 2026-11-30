@@ -50,7 +50,7 @@ export default function ConversationUsage({ conversationId, revision }: { conver
     <div className="transcript-heading"><strong>本会话累计用量</strong>
       <button type="button" disabled={loading || loadingMore} onClick={() => setRefresh((value) => value + 1)}>刷新用量</button>
     </div>
-    <p className="muted">按模型统计已记录的尝试，包含失败和停止；生成中的用量可能尚未计入。推理 token 已包含在输出中。</p>
+    <p className="muted">按模型统计本会话已记录的尝试，包含失败和停止；分析助手的独立用量见对应结果。生成中的用量可能尚未计入，推理 token 已包含在输出中。</p>
     {error && <p className="error" role="alert">{error}</p>}
     {loading ? <p className="muted">正在读取用量...</p> : items.length === 0 ? <p className="muted">暂无已记录的模型用量。</p> :
       <div className="usage-table-scroll"><table className="usage-table">

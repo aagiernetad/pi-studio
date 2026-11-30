@@ -49,12 +49,22 @@ function modelText(value: unknown): string | null {
     const record: Record<string, unknown> = item;
     if (record.role !== "user" && record.role !== "assistant" && record.role !== "toolResult") continue;
     if (record.stopReason === "error") { text.push("模型请求失败，请检查凭据、模型权限或网络。"); continue; }
-    if (record.role === "toolResult" && ["workspace_list", "workspace_read", "workspace_search", "workspace_propose_edit", "workspace_propose_create", "workspace_check"].includes(String(record.toolName)) && Array.isArray(record.content)) {
+    if (record.role === "toolResult" && ["agent_analyze", "workspace_list", "workspace_read", "workspace_search", "workspace_propose_edit", "workspace_propose_create", "workspace_check"].includes(String(record.toolName)) && Array.isArray(record.content)) {
       const raw = record.content.filter(part => part?.type === "text").map(part => part.text).join("\n");
+      if (record.toolName === "agent_analyze") {
+        const errors: Record<string, string> = { ANALYSIS_LIMIT: "本条消息已使用分析助手，可由主助手继续处理。", ANALYSIS_BUSY: "分析助手正在处理其他任务，请稍后再试。", ANALYSIS_FAILED: "分析助手调用未完成。", ANALYSIS_UNAVAILABLE: "分析助手当前不可用。" };
+        if (errors[raw]) { text.push(errors[raw]); continue; }
+      }
       try {
         const result: unknown = JSON.parse(raw);
         if (result && typeof result === "object") {
           const value = result as Record<string, unknown>;
+          if (record.toolName === "agent_analyze" && typeof value.answer === "string") {
+            const usage = value.usage && typeof value.usage === "object" ? value.usage as Record<string, unknown> : null;
+            text.push((value.status === "completed" ? value.answer || "分析助手未返回文本。" : "分析助手未完成。") + (value.truncated ? "\n（分析结果已截断）" : "") +
+              (typeof usage?.inputTokens === "number" && typeof usage.outputTokens === "number" ? `\n输入 ${usage.inputTokens} · 输出 ${usage.outputTokens} token` : "") +
+              (typeof usage?.costUsd === "number" && usage.costUsd > 0 ? ` · 参考费用 $${usage.costUsd.toFixed(6)}` : "")); continue;
+          }
           if (record.toolName === "workspace_search" && Array.isArray(value.matches)) {
             const matches = value.matches.flatMap(match => match && typeof match.path === "string" && Number.isInteger(match.line) && match.line > 0 && typeof match.text === "string"
               ? [match.path + ":" + match.line + ": " + match.text + (match.truncated ? " …" : "")] : []);
@@ -99,8 +109,11 @@ function toolCalls(value: unknown): { code: string; language: string }[] {
   return value.flatMap(message => message?.role === "assistant" && Array.isArray(message.content)
     ? message.content.flatMap((part: unknown) => {
       if (!part || typeof part !== "object" || !("type" in part) || part.type !== "toolCall" ||
-        !("name" in part) || !["codemode", "python", "workspace_list", "workspace_read", "workspace_search", "workspace_propose_edit", "workspace_propose_create", "workspace_check"].includes(String(part.name)) || !("arguments" in part)) return [];
+        !("name" in part) || !["codemode", "python", "agent_analyze", "workspace_list", "workspace_read", "workspace_search", "workspace_propose_edit", "workspace_propose_create", "workspace_check"].includes(String(part.name)) || !("arguments" in part)) return [];
       const args = part.arguments;
+      if (part.name === "agent_analyze") {
+        return args && typeof args === "object" && "task" in args && typeof args.task === "string" ? [{ code: args.task, language: "委派分析" }] : [];
+      }
       if (part.name === "workspace_search") {
         return args && typeof args === "object" && "query" in args && typeof args.query === "string" && (!("path" in args) || typeof args.path === "string")
           ? [{ code: (("path" in args && args.path) || "/") + "\n" + args.query, language: "搜索文本" }] : [];
@@ -353,7 +366,7 @@ export default function ConversationTranscript({
               tabIndex={-1}
             >
               <div className="transcript-entry-header">
-                <strong>{entry.kind === "studio.chat-input" || entry.kind === "pi.user" ? "你" : entry.kind === "pi.assistant" ? "助手" : entry.kind === "pi.reset" ? "新上下文" : entry.kind === "pi.tool-result" ?
+                <strong>{entry.kind === "studio.chat-input" || entry.kind === "pi.user" ? "你" : entry.kind === "pi.assistant" ? "助手" : entry.kind === "pi.reset" ? "新上下文" : entry.kind === "pi.tool-result" && Array.isArray(entry.model) && entry.model.some(message => message?.toolName === "agent_analyze") ? "分析结果" : entry.kind === "pi.tool-result" ?
                   Array.isArray(entry.model) && entry.model.some(message => typeof message?.toolName === "string" && message.toolName.startsWith("workspace_")) ? "文件结果" : "计算结果" : entry.kind}</strong>
 
               </div>
