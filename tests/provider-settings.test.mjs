@@ -607,6 +607,35 @@ test("语法检查展示进度和诊断，结果保持纯文本且支持深浅�
   }
 }, true));
 
+test("目录搜索展示路径行号和进度，提示不完整结果并保持纯文本", async () => fixture(async page => {
+  await page.evaluate(() => {
+    window.fixture.entries[1] = [
+      { id: 1, kind: 'pi.assistant', data: null, model: [{ role: 'assistant', content: [{ type: 'toolCall', name: 'workspace_search', arguments: { path: 'src', query: 'needle' } }], stopReason: 'toolUse' }] },
+      { id: 2, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'workspace_search', content: [{ type: 'text', text: JSON.stringify({ matches: [{ path: 'src/app.ts', line: 12, text: '<img src=x> needle', truncated: true }], truncated: true, skippedEntries: 1 }) }] }] },
+      { id: 3, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'workspace_search', content: [{ type: 'text', text: JSON.stringify({ matches: [], truncated: false, skippedEntries: 0 }) }] }] },
+      { id: 4, kind: 'pi.assistant', data: null, model: [{ role: 'assistant', content: [{ type: 'toolCall', name: 'workspace_search', arguments: { query: 'root-query' } }], stopReason: 'toolUse' }] },
+    ];
+    Object.assign(window.fixture.statuses[1], { running: true, phase: 'searching' });
+  });
+  await page.getByRole('button', { name: '刷新历史', exact: true }).click();
+  await page.getByText('正在搜索文件...', { exact: true }).waitFor();
+  const transcript = page.locator('.transcript-list');
+  await transcript.getByText('本次扫描未找到匹配文本。', { exact: true }).waitFor();
+  assert.match(await transcript.innerText(), /src\/app.ts:12: <img src=x> needle …/);
+  assert.match(await transcript.innerText(), /搜索范围或结果已达上限/);
+  assert.match(await transcript.innerText(), /部分文件或目录未能读取/);
+  assert.equal(await transcript.locator('img').count(), 0);
+  await transcript.getByText('搜索文本', { exact: false }).first().click();
+  assert.match(await transcript.innerText(), /needle/);
+  await transcript.getByText('搜索文本', { exact: true }).last().click();
+  assert.equal(await transcript.locator('.chat-notes pre').last().innerText(), '/\nroot-query');
+  for (const theme of ['dark', 'light']) {
+    await page.evaluate(theme => { document.documentElement.dataset.theme = theme; document.documentElement.dataset.motion = 'off'; }, theme);
+    await page.setViewportSize({ width: 460, height: 820 });
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  }
+}, true));
+
 test("迟到授权和旧状态不能覆盖当前会话或已撤销权限，目录弹窗支持窄窗", async () => fixture(async page => {
   await page.evaluate(() => { window.fixture.workspace = { id: 'root-one', name: '项目目录' }; window.fixture.holdDirectoryGrantReply = true; });
   const trigger = page.getByRole('button', { name: '会话目录权限', exact: true });

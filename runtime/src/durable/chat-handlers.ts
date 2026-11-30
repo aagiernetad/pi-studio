@@ -222,13 +222,13 @@ export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: Dur
       const live = await tx.doc(LiveDoc, conversation.id);
       const content = live.run ? live.generation?.message?.content ?? [] : [];
       const thinking = content.flatMap(item => item.type === "thinking" && !item.redacted ? [item.thinking] : []).join("\n");
-      let phase: "waiting" | "thinking" | "responding" | "computing" | "reading" | "checking" | "approval" | null = live.run ? "waiting" : null;
+      let phase: "waiting" | "thinking" | "responding" | "computing" | "reading" | "searching" | "checking" | "approval" | null = live.run ? "waiting" : null;
       for (const item of content) {
         if (item.type === "thinking" && (item.thinking || item.redacted)) phase = "thinking";
         if (item.type === "text" && item.text) phase = "responding";
       }
       const pendingTool = live.tools?.find(tool => tool.status !== "done");
-      if (live.run && pendingTool) phase = pendingTool.name === "workspace_check" ? "checking" : pendingTool.name.startsWith("workspace_") ? "reading" : "computing";
+      if (live.run && pendingTool) phase = pendingTool.name === "workspace_check" ? "checking" : pendingTool.name === "workspace_search" ? "searching" : pendingTool.name.startsWith("workspace_") ? "reading" : "computing";
       const fileChange = host.workspace.changeState(conversation.id);
       if (live.run && fileChange?.status === "pending") phase = "approval";
       return {

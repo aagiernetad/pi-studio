@@ -49,12 +49,18 @@ function modelText(value: unknown): string | null {
     const record: Record<string, unknown> = item;
     if (record.role !== "user" && record.role !== "assistant" && record.role !== "toolResult") continue;
     if (record.stopReason === "error") { text.push("模型请求失败，请检查凭据、模型权限或网络。"); continue; }
-    if (record.role === "toolResult" && ["workspace_list", "workspace_read", "workspace_propose_edit", "workspace_propose_create", "workspace_check"].includes(String(record.toolName)) && Array.isArray(record.content)) {
+    if (record.role === "toolResult" && ["workspace_list", "workspace_read", "workspace_search", "workspace_propose_edit", "workspace_propose_create", "workspace_check"].includes(String(record.toolName)) && Array.isArray(record.content)) {
       const raw = record.content.filter(part => part?.type === "text").map(part => part.text).join("\n");
       try {
         const result: unknown = JSON.parse(raw);
         if (result && typeof result === "object") {
           const value = result as Record<string, unknown>;
+          if (record.toolName === "workspace_search" && Array.isArray(value.matches)) {
+            const matches = value.matches.flatMap(match => match && typeof match.path === "string" && Number.isInteger(match.line) && match.line > 0 && typeof match.text === "string"
+              ? [match.path + ":" + match.line + ": " + match.text + (match.truncated ? " …" : "")] : []);
+            text.push((matches.join("\n") || "本次扫描未找到匹配文本。") + (value.truncated ? "\n（搜索范围或结果已达上限，请缩小范围）" : "") +
+              (typeof value.skippedEntries === "number" && value.skippedEntries > 0 ? "\n（部分文件或目录未能读取）" : "")); continue;
+          }
           if (record.toolName === "workspace_check" && typeof value.path === "string" && typeof value.valid === "boolean") {
             text.push(value.path + (value.valid ? "：语法检查通过。" : "：发现语法错误。") +
               (typeof value.diagnostic === "string" && value.diagnostic ? "\n" + value.diagnostic : "") + (value.truncated ? "\n（诊断内容已截断）" : "")); continue;
@@ -93,8 +99,12 @@ function toolCalls(value: unknown): { code: string; language: string }[] {
   return value.flatMap(message => message?.role === "assistant" && Array.isArray(message.content)
     ? message.content.flatMap((part: unknown) => {
       if (!part || typeof part !== "object" || !("type" in part) || part.type !== "toolCall" ||
-        !("name" in part) || !["codemode", "python", "workspace_list", "workspace_read", "workspace_propose_edit", "workspace_propose_create", "workspace_check"].includes(String(part.name)) || !("arguments" in part)) return [];
+        !("name" in part) || !["codemode", "python", "workspace_list", "workspace_read", "workspace_search", "workspace_propose_edit", "workspace_propose_create", "workspace_check"].includes(String(part.name)) || !("arguments" in part)) return [];
       const args = part.arguments;
+      if (part.name === "workspace_search") {
+        return args && typeof args === "object" && "query" in args && typeof args.query === "string" && (!("path" in args) || typeof args.path === "string")
+          ? [{ code: (("path" in args && args.path) || "/") + "\n" + args.query, language: "搜索文本" }] : [];
+      }
       if (part.name === "workspace_list" || part.name === "workspace_read" || part.name === "workspace_propose_edit" || part.name === "workspace_propose_create" || part.name === "workspace_check") {
         return args && typeof args === "object" && "path" in args && typeof args.path === "string"
           ? [{ code: args.path || "/", language: part.name === "workspace_check" ? "语法检查" : part.name === "workspace_propose_create" ? "新建提案" : part.name === "workspace_propose_edit" ? "修改提案" : part.name === "workspace_read" ? "读取文件" : "浏览目录" }] : [];

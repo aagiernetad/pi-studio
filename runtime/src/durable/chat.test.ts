@@ -113,7 +113,7 @@ async function fixture(context: TestContext) {
     finishThinking() { finishThinking(); },
     setScript(code: string, repeat = false, tool: "codemode" | "python" = "codemode") { script = code; repeatScript = repeat; scriptRounds = Infinity; scriptTool = tool; toolArguments = null; },
     setScriptRounds(code: string, rounds: number) { script = code; repeatScript = true; scriptRounds = rounds; scriptTool = "codemode"; toolArguments = null; },
-    setTool(name: "workspace_list" | "workspace_read" | "workspace_propose_edit" | "workspace_propose_create" | "workspace_check", args: Record<string, unknown>) { script = ""; repeatScript = false; scriptTool = name; toolArguments = args; },
+    setTool(name: "workspace_list" | "workspace_read" | "workspace_search" | "workspace_propose_edit" | "workspace_propose_create" | "workspace_check", args: Record<string, unknown>) { script = ""; repeatScript = false; scriptTool = name; toolArguments = args; },
     async pendingChange() {
       const deadline = Date.now() + 5000;
       while (true) {
@@ -456,7 +456,85 @@ test("syntax checking keeps directory grants and path boundaries and never falls
   assert.equal(JSON.stringify(f.calls).includes(root), false);
 });
 
-test("revocation rejects an in-flight directory result and stale revocation cannot remove a renewed grant", { timeout: 20_000 }, async context => {
+test("directory search locates literal text with line numbers, bounds scans and results, and cancels without disclosing pending content", { timeout: 30_000 }, async context => {
+  const f = await fixture(context);
+  const root = join(f.directory, "project"); await mkdir(root);
+  await mkdir(join(root, "src")); await mkdir(join(root, "node_modules")); await mkdir(join(root, ".private"));
+  await writeFile(join(root, "README.md"), "header\r\nNeedle.*[x]😀\r\nthird needle.*[x]\n");
+  await writeFile(join(root, "src", "index.ts"), "first\rneedle.*[x]\rlast");
+  await writeFile(join(root, "long.txt"), "😀".repeat(200) + "needle.*[x]" + "长".repeat(300));
+  for (const path of [".env.json", ".private/private.txt", "node_modules/dependency.ts", "binary.exe"]) {
+    await writeFile(join(root, path), "needle.*[x] synthetic-excluded-marker");
+  }
+  await writeFile(join(root, "large.txt"), "needle.*[x]" + "x".repeat(65536));
+  await writeFile(join(root, "binary.txt"), Buffer.from([0, 1, 2]));
+  await symlink(f.directory, join(root, "escape"), process.platform === "win32" ? "junction" : "dir");
+  const chosen = await f.request("workspace.open", { path: root }); assert.ok(chosen.success);
+  const allowed = await f.request("conversation.workspace.authorize", { conversationId: f.conversation.id, workspaceId: (chosen.result.workspace as { id: string }).id });
+  assert.ok(allowed.success); const grantId = (allowed.result.grant as { id: string }).id;
+  async function run(args: Record<string, unknown>) {
+    f.setTool("workspace_search", { grantId, ...args });
+    const submitted = await f.request("conversation.chat.submit", f.input("定位授权目录中的文本")); assert.ok(submitted.success);
+    assert.equal((await f.settled(submitted.result.submissionId)).status, "done");
+    const messages = f.calls.at(-1)?.messages as { role: string; content: string }[];
+    return [...messages].reverse().find(message => message.role === "tool")?.content ?? "";
+  }
+  type Report = { matches: { path: string; line: number; text: string; truncated: boolean }[]; scannedFiles: number; skippedEntries: number; truncated: boolean };
+  const report = JSON.parse(await run({ query: "needle.*[x]" })) as Report;
+  assert.deepEqual(report.matches.map(match => [match.path, match.line]), [["long.txt", 1], ["README.md", 2], ["README.md", 3], ["src/index.ts", 2]]);
+  assert.equal(report.matches[0]?.truncated, true); assert.match(report.matches[0]!.text, /needle\.\*\[x\]/);
+  assert.ok(report.matches.every(match => Buffer.from(match.text).toString("utf8") === match.text), "snippets preserve surrogate pairs");
+  assert.equal(report.skippedEntries, 2); assert.equal(report.truncated, false);
+  const exact = JSON.parse(await run({ path: "src", query: "NEEDLE.*[x]", caseSensitive: true })) as Report;
+  assert.deepEqual(exact.matches, []); assert.equal(exact.truncated, false);
+  const scoped = JSON.parse(await run({ path: "src", query: "NEEDLE.*[x]" })) as Report;
+  assert.deepEqual(scoped.matches.map(match => match.path), ["src/index.ts"]);
+  const history = await f.request("conversation.entries", { conversationId: f.conversation.id, limit: 20 }); assert.ok(history.success);
+  assert.match(JSON.stringify(history.result.items), /src\/index.ts/);
+  assert.match(await run({ path: "../outside", query: "needle" }), /WORKSPACE_PATH_DENIED/);
+  assert.match(await run({ path: "escape", query: "needle" }), /WORKSPACE_PATH_DENIED/);
+  assert.match(await run({ path: ".private", query: "needle" }), /WORKSPACE_PATH_DENIED/);
+  assert.match(await run({ query: "" }), /query/);
+  assert.match(await run({ query: "needle", command: "whoami" }), /command: unknown field/);
+  assert.equal(JSON.stringify(f.calls).includes("synthetic-excluded-marker"), false);
+  assert.equal(JSON.stringify(f.calls).includes(root), false);
+  await mkdir(join(root, "many"));
+  await Promise.all(Array.from({ length: 110 }, (_, index) => writeFile(join(root, "many", `${index}.txt`), "cap")));
+  const capped = JSON.parse(await run({ path: "many", query: "cap" })) as Report;
+  assert.equal(capped.matches.length, 40); assert.equal(capped.truncated, true);
+  const scanLimit = JSON.parse(await run({ path: "many", query: "absent" })) as Report;
+  assert.equal(scanLimit.scannedFiles, 100); assert.equal(scanLimit.truncated, true); assert.deepEqual(scanLimit.matches, []);
+  await writeFile(join(root, "src", "output.txt"), ("文".repeat(90) + "output-cap" + "尾".repeat(240) + "\n").repeat(45));
+  const boundedOutput = await run({ path: "src", query: "output-cap" });
+  const outputLimit = JSON.parse(boundedOutput) as Report;
+  assert.ok(outputLimit.matches.length > 0 && outputLimit.matches.length < 40); assert.equal(outputLimit.truncated, true);
+  assert.ok(Buffer.byteLength(boundedOutput) < 16 * 1024, "bounded results remain complete JSON rather than harness-truncated text");
+  await mkdir(join(root, "budget"));
+  await Promise.all(Array.from({ length: 35 }, (_, index) => writeFile(join(root, "budget", `${index}.txt`), "x".repeat(65536))));
+  const byteLimit = JSON.parse(await run({ path: "budget", query: "absent" })) as Report;
+  assert.ok(byteLimit.scannedFiles < 35); assert.equal(byteLimit.truncated, true);
+  await writeFile(join(root, "src", "abort.txt"), "needle withheld-after-search-abort");
+  let entered = () => {}, release = () => {};
+  const ready = new Promise<void>(resolve => { entered = resolve; });
+  const waiting = new Promise<void>(resolve => { release = resolve; }); context.after(release);
+  const original = f.host.workspace.read;
+  f.host.workspace.read = async (input, signal) => {
+    const file = await original(input, signal); entered();
+    signal.addEventListener("abort", release, { once: true });
+    try { if (!signal.aborted) await waiting; return file; }
+    finally { signal.removeEventListener("abort", release); }
+  };
+  f.setTool("workspace_search", { grantId, path: "src", query: "needle" });
+  const submitted = await f.request("conversation.chat.submit", f.input("搜索并停止")); assert.ok(submitted.success);
+  await ready;
+  const status = await f.request("conversation.chat.status", { conversationId: f.conversation.id }); assert.ok(status.success);
+  assert.equal(status.result.phase, "searching");
+  assert.ok((await f.request("conversation.chat.abort", { conversationId: f.conversation.id })).success); release();
+  assert.equal((await f.settled(submitted.result.submissionId)).status, "unanswered");
+  assert.equal(JSON.stringify(f.calls).includes("withheld-after-search-abort"), false);
+});
+
+for (const toolName of ["workspace_read", "workspace_search"] as const) test(`revocation rejects an in-flight ${toolName} result and stale revocation cannot remove a renewed grant`, { timeout: 20_000 }, async context => {
   const f = await fixture(context);
   const root = join(f.directory, "project"); await mkdir(root);
   await writeFile(join(root, "README.md"), "withheld-after-revocation");
@@ -477,7 +555,7 @@ test("revocation rejects an in-flight directory result and stale revocation cann
     try { if (!signal.aborted) await waiting; return value; }
     finally { signal.removeEventListener("abort", release); }
   };
-  f.setTool("workspace_read", { grantId, path: "README.md" });
+  f.setTool(toolName, { grantId, path: toolName === "workspace_read" ? "README.md" : "", ...(toolName === "workspace_search" ? { query: "withheld" } : {}) });
   const input = f.input("读取文件");
   const submitted = await f.request("conversation.chat.submit", input); assert.ok(submitted.success);
   await ready;
