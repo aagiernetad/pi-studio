@@ -2,7 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 
 export type FileChange = { id: string; path: string; operation?: "edit" | "create"; status: "pending" | "applying" | "applied" | "rejected" | "failed" };
-type Preview = FileChange & { before: string; after: string };
+type Preview = FileChange & { before: string; after: string; checkAvailable?: boolean };
+type Check = { changeId: string; format: "module" | "commonjs"; valid: boolean; diagnostic: string; truncated: boolean };
 const labels = { pending: "待批准", applying: "写入中", applied: "已写入", rejected: "已拒绝", failed: "未完成，请检查文件与历史" };
 
 function Diff({ before, after }: { before: string; after: string }) {
@@ -26,10 +27,16 @@ export default function ConversationFileChange({ conversationId, change, locked,
   const mounted = useRef(false);
   const working = useRef(false);
   const version = useRef(0);
+  const checkVersion = useRef(0);
   const [preview, setPreview] = useState<Preview | null>(null);
   const [loading, setLoading] = useState(false);
   const [acting, setActing] = useState(false);
   const [error, setError] = useState("");
+  const [format, setFormat] = useState<"module" | "commonjs">("module");
+  const [checking, setChecking] = useState(false);
+  const [check, setCheck] = useState<Check | null>(null);
+  const [checkError, setCheckError] = useState("");
+  useEffect(() => { checkVersion.current++; setChecking(false); setCheck(null); setCheckError(""); }, [change.status]);
   useEffect(() => { mounted.current = true; return () => {
     mounted.current = false; dialog.current?.close();
     if (working.current) onBusy(false);
@@ -44,7 +51,7 @@ export default function ConversationFileChange({ conversationId, change, locked,
     finally { if (mounted.current && current === version.current) setLoading(false); }
   }
   async function decide(approved: boolean) {
-    if (working.current || locked || change.status !== "pending" || (approved && (!preview || loading))) return;
+    if (working.current || locked || checking || change.status !== "pending" || (approved && (!preview || loading))) return;
     working.current = true; setActing(true); setError(""); onBusy(true);
     try {
       const result = await invoke<{ change: FileChange }>("conversation_workspace_decide", { input: { conversationId, changeId: change.id, approved } });
@@ -61,6 +68,17 @@ export default function ConversationFileChange({ conversationId, change, locked,
       } catch { if (mounted.current) setError("决定结果尚未确认，请等待状态恢复；不要重复生成提案。"); }
     } finally { working.current = false; if (mounted.current) { setActing(false); onBusy(false); } }
   }
+  async function checkProposal() {
+    if (locked || checking || acting || loading || !preview?.checkAvailable || change.status !== "pending") return;
+    const current = ++checkVersion.current;
+    setChecking(true); setCheck(null); setCheckError("");
+    try {
+      const result = await invoke<Check>("conversation_workspace_check", { input: { conversationId, changeId: change.id, format } });
+      if (mounted.current && current === checkVersion.current && result.changeId === change.id) setCheck(result);
+    } catch {
+      if (mounted.current && current === checkVersion.current) setCheckError("语法检查未完成，请重试；提案或权限变化后需重新生成提案。");
+    } finally { if (mounted.current && current === checkVersion.current) setChecking(false); }
+  }
   return <div className="file-change" aria-label="文件修改提案">
     <span className="file-change-path" title={change.path}>{change.path}</span><span>{labels[change.status]}</span>
     <button ref={trigger} type="button" onClick={() => { dialog.current?.showModal(); if (!preview) void load(); }}>查看差异</button>
@@ -69,9 +87,20 @@ export default function ConversationFileChange({ conversationId, change, locked,
       {loading && <p role="status">正在读取差异...</p>}
       {preview && <><Diff before={preview.before} after={preview.after} />
         <details className="chat-notes"><summary>完整文件</summary>{change.operation !== "create" && <><p>原内容</p><pre className="transcript-content">{preview.before}</pre></>}<p>{change.operation === "create" ? "新文件" : "修改后"}</p><pre className="transcript-content">{preview.after}</pre></details></>}
+      {preview?.checkAvailable && change.status === "pending" && <div className="proposal-check">
+        <div className="provider-actions">
+          {/\.js$/i.test(change.path) && <label className="provider-field"><select aria-label="提案语法格式" value={format} disabled={locked || acting || checking} onChange={event => {
+            setFormat(event.target.value as "module" | "commonjs"); checkVersion.current++; setCheck(null); setCheckError("");
+          }}><option value="module">ES module</option><option value="commonjs">CommonJS</option></select></label>}
+          <button type="button" disabled={locked || acting || checking || loading} onClick={() => void checkProposal()}>{checking ? "正在检查提案..." : "检查提案语法"}</button>
+        </div>
+        {check && <div role="status"><p>{check.valid ? "提案语法检查通过。" : "提案存在语法错误。"}</p>
+          {check.diagnostic && <pre className="transcript-content">{check.diagnostic}</pre>}{check.truncated && <p className="muted">诊断内容已截断。</p>}</div>}
+        {checkError && <p className="error" role="alert">{checkError}</p>}
+      </div>}
       <footer><span role="status">{labels[change.status]}</span><div className="provider-actions">
-        {change.status === "pending" && <><button type="button" disabled={locked || acting} onClick={() => void decide(false)}>拒绝</button>
-          <button type="button" className="primary" disabled={locked || acting || loading || !preview} onClick={() => void decide(true)}>批准并写入</button></>}
+        {change.status === "pending" && <><button type="button" disabled={locked || acting || checking} onClick={() => void decide(false)}>拒绝</button>
+          <button type="button" className="primary" disabled={locked || acting || checking || loading || !preview} onClick={() => void decide(true)}>批准并写入</button></>}
         {!preview && !loading && <button type="button" onClick={() => void load()}>刷新差异</button>}
       </div></footer>
       <p className="context-basis muted">{change.operation === "create" ? "仅新建此文件，同名路径已存在时拒绝写入。" : "仅替换此文件，原内容已变化时拒绝写入。"}写入开始后停止或撤销可能无法撤回。</p>

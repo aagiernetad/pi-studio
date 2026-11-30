@@ -158,6 +158,13 @@ async function fixture(run, withChat = false) {
             if (state.holdFilePreview) await new Promise(resolve => { state.releaseFilePreview = resolve; });
             return result;
           }
+          if (command === "conversation_workspace_check") {
+            state.fileCheckArgs ??= []; state.fileCheckArgs.push(structuredClone(args.input));
+            const result = { changeId: args.input.changeId, format: args.input.format, ...structuredClone(state.fileCheckReport) };
+            if (state.holdFileCheck) await new Promise(resolve => { state.releaseFileCheck = resolve; });
+            if (state.failFileCheck) throw 'CHECK_TIMEOUT: synthetic-check-private';
+            return result;
+          }
           if (command === "conversation_workspace_decide") {
             state.fileDecisionArgs ??= []; state.fileDecisionArgs.push(structuredClone(args.input));
             const change = state.fileChanges[args.input.conversationId];
@@ -733,6 +740,56 @@ test("文件修改与新建先读取完整差异才可批准，丢失回复核�
   await page.getByRole('button', { name: '刷新历史', exact: true }).click();
   await page.getByText('新建提案', { exact: true }).waitFor();
   await page.getByText('docs/new.md：已批准并新建。', { exact: true }).waitFor();
+}, true));
+
+test("批准前检查提案语法，不写入文件，切换格式及会话后不保留过期诊断", async () => fixture(async page => {
+  await page.evaluate(() => {
+    window.fixture.fileChanges[1] = { id: 'check-one', path: 'index.js', status: 'pending' };
+    window.fixture.filePreviews['check-one'] = { before: 'const x = 1;', after: 'const = 1;', checkAvailable: true };
+    window.fixture.fileCheckReport = { valid: false, diagnostic: '<img src=x>\nSyntaxError: Unexpected token', truncated: true };
+    Object.assign(window.fixture.statuses[1], { running: true, phase: 'approval' });
+    window.fixture.holdFileCheck = true;
+  });
+  await page.getByRole('button', { name: '查看差异', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: '审阅文件修改', exact: true });
+  const check = () => dialog.getByRole('button', { name: '检查提案语法', exact: true });
+  const approve = dialog.getByRole('button', { name: '批准并写入', exact: true });
+  await check().click();
+  await page.waitForFunction(() => typeof window.fixture.releaseFileCheck === 'function');
+  assert.equal(await approve.isDisabled(), true);
+  await page.evaluate(() => { window.fixture.holdFileCheck = false; window.fixture.releaseFileCheck(); });
+  await dialog.getByText('提案存在语法错误。', { exact: true }).waitFor();
+  assert.match(await dialog.innerText(), /SyntaxError/); assert.match(await dialog.innerText(), /诊断内容已截断/);
+  assert.equal(await dialog.locator('img').count(), 0);
+  assert.equal(await page.evaluate(() => window.fixture.fileDecisionArgs?.length ?? 0), 0);
+  await dialog.getByLabel('提案语法格式').selectOption('commonjs');
+  assert.equal(await dialog.getByText('提案存在语法错误。', { exact: true }).count(), 0);
+  await page.evaluate(() => { window.fixture.fileCheckReport = { valid: true, diagnostic: '', truncated: false }; });
+  await check().click();
+  await dialog.getByText('提案语法检查通过。', { exact: true }).waitFor();
+  assert.deepEqual(await page.evaluate(() => window.fixture.fileCheckArgs), [
+    { conversationId: 1, changeId: 'check-one', format: 'module' }, { conversationId: 1, changeId: 'check-one', format: 'commonjs' },
+  ]);
+  for (const theme of ['dark', 'light']) {
+    await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, theme);
+    await page.setViewportSize({ width: 390, height: 844 });
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  }
+  await page.evaluate(() => { window.fixture.failFileCheck = true; });
+  await check().click();
+  await dialog.getByRole('alert').waitFor();
+  assert.equal((await dialog.innerText()).includes('synthetic-check-private'), false);
+  assert.equal(await dialog.getByText('提案语法检查通过。', { exact: true }).count(), 0);
+  await page.evaluate(() => { window.fixture.failFileCheck = false; window.fixture.holdFileCheck = true; });
+  await check().click();
+  await page.keyboard.press('Escape');
+  await page.setViewportSize({ width: 1120, height: 800 });
+  await page.getByRole('button', { name: /会话乙/ }).click();
+  await page.getByLabel('消息内容').fill('乙会话草稿');
+  await page.evaluate(() => { window.fixture.holdFileCheck = false; window.fixture.releaseFileCheck(); });
+  assert.equal(await page.getByText('提案语法检查通过。', { exact: true }).count(), 0);
+  assert.equal(await page.getByLabel('消息内容').inputValue(), '乙会话草稿');
+  assert.equal(await page.evaluate(() => window.fixture.fileDecisionArgs?.length ?? 0), 0);
 }, true));
 
 test("迟到差异和决定不串会话，旧轮询不恢复待批准，新提案不被旧操作锁住", async () => fixture(async page => {

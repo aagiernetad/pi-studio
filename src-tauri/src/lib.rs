@@ -415,6 +415,14 @@ async fn conversation_workspace_change(
 }
 
 #[tauri::command]
+async fn conversation_workspace_check(
+    state: State<'_, RuntimeState>,
+    input: Value,
+) -> Result<Value, String> {
+    call_runtime(state.client.clone(), "conversation.workspace.check", input).await
+}
+
+#[tauri::command]
 async fn conversation_workspace_decide(
     state: State<'_, RuntimeState>,
     input: Value,
@@ -576,6 +584,7 @@ pub fn run() {
             conversation_workspace_authorize,
             conversation_workspace_revoke,
             conversation_workspace_change,
+            conversation_workspace_check,
             conversation_workspace_decide,
             conversation_chat_resume,
             conversation_context_reset,

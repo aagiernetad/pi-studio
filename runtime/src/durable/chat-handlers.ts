@@ -1,4 +1,5 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { createHash } from "node:crypto";
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai/models";
 import { AgentDoc, ConversationBusy, InboxDoc, LiveDoc, ResetEntry, configure, type ConversationId, type SubmissionRecord, type Tx } from "@earendil-works/pi-durable";
 import { z } from "zod";
@@ -7,7 +8,7 @@ import { RuntimeHandlerRegistry } from "../handlers/registry.js";
 import { supportsConnectionTest } from "../handlers/provider-test.js";
 import { getUserConversation } from "./conversations.js";
 import type { DurableHost } from "./host.js";
-import { canCheckJavaScript } from "./javascript-check.js";
+import { canCheckJavaScript, checkJavaScript } from "./javascript-check.js";
 
 const ConversationParams = z.object({ conversationId: z.number().int().positive() }).strict();
 const SubmitParams = ConversationParams.extend({
@@ -22,6 +23,7 @@ const ResetParams = ConversationParams.extend({ requestId: z.uuid() });
 const AuthorizeParams = ConversationParams.extend({ workspaceId: z.uuid() });
 const RevokeParams = ConversationParams.extend({ grantId: z.uuid() });
 const ChangeParams = ConversationParams.extend({ changeId: z.uuid() });
+const CheckChangeParams = ChangeParams.extend({ format: z.enum(["module", "commonjs"]).default("module") });
 const DecideParams = ChangeParams.extend({ approved: z.boolean() });
 const resumableReasons = new Set(["aborted", "model_error", "interrupted", "restart_limit", "no_model", "turn_limit"]);
 
@@ -66,7 +68,20 @@ export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: Dur
   registry.register("conversation.workspace.change", async (request, context) => {
     const input = params(ChangeParams, request.params);
     const conversation = await visible(input.conversationId);
-    return host.workspace.changePreview(conversation.id, input.changeId, context.signal);
+    const preview = host.workspace.changePreview(conversation.id, input.changeId, context.signal);
+    return { ...preview, checkAvailable: canCheckJavaScript() && /\.(?:js|mjs|cjs)$/i.test(preview.path) };
+  });
+  registry.register("conversation.workspace.check", async (request, context) => {
+    const input = params(CheckChangeParams, request.params);
+    const conversation = await visible(input.conversationId);
+    const preview = host.workspace.changePreview(conversation.id, input.changeId, context.signal);
+    if (preview.status !== "pending") throw new RuntimeApplicationError("WORKSPACE_CHANGE_DECIDED", "Proposal is no longer pending.");
+    if (!/\.(?:js|mjs|cjs)$/i.test(preview.path)) throw new RuntimeApplicationError("WORKSPACE_FILE_UNSUPPORTED", "Only JavaScript proposals can be checked.");
+    const format = /\.mjs$/i.test(preview.path) ? "module" : /\.cjs$/i.test(preview.path) ? "commonjs" : input.format;
+    const report = await checkJavaScript(preview.after, format, context.signal);
+    const current = host.workspace.changePreview(conversation.id, input.changeId, context.signal);
+    if (current.status !== "pending") throw new RuntimeApplicationError("WORKSPACE_CHANGE_DECIDED", "Proposal is no longer pending.");
+    return { changeId: preview.id, path: preview.path, sha256: createHash("sha256").update(preview.after).digest("hex"), format, ...report };
   });
   registry.register("conversation.workspace.decide", async (request, context) => {
     const input = params(DecideParams, request.params);

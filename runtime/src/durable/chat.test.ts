@@ -594,6 +594,59 @@ for (const toolName of ["workspace_read", "workspace_search"] as const) test(`re
   assert.equal(f.host.workspace.authorization(f.conversation.id), null);
 });
 
+test("proposal syntax checks parse immutable proposed content without writing or approving it", { timeout: 30_000 }, async context => {
+  const f = await fixture(context);
+  const root = join(f.directory, "project"); await mkdir(root);
+  await writeFile(join(root, "index.mjs"), "export const answer = 1;");
+  const chosen = await f.request("workspace.open", { path: root }); assert.ok(chosen.success);
+  const allowed = await f.request("conversation.workspace.authorize", { conversationId: f.conversation.id, workspaceId: (chosen.result.workspace as { id: string }).id }); assert.ok(allowed.success);
+  const grantId = (allowed.result.grant as { id: string }).id;
+  const other = await createUserConversation(f.host.harness, randomUUID(), "另一会话");
+  for (const creating of [false, true]) {
+    const path = creating ? "new.cjs" : "index.mjs";
+    f.setTool(creating ? "workspace_propose_create" : "workspace_propose_edit", creating ?
+      { grantId, path, content: "throw new Error('must not execute'); module.exports = 42;" } : { grantId, path, oldText: "1", newText: "=" });
+    const submitted = await f.request("conversation.chat.submit", f.input("检查提案后再决定")); assert.ok(submitted.success);
+    const change = await f.pendingChange();
+    const input = { conversationId: f.conversation.id, changeId: change.id, format: creating ? "module" : "commonjs" };
+    const preview = await f.request("conversation.workspace.change", { conversationId: f.conversation.id, changeId: change.id }); assert.ok(preview.success);
+    assert.equal(preview.result.checkAvailable, canCheckJavaScript());
+    const foreign = await f.request("conversation.workspace.check", { ...input, conversationId: other.id });
+    assert.ok(!foreign.success && foreign.error.code === "WORKSPACE_CHANGE_NOT_FOUND");
+    const invalid = await f.request("conversation.workspace.check", { ...input, source: "console.log('untrusted renderer source')" });
+    assert.ok(!invalid.success && invalid.error.code === "INVALID_PARAMS");
+    const checked = await f.request("conversation.workspace.check", input);
+    if (canCheckJavaScript()) {
+      assert.ok(checked.success);
+      assert.equal(checked.result.changeId, change.id); assert.equal(checked.result.valid, creating);
+      assert.equal(checked.result.format, creating ? "commonjs" : "module");
+      assert.equal(checked.result.sha256, createHash("sha256").update(String(preview.result.after)).digest("hex"));
+      if (!creating) assert.match(String(checked.result.diagnostic), /SyntaxError/);
+    } else assert.ok(!checked.success && checked.error.code === "CHECK_UNAVAILABLE");
+    assert.equal(f.host.workspace.changeState(f.conversation.id)?.status, "pending");
+    assert.equal(await readFile(join(root, "index.mjs"), "utf8"), "export const answer = 1;");
+    assert.deepEqual(await readdir(root), ["index.mjs"], "checks neither write nor approve either proposal");
+    assert.ok((await f.request("conversation.workspace.decide", { conversationId: f.conversation.id, changeId: change.id, approved: false })).success);
+    assert.equal((await f.settled(submitted.result.submissionId)).status, "done");
+    const terminal = await f.request("conversation.workspace.check", input);
+    assert.ok(!terminal.success && terminal.error.code === "WORKSPACE_CHANGE_DECIDED");
+  }
+  f.setTool("workspace_propose_create", { grantId, path: "revoked.js", content: "const x = 1;" });
+  const submitted = await f.request("conversation.chat.submit", f.input("撤销检查权限")); assert.ok(submitted.success);
+  const change = await f.pendingChange();
+  if (canCheckJavaScript()) {
+    let reads = 0;
+    const original = f.host.workspace.changePreview;
+    f.host.workspace.changePreview = (conversationId, changeId, signal) => {
+      if (++reads === 2) f.host.workspace.revoke(conversationId, grantId, signal);
+      return original(conversationId, changeId, signal);
+    };
+  } else assert.ok((await f.request("conversation.workspace.revoke", { conversationId: f.conversation.id, grantId })).success);
+  const revoked = await f.request("conversation.workspace.check", { conversationId: f.conversation.id, changeId: change.id });
+  assert.ok(!revoked.success && revoked.error.code === "WORKSPACE_CHANGE_NOT_FOUND");
+  await f.settled(submitted.result.submissionId);
+});
+
 test("native file edits await explicit review, bind the conversation and apply once while preserving BOM and CRLF", { timeout: 20_000 }, async context => {
   const f = await fixture(context);
   const root = join(f.directory, "project"); await mkdir(root);
@@ -613,6 +666,9 @@ test("native file edits await explicit review, bind the conversation and apply o
   assert.ok(preview.success);
   assert.equal(preview.result.before, before);
   assert.equal(preview.result.after, before.replace("原内容😀", "已审阅的内容😀"));
+  assert.equal(preview.result.checkAvailable, false);
+  const unsupported = await f.request("conversation.workspace.check", { conversationId: f.conversation.id, changeId: change.id });
+  assert.ok(!unsupported.success && unsupported.error.code === "WORKSPACE_FILE_UNSUPPORTED");
   assert.equal(JSON.stringify(preview).includes(root), false);
   const other = await createUserConversation(f.host.harness, randomUUID(), "另一会话");
   const foreign = await f.request("conversation.workspace.decide", { conversationId: other.id, changeId: change.id, approved: true });
