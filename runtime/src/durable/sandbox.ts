@@ -1,7 +1,7 @@
 import { CodemodeSandbox, parseCodemodeSource } from "@earendil-works/pi-codemode";
 import { createCodemodeExtension, createCodemodeTool } from "@earendil-works/pi-durable/codemode";
 import { section } from "@earendil-works/pi-durable";
-import { pythonTool } from "./python.js";
+import { pythonSyntaxCheck, pythonTool } from "./python.js";
 
 const TIMEOUT_MS = 3000;
 const MAX_OUTPUT_TOKENS = 1024;
@@ -22,6 +22,7 @@ export function createSandbox() {
   const native = createCodemodeExtension({ sandbox, models: false });
   const tool = createCodemodeTool({ sandbox, models: false });
   return {
+    checkPython: (source: string, signal: AbortSignal) => pythonSyntaxCheck(source, signal, acquireWorker),
     extension: {
       ...native,
       sections: [...native.sections ?? [], section("sandbox", () => "Prefer the python tool for calculations and data analysis unless the user requests JavaScript. Python has a fresh, read-only virtual filesystem and standard library per call; print results. Both tools have no host filesystem, network or subprocess access.")],

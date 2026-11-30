@@ -56,7 +56,7 @@ export class DurableHost {
     installChatPolicy(models);
     const sandbox = createSandbox();
     const workspace = createWorkspace();
-    const workspaceTools = createWorkspaceTools(workspace);
+    const workspaceTools = createWorkspaceTools(workspace, sandbox.checkPython);
     const registry = createRegistry();
     registry.install(sandbox.extension);
     registry.install(workspaceTools);
