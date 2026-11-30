@@ -19,7 +19,7 @@ type Status = {
   sandbox?: boolean;
   toolRounds?: number;
   toolProgress?: { used: number; limit: number } | null;
-  phase?: "waiting" | "thinking" | "responding" | "computing" | "reading" | "approval" | null;
+  phase?: "waiting" | "thinking" | "responding" | "computing" | "reading" | "checking" | "approval" | null;
   fileChange?: FileChange | null;
   workspace?: DirectoryState["workspace"];
   workspaceGrant?: DirectoryState["workspaceGrant"];
@@ -304,7 +304,7 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
       <p className="muted">生成期间退出后，未完成请求会在重启时恢复，可能再次调用模型；需要结束时请先停止生成。</p>
 </div></details>
       {status?.running && <div className="chat-live">
-        <p role="status">{status.phase === "approval" ? "等待批准文件修改..." : status.phase === "reading" ? "正在读取文件..." : status.phase === "computing" ? "正在计算..." : status.phase === "thinking" ? "正在思考..." : status.phase === "responding" ? "正在回复..." : "正在生成回复..."}
+        <p role="status">{status.phase === "approval" ? "等待批准文件修改..." : status.phase === "checking" ? "正在检查语法..." : status.phase === "reading" ? "正在读取文件..." : status.phase === "computing" ? "正在计算..." : status.phase === "thinking" ? "正在思考..." : status.phase === "responding" ? "正在回复..." : "正在生成回复..."}
           {status.toolProgress && <span className="muted"> · 工具 {status.toolProgress.used} / {status.toolProgress.limit}</span>}</p>
         <ThinkingBlock text={status.partialThinking ?? ""} truncated={status.thinkingTruncated} />
         {status.partialText && <pre className="transcript-content">{status.partialText}</pre>}

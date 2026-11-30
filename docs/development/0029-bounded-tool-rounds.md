@@ -16,6 +16,8 @@ runtime:typecheck、108 项 Runtime、75 项页面测试、build、cargo fmt --c
 
 ## 下一步待确认的运行依赖
 
+后续决策更新：普通产品不以 Docker 为前提，优先验证 Windows 原生隔离，Docker 仅作为可选高级后端。实际实现范围见 [隔离 JavaScript 语法检查](0030-isolated-javascript-check.md)。以下保留当时的环境检查及候选方案。
+
 后续受控项目命令需要操作系统级隔离后端，不能沿用当前 WASM 计算权限直接调用宿主 Shell。技术检查显示 Docker 客户端存在，但引擎尚未就绪，WSL 检查未返回可用分发版。拟采用可选 Docker Linux 容器，逐次批准命令、使用隔离工作副本、默认禁网、不挂载凭据或 Docker socket、限制时间 / 资源，产生的项目变更仍通过提案批准后回写。
 
 这会新增用户运行依赖，方案与环境就绪需确认后再实施；未把未经容器实测的终端工具接入 Agent。参考 [Docker Windows 运行环境要求](https://docs.docker.com/desktop/setup/install/windows-install/)和[容器运行权限与资源限制](https://docs.docker.com/engine/containers/run/)。

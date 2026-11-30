@@ -1,0 +1,63 @@
+import { spawn } from "node:child_process";
+import { isAbsolute } from "node:path";
+import { z } from "zod";
+import { RuntimeApplicationError } from "../protocol/errors.js";
+
+const Report = z.object({ valid: z.boolean(), diagnostic: z.string().max(16000), truncated: z.boolean() }).strict();
+const Reply = z.discriminatedUnion("ok", [
+  z.object({ ok: z.literal(true), report: Report }).strict(),
+  z.object({ ok: z.literal(false), code: z.enum(["CHECK_UNAVAILABLE", "CHECK_FAILED", "CHECK_TIMEOUT", "CHECK_ABORTED", "INVALID_PARAMS"]) }).strict(),
+]);
+export function canCheckJavaScript(): boolean {
+  return process.platform === "win32" && Boolean(process.env.PI_STUDIO_CHECK_HELPER && isAbsolute(process.env.PI_STUDIO_CHECK_HELPER));
+}
+let active = 0;
+/** Parse stdin with a fixed --check command in an OS sandbox. Never execute source or fall back to host Node. */
+export async function checkJavaScript(source: string, format: "module" | "commonjs", signal: AbortSignal): Promise<z.infer<typeof Report>> {
+  signal.throwIfAborted();
+  if (!canCheckJavaScript()) throw new RuntimeApplicationError("CHECK_UNAVAILABLE", "Isolated syntax checking requires the Windows desktop.");
+  if (active >= 2) throw new RuntimeApplicationError("CHECK_BUSY", "Syntax checker is busy.");
+  const env: NodeJS.ProcessEnv = {};
+  for (const name of ["SystemRoot", "LOCALAPPDATA", "USERPROFILE", "TEMP", "TMP"]) if (process.env[name]) env[name] = process.env[name];
+  const child = spawn(process.env.PI_STUDIO_CHECK_HELPER!, ["--studio-check"], { env, windowsHide: true, stdio: ["pipe", "pipe", "ignore"] });
+  active++;
+  return new Promise((resolve, reject) => {
+    let output = "", bytes = 0;
+    let failed: string | null = null;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    const stop = (code: string) => {
+      failed ??= code;
+      child.stdin.end(); // EOF asks the supervisor to kill its Job and delete the profile.
+      killTimer ??= setTimeout(() => child.kill(), 1000);
+    };
+    const abort = () => stop("CHECK_ABORTED");
+    const timer = setTimeout(() => stop("CHECK_TIMEOUT"), 5000);
+    signal.addEventListener("abort", abort, { once: true });
+    child.once("error", () => { failed ??= "CHECK_UNAVAILABLE"; });
+    child.stdin.on("error", () => { /* A killed helper may close stdin before accepting the request. */ });
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (text: string) => {
+      bytes += Buffer.byteLength(text);
+      if (bytes > 128 * 1024) stop("CHECK_FAILED");
+      else output += text;
+    });
+    child.once("close", (code) => {
+      active--;
+      clearTimeout(timer);
+      clearTimeout(killTimer);
+      signal.removeEventListener("abort", abort);
+      try {
+        signal.throwIfAborted();
+        if (failed || code !== 0) throw new RuntimeApplicationError(failed ?? "CHECK_FAILED", "Isolated syntax check failed.");
+        let parsed: unknown;
+        try { parsed = JSON.parse(output); } catch { throw new RuntimeApplicationError("CHECK_FAILED", "Invalid checker result."); }
+        const result = Reply.safeParse(parsed);
+        if (!result.success) throw new RuntimeApplicationError("CHECK_FAILED", "Invalid checker result.");
+        if (!result.data.ok) throw new RuntimeApplicationError(result.data.code, "Isolated syntax check failed.");
+        resolve(result.data.report);
+      } catch (cause) { reject(cause); }
+    });
+    if (signal.aborted) abort();
+    else child.stdin.write(JSON.stringify({ node: process.execPath, source, format }) + "\n");
+  });
+}

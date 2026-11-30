@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdtemp, mkdir, link, readFile, readdir, rm, writeFile, symlink } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { test, type TestContext } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
-import { AgentDoc, LiveDoc, UsageDoc, type ConversationId, type SubmissionId } from "@earendil-works/pi-durable";
+import { AgentDoc, LiveDoc, UsageDoc, configure, type ConversationId, type SubmissionId } from "@earendil-works/pi-durable";
 import { DurableHost } from "./host.js";
 import { createUserConversation } from "./conversations.js";
 import { registerChatHandlers } from "./chat-handlers.js";
@@ -19,6 +19,7 @@ import { configuredProvider, writeProviderConfig } from "./provider-config.js";
 import { RuntimeHandlerRegistry } from "../handlers/registry.js";
 import { RuntimeRequestDispatcher } from "../handlers/dispatcher.js";
 import { registerWorkspaceHandlers } from "../handlers/workspace.js";
+import { canCheckJavaScript } from "./javascript-check.js";
 
 async function fixture(context: TestContext) {
   const directory = await mkdtemp(join(tmpdir(), "pi-studio-chat-"));
@@ -112,7 +113,7 @@ async function fixture(context: TestContext) {
     finishThinking() { finishThinking(); },
     setScript(code: string, repeat = false, tool: "codemode" | "python" = "codemode") { script = code; repeatScript = repeat; scriptRounds = Infinity; scriptTool = tool; toolArguments = null; },
     setScriptRounds(code: string, rounds: number) { script = code; repeatScript = true; scriptRounds = rounds; scriptTool = "codemode"; toolArguments = null; },
-    setTool(name: "workspace_list" | "workspace_read" | "workspace_propose_edit" | "workspace_propose_create", args: Record<string, unknown>) { script = ""; repeatScript = false; scriptTool = name; toolArguments = args; },
+    setTool(name: "workspace_list" | "workspace_read" | "workspace_propose_edit" | "workspace_propose_create" | "workspace_check", args: Record<string, unknown>) { script = ""; repeatScript = false; scriptTool = name; toolArguments = args; },
     async pendingChange() {
       const deadline = Date.now() + 5000;
       while (true) {
@@ -404,6 +405,55 @@ test("directory tools require conversation grants, page bounded text and reject 
   await f.reopen();
   assert.equal(f.host.workspace.state().workspace, null);
   assert.equal(f.host.workspace.authorization(f.conversation.id), null);
+});
+
+test("syntax checking keeps directory grants and path boundaries and never falls back to host execution", { timeout: 30_000 }, async context => {
+  const f = await fixture(context);
+  const root = join(f.directory, "project"); await mkdir(root);
+  const source = "throw new Error('syntax checking must not execute this'); export const x = 1;";
+  await writeFile(join(root, "index.mjs"), source);
+  await writeFile(join(root, ".hidden.js"), "synthetic-hidden-marker");
+  await writeFile(join(root, "large.js"), "x".repeat(65537));
+  await symlink(f.directory, join(root, "escape"), process.platform === "win32" ? "junction" : "dir");
+  const chosen = await f.request("workspace.open", { path: root }); assert.ok(chosen.success);
+  const authorized = await f.request("conversation.workspace.authorize", { conversationId: f.conversation.id, workspaceId: (chosen.result.workspace as { id: string }).id });
+  assert.ok(authorized.success);
+  const grantId = (authorized.result.grant as { id: string }).id;
+  const input = f.input("检查已授权文件的语法");
+  const admitted = await f.request("conversation.chat.submit", input); assert.ok(admitted.success);
+  await f.settled(admitted.result.submissionId);
+  assert.equal(JSON.stringify(f.calls[0]?.tools).includes('"workspace_check"'), canCheckJavaScript());
+  // Exercise the registered native tool even where desktop isolation is unavailable.
+  // Such a recovered configuration must reject safely rather than execute on the host.
+  const check = f.host.workspaceTools.tools?.find(tool => tool.name === "workspace_check"); assert.ok(check);
+  await f.host.harness.commit(tx => configure(tx, f.conversation.id as ConversationId, {
+    model: { provider: f.config.id, modelId: f.config.modelId }, tools: [check], modelTools: [check], extensions: [f.host.workspaceTools], maxTurns: 2,
+  }), BACKGROUND_CONTEXT);
+  const conversation = await f.host.conversation(f.conversation.id as ConversationId); assert.ok(conversation);
+  async function run(args: Record<string, unknown>) {
+    f.setTool("workspace_check", args);
+    const submission = await conversation!.submit({ type: "input", content: "检查语法" }, BACKGROUND_CONTEXT);
+    f.host.harness.resume(); assert.equal((await f.settled(submission.id)).status, "done");
+    const messages = f.calls.at(-1)?.messages as { role: string; content: string }[];
+    return [...messages].reverse().find(message => message.role === "tool")?.content ?? "";
+  }
+  const output = await run({ grantId, path: "index.mjs", format: "commonjs" });
+  if (canCheckJavaScript()) {
+    const report = JSON.parse(output) as { valid: boolean; sha256: string; format: string };
+    assert.equal(report.valid, true); assert.equal(report.format, "module");
+    assert.equal(report.sha256, createHash("sha256").update(source).digest("hex"));
+    await writeFile(join(root, "index.mjs"), "const = 1;");
+    assert.match(await run({ grantId, path: "index.mjs" }), /"valid":false.*SyntaxError/);
+  } else assert.match(output, /CHECK_UNAVAILABLE/);
+  for (const [path, error] of [[".hidden.js", "WORKSPACE_FILE_UNSUPPORTED"], ["../outside.js", "WORKSPACE_FILE_UNSUPPORTED"],
+    ["escape/outside.js", "WORKSPACE_PATH_DENIED"], ["README.md", "WORKSPACE_FILE_UNSUPPORTED"], ["large.js", "WORKSPACE_FILE_TOO_LARGE"]]) {
+    assert.match(await run({ grantId, path }), new RegExp(error!));
+  }
+  assert.match(await run({ grantId, path: "index.mjs", command: "whoami" }), /command: unknown field/);
+  const revoked = await f.request("conversation.workspace.revoke", { conversationId: f.conversation.id, grantId }); assert.ok(revoked.success);
+  assert.match(await run({ grantId, path: "index.mjs" }), /WORKSPACE_NOT_AUTHORIZED/);
+  assert.equal(JSON.stringify(f.calls).includes("synthetic-hidden-marker"), false);
+  assert.equal(JSON.stringify(f.calls).includes(root), false);
 });
 
 test("revocation rejects an in-flight directory result and stale revocation cannot remove a renewed grant", { timeout: 20_000 }, async context => {

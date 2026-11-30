@@ -101,7 +101,18 @@ impl RuntimeSupervisor {
             .kill_on_drop(true);
 
         #[cfg(windows)]
-        command.creation_flags(0x08000000);
+        {
+            command.creation_flags(0x08000000);
+            // Only the desktop executable has the private checker entry point.
+            command.env_remove("PI_STUDIO_CHECK_HELPER");
+            if let Ok(executable) = std::env::current_exe()
+                && executable
+                    .file_stem()
+                    .is_some_and(|name| name == "pi-studio")
+            {
+                command.env("PI_STUDIO_CHECK_HELPER", executable);
+            }
+        }
 
         let mut child = command
             .spawn()

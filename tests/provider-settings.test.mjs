@@ -582,6 +582,31 @@ test("目录授权只影响当前会话，生成期间可以撤销，文件结�
   assert.equal((await page.locator('body').innerText()).includes('synthetic-directory-private'), false);
 }, true));
 
+test("语法检查展示进度和诊断，结果保持纯文本且支持深浅色与窄窗", async () => fixture(async page => {
+  await page.evaluate(() => {
+    window.fixture.entries[1] = [
+      { id: 1, kind: 'pi.assistant', data: null, model: [{ role: 'assistant', content: [{ type: 'toolCall', name: 'workspace_check', arguments: { path: 'src/index.mjs' } }], stopReason: 'toolUse' }] },
+      { id: 2, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'workspace_check', content: [{ type: 'text', text: JSON.stringify({ path: 'src/index.mjs', valid: false, diagnostic: '[stdin]:1\n<img src=x>\nSyntaxError: Unexpected token', truncated: true }) }] }] },
+      { id: 3, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'workspace_check', content: [{ type: 'text', text: JSON.stringify({ path: 'fixed.js', valid: true, diagnostic: '', truncated: false }) }] }] },
+    ];
+    Object.assign(window.fixture.statuses[1], { running: true, phase: 'checking' });
+  });
+  await page.getByRole('button', { name: '刷新历史', exact: true }).click();
+  await page.getByText('正在检查语法...', { exact: true }).waitFor();
+  const transcript = page.locator('.transcript-list');
+  await transcript.getByText('fixed.js：语法检查通过。', { exact: true }).waitFor();
+  assert.match(await transcript.innerText(), /发现语法错误/);
+  assert.match(await transcript.innerText(), /<img src=x>/);
+  assert.match(await transcript.innerText(), /诊断内容已截断/);
+  assert.equal(await transcript.locator('img').count(), 0);
+  for (const theme of ['dark', 'light']) {
+    await page.evaluate(theme => { document.documentElement.dataset.theme = theme; document.documentElement.dataset.motion = 'off'; }, theme);
+    await page.setViewportSize({ width: 460, height: 820 });
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    assert.equal(await transcript.getByText('fixed.js：语法检查通过。', { exact: true }).isVisible(), true);
+  }
+}, true));
+
 test("迟到授权和旧状态不能覆盖当前会话或已撤销权限，目录弹窗支持窄窗", async () => fixture(async page => {
   await page.evaluate(() => { window.fixture.workspace = { id: 'root-one', name: '项目目录' }; window.fixture.holdDirectoryGrantReply = true; });
   const trigger = page.getByRole('button', { name: '会话目录权限', exact: true });

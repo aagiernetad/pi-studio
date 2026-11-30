@@ -11,6 +11,8 @@ use tauri::{Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use tokio::sync::oneshot;
 
+#[cfg(windows)]
+pub mod isolation;
 pub mod supervisor;
 
 use supervisor::{
