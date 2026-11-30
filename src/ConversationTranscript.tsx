@@ -358,7 +358,7 @@ export default function ConversationTranscript({
         </div>
       ) : (
         <div className="transcript-list" ref={list} role="region" aria-label="对话消息" tabIndex={0}>
-          {[...entries].sort((a, b) => a.id - b.id).map((entry) => (
+          {[...entries].filter(entry => entry.kind !== "studio.context-compact-request").sort((a, b) => a.id - b.id).map((entry) => (
             <article
               className={`transcript-entry ${entry.kind === "studio.chat-input" || entry.kind === "pi.user" ? "message-user" : entry.kind === "pi.assistant" ? "message-assistant" : "message-boundary"}`}
               key={entry.id}
@@ -366,7 +366,7 @@ export default function ConversationTranscript({
               tabIndex={-1}
             >
               <div className="transcript-entry-header">
-                <strong>{entry.kind === "studio.chat-input" || entry.kind === "pi.user" ? "你" : entry.kind === "pi.assistant" ? "助手" : entry.kind === "pi.reset" ? "新上下文" : entry.kind === "pi.tool-result" && Array.isArray(entry.model) && entry.model.some(message => message?.toolName === "agent_analyze") ? "分析结果" : entry.kind === "pi.tool-result" ?
+                <strong>{entry.kind === "studio.chat-input" || entry.kind === "pi.user" ? "你" : entry.kind === "pi.assistant" ? "助手" : entry.kind === "pi.compaction" ? "上下文摘要" : entry.kind === "pi.reset" ? "新上下文" : entry.kind === "pi.tool-result" && Array.isArray(entry.model) && entry.model.some(message => message?.toolName === "agent_analyze") ? "分析结果" : entry.kind === "pi.tool-result" ?
                   Array.isArray(entry.model) && entry.model.some(message => typeof message?.toolName === "string" && message.toolName.startsWith("workspace_")) ? "文件结果" : "计算结果" : entry.kind}</strong>
 
               </div>

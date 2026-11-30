@@ -72,7 +72,7 @@ export class DurableHost {
           extensions: [],
           retry: { enabled: false, maxRetries: 0 },
           stream: { timeoutMs: 60_000, maxRetries: 0, transport: "sse" },
-          compaction: { enabled: false },
+          compaction: { enabled: false, keepRecentTokens: 4000 },
         },
       },
       BACKGROUND_CONTEXT,

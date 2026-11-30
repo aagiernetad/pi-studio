@@ -217,6 +217,8 @@ test("Runtime entry serves catalogs over real JSONL IPC", { timeout: 20_000 }, a
       { id: "resume-params", method: "conversation.chat.resume", params: {} },
       { id: "context-params", method: "conversation.context.usage", params: {} },
       { id: "context-hidden", method: "conversation.context.usage", params: { conversationId: 1 } },
+      { id: "compact-params", method: "conversation.context.compact", params: {} },
+      { id: "compact-hidden", method: "conversation.context.compact", params: { conversationId: 1, requestId: randomUUID() } },
     ];
     // 逐项核对路由，避免测试请求数增长后触发 Runtime 的并发上限。
     let next = 0;
@@ -235,7 +237,7 @@ test("Runtime entry serves catalogs over real JSONL IPC", { timeout: 20_000 }, a
     }
     const [code] = await closed;
     assert.equal(code, 0);
-    assert.equal(responses.size, 10);
+    assert.equal(responses.size, requests.length);
     const providers = responses.get("providers");
     assert.ok(providers?.success);
     assert.ok(Array.isArray(providers.result.items));
@@ -268,6 +270,10 @@ test("Runtime entry serves catalogs over real JSONL IPC", { timeout: 20_000 }, a
     const hiddenContext = responses.get("context-hidden");
     assert.ok(hiddenContext && !hiddenContext.success);
     assert.equal(hiddenContext.error.code, "CONVERSATION_NOT_FOUND");
+    const invalidCompact = responses.get("compact-params");
+    assert.ok(invalidCompact && !invalidCompact.success); assert.equal(invalidCompact.error.code, "INVALID_PARAMS");
+    const hiddenCompact = responses.get("compact-hidden");
+    assert.ok(hiddenCompact && !hiddenCompact.success); assert.equal(hiddenCompact.error.code, "CONVERSATION_NOT_FOUND");
   } finally {
     if (child.exitCode === null) child.kill();
     await closed;

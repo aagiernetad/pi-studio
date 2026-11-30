@@ -216,7 +216,23 @@ async function fixture(run, withChat = false) {
             if (state.resumeLostOnce) { state.resumeLostOnce = false; throw "IPC_TIMEOUT: synthetic-resume-private"; }
             return { submissionId: id };
           }
-          if (command === "conversation_chat_abort") { Object.assign(chatStatus(args.conversationId), { running: false, partialText: "", failureReason: "aborted", canResume: true }); return { stopped: true }; }
+          if (command === "conversation_context_compact") {
+            const input = args.input;
+            state.compactArgs ??= []; state.compactArgs.push(structuredClone(input)); state.compactions ??= {};
+            if (state.compactions[input.requestId]) return structuredClone(state.compactions[input.requestId]);
+            const current = chatStatus(input.conversationId);
+            if (current.running) throw 'CONVERSATION_BUSY: busy';
+            const taskId = 500 + Object.keys(state.compactions).length;
+            const result = { taskId, entryId: taskId + 1 }; state.compactions[input.requestId] = result;
+            Object.assign(current, { running: true, phase: 'compacting', latestEntryId: result.entryId, compaction: { taskId, status: 'running' } });
+            if (state.failCompactOnce) { state.failCompactOnce = false; throw 'IPC_TIMEOUT: synthetic-compact-private'; }
+            return structuredClone(result);
+          }
+          if (command === "conversation_chat_abort") {
+            const current = chatStatus(args.conversationId);
+            if (current.compaction?.status === 'running') { Object.assign(current, { running: false, phase: null, compaction: { ...current.compaction, status: 'stopped' } }); return { stopped: true }; }
+            Object.assign(current, { running: false, partialText: "", failureReason: "aborted", canResume: true }); return { stopped: true };
+          }
           if (command === "conversation_context_reset") {
             const input = args.input;
             state.resetArgs.push(structuredClone(input));
@@ -490,6 +506,62 @@ test("聊天超时重试保留同一请求，历史直接显示消息正文", as
   assert.equal(args[0].requestId, args[1].requestId);
   assert.equal(await page.evaluate(() => Object.keys(window.fixture.submissions).length), 1);
   assert.equal(await chat.getByLabel('消息内容').inputValue(), '');
+}, true));
+
+test("整理上下文保留草稿，确认后可停止，跨会话重试复用原请求并展示摘要", async () => fixture(async page => {
+  const chat = page.locator('.chat-panel');
+  await chat.getByLabel('消息内容').fill('尚未发送的任务草稿');
+  async function openCompact() {
+    await chat.getByRole('button', { name: '查看上下文用量', exact: true }).click();
+    await page.getByRole('dialog', { name: '上下文用量', exact: true }).getByRole('button', { name: '整理上下文', exact: true }).click();
+  }
+  await openCompact();
+  await chat.getByRole('button', { name: '取消整理', exact: true }).click();
+  assert.equal((await page.evaluate(() => window.fixture.compactArgs ?? [])).length, 0);
+  assert.equal(await chat.getByLabel('消息内容').inputValue(), '尚未发送的任务草稿');
+  await page.evaluate(() => { window.fixture.failCompactOnce = true; });
+  await openCompact();
+  const confirm = chat.getByRole('group', { name: '确认整理上下文', exact: true });
+  assert.match(await confirm.innerText(), /上次的模型/); assert.match(await confirm.innerText(), /费用/);
+  await confirm.getByRole('button', { name: '确认整理上下文', exact: true }).click();
+  await confirm.getByRole('button', { name: '重试同一整理请求', exact: true }).waitFor();
+  assert.equal(await chat.getByRole('button', { name: '发送消息', exact: true }).isDisabled(), true);
+  await page.getByRole('button', { name: /会话乙/ }).click();
+  assert.equal(await chat.getByRole('group', { name: '确认整理上下文', exact: true }).count(), 0);
+  await page.getByRole('button', { name: /会话甲/ }).click();
+  await chat.getByRole('button', { name: '重试同一整理请求', exact: true }).click();
+  const args = await page.evaluate(() => window.fixture.compactArgs); assert.equal(args.length, 2); assert.deepEqual(args[0], args[1]);
+  await chat.getByText('正在整理上下文...', { exact: true }).waitFor();
+  assert.equal(await chat.getByLabel('消息内容').inputValue(), '尚未发送的任务草稿');
+  await chat.getByRole('button', { name: '停止生成', exact: true }).click();
+  await chat.getByText('整理已停止，原上下文保留。', { exact: true }).waitFor();
+  await page.evaluate(() => {
+    const current = window.fixture.statuses[1];
+    Object.assign(current, { running: false, phase: null, compaction: { taskId: 510, status: 'completed' }, latestEntryId: 520 });
+    window.fixture.entries[1] = [
+      { id: 510, kind: 'studio.context-compact-request', data: null, model: null },
+      { id: 520, kind: 'pi.compaction', data: { reason: 'manual' }, model: [{ role: 'user', content: [{ type: 'text', text: '<summary>保留的任务与 <script>约束</script></summary>' }] }] },
+    ];
+  });
+  await page.getByRole('button', { name: '刷新历史', exact: true }).click();
+  await chat.getByText('上下文已整理，摘要和旧消息可在历史中查看。', { exact: true }).waitFor();
+  const transcript = page.locator('.transcript-list');
+  await transcript.getByText('上下文摘要', { exact: true }).waitFor();
+  assert.match(await transcript.innerText(), /<script>约束<\/script>/); assert.equal(await transcript.locator('script').count(), 0);
+  assert.equal((await transcript.innerText()).includes('studio.context-compact-request'), false);
+  for (const outcome of ['unchanged', 'failed']) {
+    await page.evaluate(outcome => { window.fixture.statuses[1].compaction.status = outcome; }, outcome);
+    await chat.getByText(outcome === 'unchanged' ? '当前内容较少，无需整理；未调用模型。' : '整理未完成，原上下文保留；请检查模型、凭据或网络。', { exact: true }).waitFor();
+  }
+  for (const theme of ['dark', 'light']) {
+    await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, theme);
+    await page.setViewportSize({ width: 390, height: 844 });
+    await chat.getByRole('button', { name: '查看上下文用量', exact: true }).click();
+    const button = page.getByRole('dialog', { name: '上下文用量', exact: true }).getByRole('button', { name: '整理上下文', exact: true });
+    const box = await button.boundingBox(); assert.ok(box.x >= 0 && box.x + box.width <= 390);
+    await page.keyboard.press('Escape');
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  }
 }, true));
 
 test("分析助手默认关闭，未知提交保留开关，独立结果与用量保持纯文本", async () => fixture(async page => {
@@ -2376,7 +2448,7 @@ test("试管中的重置沿用确认流程并清除旧读数，生成时禁止�
   await trigger.filter({ hasText: "上次输入 90%" }).waitFor();
   await trigger.click();
   const dialog = page.getByRole("dialog", { name: "上下文用量", exact: true });
-  await dialog.getByText("上次输入已接近该模型目录窗口，可开始新上下文。", { exact: true }).waitFor();
+  await dialog.getByText("上次输入已接近该模型目录窗口，可整理上下文或开始新上下文。", { exact: true }).waitFor();
   await page.evaluate(() => { fixture.statuses[1].running = true; });
   await page.waitForFunction(() => document.querySelector('.context-usage-dialog footer button:last-child').disabled);
   await page.evaluate(() => { fixture.statuses[1].running = false; });
@@ -2387,6 +2459,7 @@ test("试管中的重置沿用确认流程并清除旧读数，生成时禁止�
   await trigger.filter({ hasText: "新上下文" }).waitFor();
   await trigger.click();
   assert.equal((await dialog.innerText()).includes("90%"), false);
+  assert.equal(await dialog.getByRole("button", { name: "整理上下文", exact: true }).isDisabled(), true);
   assert.equal(await page.evaluate(() => fixture.resetArgs.length), 1);
 }, true));
 

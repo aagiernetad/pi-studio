@@ -10,9 +10,9 @@ type ContextUsage = {
   } | null;
 };
 
-export default function ConversationContextUsage({ conversationId, latestEntryId, contextReset, catalogRevision, disabled, onReset }: {
+export default function ConversationContextUsage({ conversationId, latestEntryId, contextReset, catalogRevision, disabled, onReset, onCompact }: {
   conversationId: number; latestEntryId: number | null; contextReset: boolean; catalogRevision: number;
-  disabled: boolean; onReset: () => void;
+  disabled: boolean; onReset: () => void; onCompact: () => void;
 }) {
   const [data, setData] = useState<ContextUsage | null>(null);
   const [error, setError] = useState(false);
@@ -79,10 +79,11 @@ export default function ConversationContextUsage({ conversationId, latestEntryId
           <div><dt>缓存写入</dt><dd>{number(request.cacheWriteTokens)}</dd></div>
           {request.reasoningTokens !== null && <div><dt>其中推理</dt><dd>{number(request.reasoningTokens)}</dd></div>}
         </dl>
-        {ratio !== null && ratio >= .8 && <p className="context-warning">上次输入已接近该模型目录窗口，可开始新上下文。</p>}
+        {ratio !== null && ratio >= .8 && <p className="context-warning">上次输入已接近该模型目录窗口，可整理上下文或开始新上下文。</p>}
       </>}
       <p className="muted context-basis">输入包含缓存。此处显示上次已完成请求，不代表下一次请求；不包含未发送草稿。切换模型不会改写上次记录。</p>
       <footer><button type="button" onClick={() => setRevision(value => value + 1)}>刷新用量</button>
+        <button type="button" disabled={disabled || contextReset} onClick={() => { dialog.current?.close(); onCompact(); }}>整理上下文</button>
         <button type="button" disabled={disabled} onClick={() => { dialog.current?.close(); onReset(); }}>开始新上下文</button></footer>
     </dialog>
   </div>;

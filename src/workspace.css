@@ -430,7 +430,7 @@ pre,code,kbd { font-family:var(--mono-font); }
 .context-usage-dialog dd { margin:0; font-variant-numeric:tabular-nums; text-align:right; }
 .context-usage-dialog .context-basis { font-size:11px; }
 .context-warning { color:var(--tone-amber); }
-.context-usage-dialog footer { display:flex; justify-content:space-between; gap:8px; margin-top:16px; }
+.context-usage-dialog footer { display:flex; flex-wrap:wrap; justify-content:space-between; gap:8px; margin-top:16px; }
 .context-usage-dialog footer button { padding:6px 8px; font-size:11px; }
 .directory-access { min-width:0; }
 .directory-dialog { inset:0; margin:auto; max-height:calc(100vh - 24px); }

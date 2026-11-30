@@ -32,10 +32,14 @@ export default function ConversationPanel({ catalogRevision = 0, onOpenProviders
     const current = drafts.current.get(id);
     if (update.type === "edit") {
       if (current?.input) return;
-      if (update.content) drafts.current.set(id, { content: update.content, input: null });
+      if (update.content || current?.compact) drafts.current.set(id, { ...current, content: update.content, input: null });
       else drafts.current.delete(id);
     } else if (update.type === "pending") {
       drafts.current.set(id, { content: update.content, input: update.input });
+    } else if (update.type === "compact-pending") {
+      drafts.current.set(id, { content: current?.content ?? "", input: current?.input ?? null, compact: update.input });
+    } else if (update.type === "compact-settled") {
+      if (current?.compact?.requestId === update.requestId) drafts.current.set(id, { ...current, compact: null });
     } else if (current?.input?.requestId === update.requestId) {
       // 迟到结果只能结算自身请求，不能抹掉另一会话或后来的草稿。
       if (update.clear) drafts.current.delete(id);

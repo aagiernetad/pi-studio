@@ -447,6 +447,14 @@ async fn conversation_chat_resume(
 }
 
 #[tauri::command]
+async fn conversation_context_compact(
+    state: State<'_, RuntimeState>,
+    input: Value,
+) -> Result<Value, String> {
+    call_runtime(state.client.clone(), "conversation.context.compact", input).await
+}
+
+#[tauri::command]
 async fn conversation_context_reset(
     state: State<'_, RuntimeState>,
     input: Value,
@@ -587,6 +595,7 @@ pub fn run() {
             conversation_workspace_check,
             conversation_workspace_decide,
             conversation_chat_resume,
+            conversation_context_compact,
             conversation_context_reset,
             conversation_chat_status,
             conversation_chat_abort,

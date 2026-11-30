@@ -10,6 +10,7 @@ import { getUserConversation } from "./conversations.js";
 import type { DurableHost } from "./host.js";
 import { canCheckJavaScript, checkJavaScript } from "./javascript-check.js";
 import { analysisExtension } from "./analysis.js";
+import { admitCompaction, clearCompactionNotice, compactionState, priorCompaction, requireIdle } from "./compaction.js";
 
 const ConversationParams = z.object({ conversationId: z.number().int().positive() }).strict();
 const SubmitParams = ConversationParams.extend({
@@ -129,6 +130,7 @@ export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: Dur
         if (concurrent) return concurrent.id;
         // 凭据读取期间目录可能已刷新；按提交落盘时的能力再次校验。
         checkThinkingLevel();
+        if ((await tx.doc(LiveDoc, conversation.id)).compactions?.length) throw new RuntimeApplicationError("CONVERSATION_BUSY", "Context is being compacted.");
         const grant = host.workspace.authorization(conversation.id);
         const extensions = [...(input.sandbox ? [host.sandbox.extension] : []), ...(grant ? [host.workspaceTools] : []), ...(input.analysis ? [analysisExtension] : [])];
         const tools = extensions.flatMap(extension => extension.tools ?? []).filter(tool => tool.name !== "workspace_check" || canCheckJavaScript());
@@ -136,6 +138,7 @@ export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: Dur
           type: "input", requestId: input.requestId, content: input.content, whenBusy: "reject",
           entry: { kind: "studio.chat-input", data: { providerId: input.providerId, modelId: input.modelId, thinkingLevel: input.thinkingLevel, sandbox: input.sandbox, analysis: input.analysis, toolRounds: input.toolRounds, workspaceGrantId: grant?.id ?? null } },
         });
+        await clearCompactionNotice(tx, conversation.id);
         await configure(tx, conversation.id, {
           model: { provider: input.providerId, modelId: input.modelId },
           tools, extensions, modelTools: tools, thinkingLevel: input.thinkingLevel, maxTurns: tools.length ? input.toolRounds : 1,
@@ -162,7 +165,7 @@ export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: Dur
         return { prior, model: undefined };
       }
       const live = await tx.doc(LiveDoc, conversation.id);
-      if (live.run) throw new RuntimeApplicationError("CONVERSATION_BUSY", "Conversation is already running.");
+      if (live.run || live.compactions?.length) throw new RuntimeApplicationError("CONVERSATION_BUSY", "Conversation is already running.");
       const latest = await tx.latestEntryId(conversation.id);
       if (latest && (await tx.entry(latest))?.kind === ResetEntry.kind) {
         throw new RuntimeApplicationError("CHAT_NOT_RESUMABLE", "Conversation context was reset.");
@@ -198,6 +201,41 @@ export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: Dur
     }
   });
 
+  registry.register("conversation.context.compact", async (request, context) => {
+    const input = params(ResetParams, request.params);
+    const conversation = await visible(input.conversationId);
+    async function admission(tx: Tx) {
+      const prior = await priorCompaction(tx, conversation.id, input.requestId);
+      if (prior) return { prior, model: undefined };
+      await requireIdle(tx, conversation.id);
+      const latest = await tx.latestEntryId(conversation.id);
+      if (latest && (await tx.entry(latest))?.kind === ResetEntry.kind) throw new RuntimeApplicationError("CONTEXT_EMPTY", "Start a conversation before compacting its reset context.");
+      const agent = await tx.doc(AgentDoc, conversation.id);
+      if (!agent.model) throw new RuntimeApplicationError("MODEL_NOT_FOUND", "Conversation model is not configured.");
+      return { prior: undefined, model: { ...agent.model } };
+    }
+    async function reply(result: NonNullable<Awaited<ReturnType<typeof priorCompaction>>>) {
+      const marker = await host.harness.submission(result.submissionId, BACKGROUND_CONTEXT);
+      const record = await marker?.status(BACKGROUND_CONTEXT);
+      if (!record?.entry) throw new Error("Compaction admission is inconsistent.");
+      return { taskId: result.taskId, entryId: record.entry };
+    }
+    const initial = await host.harness.commit(admission, BACKGROUND_CONTEXT);
+    if (initial.prior) return reply(initial.prior);
+    const model = initial.model!;
+    await checkModel(model.provider, model.modelId, context.signal);
+    const result = await host.harness.commit(async tx => {
+      context.signal.throwIfAborted();
+      const current = await admission(tx);
+      if (current.prior) return current.prior;
+      if (current.model?.provider !== model.provider || current.model.modelId !== model.modelId) throw new RuntimeApplicationError("CONVERSATION_BUSY", "Conversation model changed.");
+      return admitCompaction(tx, conversation, input.requestId);
+    }, BACKGROUND_CONTEXT);
+    host.harness.resume();
+    context.emit("conversation.context.compacting", { conversationId: conversation.id, taskId: result.taskId });
+    return reply(result);
+  });
+
   registry.register("conversation.context.reset", async (request, context) => {
     const input = params(ResetParams, request.params);
     const conversation = await visible(input.conversationId);
@@ -218,7 +256,9 @@ export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: Dur
       }
       // 与原生 Conversation.reset 相同的被动写入；附加原生 requestId 以支持 IPC 重试。
       context.signal.throwIfAborted();
-      return conversation.submit(tx, { type: "write", requestId: input.requestId, entry: { kind: ResetEntry.kind, head: "self" } });
+      const id = await conversation.submit(tx, { type: "write", requestId: input.requestId, entry: { kind: ResetEntry.kind, head: "self" } });
+      await clearCompactionNotice(tx, conversation.id);
+      return id;
     }, BACKGROUND_CONTEXT);
     const submitted = await host.harness.submission(submissionId, BACKGROUND_CONTEXT);
     const record = await submitted?.status(BACKGROUND_CONTEXT);
@@ -239,8 +279,9 @@ export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: Dur
       const toolsEnabled = Array.isArray(agent.tools) && agent.tools.length > 0;
       const live = await tx.doc(LiveDoc, conversation.id);
       const content = live.run ? live.generation?.message?.content ?? [] : [];
+      const compaction = await compactionState(tx, conversation.id);
       const thinking = content.flatMap(item => item.type === "thinking" && !item.redacted ? [item.thinking] : []).join("\n");
-      let phase: "waiting" | "thinking" | "responding" | "computing" | "reading" | "searching" | "checking" | "analyzing" | "approval" | null = live.run ? "waiting" : null;
+      let phase: "waiting" | "thinking" | "responding" | "computing" | "reading" | "searching" | "checking" | "analyzing" | "compacting" | "approval" | null = live.run ? "waiting" : compaction?.status === "running" ? "compacting" : null;
       for (const item of content) {
         if (item.type === "thinking" && (item.thinking || item.redacted)) phase = "thinking";
         if (item.type === "text" && item.text) phase = "responding";
@@ -250,7 +291,7 @@ export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: Dur
       const fileChange = host.workspace.changeState(conversation.id);
       if (live.run && fileChange?.status === "pending") phase = "approval";
       return {
-        conversationId, running: Boolean(live.run), latestEntryId: latest ?? null,
+        conversationId, running: Boolean(live.run || compaction?.status === "running"), latestEntryId: latest ?? null, compaction,
         model: agent.model ? { providerId: agent.model.provider, modelId: agent.model.modelId } : null,
         thinkingLevel: agent.thinkingLevel ?? "off",
         sandbox: Array.isArray(agent.extensions) && agent.extensions.includes("codemode"),
@@ -261,7 +302,7 @@ export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: Dur
         workspaceGrant: host.workspace.authorization(conversation.id),
         fileChange,
         failureReason: contextReset ? null : live.runFailure?.reason ?? null,
-        canResume: !contextReset && !live.run && Boolean(live.runFailure && resumableReasons.has(live.runFailure.reason)),
+        canResume: !contextReset && !live.run && compaction?.status !== "running" && Boolean(live.runFailure && resumableReasons.has(live.runFailure.reason)),
         contextReset,
         phase,
         partialThinking: thinking.slice(-12000),

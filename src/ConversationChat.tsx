@@ -18,9 +18,10 @@ type Status = {
   thinkingLevel?: ThinkingLevel;
   sandbox?: boolean;
   analysis?: boolean;
+  compaction?: { taskId: number; status: "running" | "completed" | "unchanged" | "stopped" | "failed" } | null;
   toolRounds?: number;
   toolProgress?: { used: number; limit: number } | null;
-  phase?: "waiting" | "thinking" | "responding" | "computing" | "reading" | "searching" | "checking" | "analyzing" | "approval" | null;
+  phase?: "waiting" | "thinking" | "responding" | "computing" | "reading" | "searching" | "checking" | "analyzing" | "compacting" | "approval" | null;
   fileChange?: FileChange | null;
   workspace?: DirectoryState["workspace"];
   workspaceGrant?: DirectoryState["workspaceGrant"];
@@ -28,11 +29,14 @@ type Status = {
   thinkingTruncated?: boolean;
 };
 type Input = { conversationId: number; requestId: string; providerId: string; modelId: string; content: string; thinkingLevel?: ThinkingLevel; sandbox?: boolean; analysis?: boolean; toolRounds?: number };
-export type ConversationDraft = { content: string; input: Input | null };
+type CompactInput = { conversationId: number; requestId: string };
+export type ConversationDraft = { content: string; input: Input | null; compact?: CompactInput | null };
 export type DraftUpdate =
   | { type: "edit"; content: string }
   | { type: "pending"; content: string; input: Input }
-  | { type: "settled"; requestId: string; clear: boolean };
+  | { type: "settled"; requestId: string; clear: boolean }
+  | { type: "compact-pending"; input: CompactInput }
+  | { type: "compact-settled"; requestId: string };
 const supported = (api: string) => ["openai-completions", "openai-responses", "anthropic-messages"].includes(api);
 function message(cause: unknown): string {
   const code = typeof cause === "string" ? /^([A-Z_]+):/.exec(cause)?.[1] : "";
@@ -45,11 +49,12 @@ function message(cause: unknown): string {
     CONVERSATION_NOT_FOUND: "当前会话不可用，请刷新会话列表。",
     REQUEST_ID_CONFLICT: "请求标识与原消息不一致，请刷新后检查历史。",
     CHAT_NOT_RESUMABLE: "当前会话已无待继续的回复，请检查最新历史。",
+    CONTEXT_EMPTY: "当前是新上下文，暂时无需整理。",
     CREDENTIAL_STORE_UNAVAILABLE: "无法读取系统凭据，请稍后重试。",
   };
   return (code && messages[code]) || "提交结果尚未确认，可重试同一请求，不会重复发送。";
 }
-const rejected = (cause: unknown) => typeof cause === "string" && /^(INVALID_PARAMS|MODEL_NOT_FOUND|PROVIDER_NOT_CONFIGURED|CHAT_UNSUPPORTED|THINKING_LEVEL_UNSUPPORTED|CONVERSATION_BUSY|CONVERSATION_NOT_FOUND|REQUEST_ID_CONFLICT|CHAT_NOT_RESUMABLE|CREDENTIAL_STORE_UNAVAILABLE):/.test(cause);
+const rejected = (cause: unknown) => typeof cause === "string" && /^(INVALID_PARAMS|MODEL_NOT_FOUND|PROVIDER_NOT_CONFIGURED|CHAT_UNSUPPORTED|THINKING_LEVEL_UNSUPPORTED|CONVERSATION_BUSY|CONVERSATION_NOT_FOUND|REQUEST_ID_CONFLICT|CHAT_NOT_RESUMABLE|CONTEXT_EMPTY|CREDENTIAL_STORE_UNAVAILABLE):/.test(cause);
 
 export default function ConversationChat({ conversationId, onEntriesChanged, catalogRevision = 0, draft, onDraftUpdate }: {
   conversationId: number; onEntriesChanged: () => void; catalogRevision?: number;
@@ -70,7 +75,9 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
   const [modelError, setModelError] = useState("");
   const [error, setError] = useState(draft?.input ? "上次发送结果尚未确认，可重试同一请求核对，不会重复发送。" : "");
   const [content, setContent] = useState(draft?.content ?? "");
-  const [action, setAction] = useState<"send" | "stop" | "resume" | "reset" | "workspace" | null>(null);
+  const [action, setAction] = useState<"send" | "stop" | "resume" | "reset" | "compact" | "workspace" | null>(null);
+  const [confirmCompact, setConfirmCompact] = useState(Boolean(draft?.compact));
+  const [hasPendingCompact, setHasPendingCompact] = useState(Boolean(draft?.compact));
   const [hasPending, setHasPending] = useState(Boolean(draft?.input));
   const [hasPendingResume, setHasPendingResume] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
@@ -81,6 +88,7 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
   const pending = useRef<Input | null>(draft?.input ?? null);
   const pendingResume = useRef<{ conversationId: number; requestId: string } | null>(null);
   const pendingReset = useRef<{ conversationId: number; requestId: string } | null>(null);
+  const pendingCompact = useRef<CompactInput | null>(draft?.compact ?? null);
   const minimumEntryId = useRef<number | null>(null);
   const directoryVersion = useRef(0);
   const savedModel = useRef<Status["model"]>(null);
@@ -155,7 +163,7 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
   }, [conversationId]);
 
   async function send() {
-    if (working.current || !status || status.running || modelsLoading || confirmReset || hasPendingReset) return;
+    if (working.current || !status || status.running || modelsLoading || confirmReset || hasPendingReset || confirmCompact || hasPendingCompact) return;
     if (!pending.current) pending.current = { conversationId, requestId: crypto.randomUUID(), providerId, modelId, content: content.trim(),
       ...(thinkingLevel !== "off" ? { thinkingLevel } : {}), ...(sandbox ? { sandbox: true } : {}),
       ...(analysis ? { analysis: true } : {}),
@@ -190,7 +198,7 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
     }
   }
   async function resume() {
-    if (working.current || !status || status.running || hasPending || confirmReset || hasPendingReset) return;
+    if (working.current || !status || status.running || hasPending || confirmReset || hasPendingReset || confirmCompact || hasPendingCompact) return;
     if (!pendingResume.current) pendingResume.current = { conversationId, requestId: crypto.randomUUID() };
     working.current = true;
     setAction("resume");
@@ -223,7 +231,7 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
     finally { working.current = false; if (mounted.current) setAction(null); }
   }
   async function resetContext() {
-    if (working.current || !status || status.running || hasPending || hasPendingResume) return;
+    if (working.current || !status || status.running || hasPending || hasPendingResume || confirmCompact || hasPendingCompact) return;
     if (!pendingReset.current) pendingReset.current = { conversationId, requestId: crypto.randomUUID() };
     working.current = true;
     setAction("reset"); setError("");
@@ -245,11 +253,36 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
       }
     } finally { working.current = false; if (mounted.current) setAction(null); }
   }
+  async function compactContext() {
+    if (working.current || !status || (status.running && !pendingCompact.current) || hasPending || hasPendingResume || confirmReset || hasPendingReset) return;
+    pendingCompact.current ??= { conversationId, requestId: crypto.randomUUID() };
+    const input = pendingCompact.current;
+    onDraftUpdate({ type: "compact-pending", input });
+    working.current = true; setAction("compact"); setError("");
+    try {
+      const result = await invoke<{ taskId: number; entryId: number }>("conversation_context_compact", { input });
+      onDraftUpdate({ type: "compact-settled", requestId: input.requestId });
+      if (mounted.current) {
+        minimumEntryId.current = result.entryId;
+        pendingCompact.current = null; setHasPendingCompact(false); setConfirmCompact(false);
+        setStatus(previous => previous ? { ...previous, running: true, phase: "compacting", compaction: { taskId: result.taskId, status: "running" } } : previous);
+        onEntries.current();
+      }
+    } catch (cause: unknown) {
+      const definitive = rejected(cause);
+      if (definitive) onDraftUpdate({ type: "compact-settled", requestId: input.requestId });
+      if (mounted.current) {
+        if (definitive) pendingCompact.current = null;
+        setHasPendingCompact(!definitive);
+        setError(definitive ? message(cause) : "整理请求结果尚未确认，请重试同一请求。");
+      }
+    } finally { working.current = false; if (mounted.current) setAction(null); }
+  }
   const selected = models.find((item) => item.id === modelId);
   const thinkingLevels = selected?.thinkingLevels?.length ? selected.thinkingLevels : ["off" as const];
   const thinkingLevel = thinkingChoice?.providerId === providerId && thinkingChoice.modelId === modelId && thinkingLevels.includes(thinkingChoice.level)
     ? thinkingChoice.level : thinkingLevels[0];
-  const disabled = !status || status.running || action !== null || hasPending || hasPendingResume || confirmReset || hasPendingReset;
+  const disabled = !status || status.running || action !== null || hasPending || hasPendingResume || confirmReset || hasPendingReset || confirmCompact || hasPendingCompact;
   return (
     <div className="chat-panel" aria-label="模型对话">
       {status?.fileChange && <ConversationFileChange key={status.fileChange.id} conversationId={conversationId} change={status.fileChange}
@@ -283,16 +316,16 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
           <select aria-label="工具轮次" value={toolRounds} disabled={disabled} onChange={event => setToolRounds(Number(event.target.value))}>
             {Array.from({ length: 12 }, (_, index) => <option key={index + 1} value={index + 1}>{index + 1}</option>)}
           </select></label>}
-        <button type="button" className="primary" disabled={!status || status.running || action !== null || hasPendingResume || confirmReset || hasPendingReset || modelsLoading || !content.trim() || (!hasPending && (!selected || !supported(selected.api)))} onClick={() => void send()}>
+        <button type="button" className="primary" disabled={!status || status.running || action !== null || hasPendingResume || confirmReset || hasPendingReset || confirmCompact || hasPendingCompact || modelsLoading || !content.trim() || (!hasPending && (!selected || !supported(selected.api)))} onClick={() => void send()}>
           {action === "send" ? "提交中..." : hasPending ? "重试同一请求" : "发送消息"}<StudioIcon name="send" />
         </button>
         <button type="button" disabled={!status?.running || action !== null} onClick={() => void stop()}>{action === "stop" ? "正在停止..." : "停止生成"}</button>
-        {(status?.canResume || hasPendingResume) && <button type="button" disabled={!status || status.running || action !== null || hasPending || confirmReset || hasPendingReset} onClick={() => void resume()}>
+        {(status?.canResume || hasPendingResume) && <button type="button" disabled={!status || status.running || action !== null || hasPending || confirmReset || hasPendingReset || confirmCompact || hasPendingCompact} onClick={() => void resume()}>
           {action === "resume" ? "正在继续..." : hasPendingResume ? "重试同一继续请求" : "继续上次生成"}
         </button>}
         <button type="button" disabled={disabled} onClick={() => { setError(""); setConfirmReset(true); }}>开始新上下文</button>
         {status && <ConversationContextUsage conversationId={conversationId} latestEntryId={status.latestEntryId} contextReset={status.contextReset}
-          catalogRevision={catalogRevision} disabled={disabled} onReset={() => { setError(""); setConfirmReset(true); }} />}
+          catalogRevision={catalogRevision} disabled={disabled} onReset={() => { setError(""); setConfirmReset(true); }} onCompact={() => { setError(""); setConfirmCompact(true); }} />}
       </div>
       {confirmReset && <div className="result" role="group" aria-label="确认开始新上下文">
         <p>后续模型请求将不再携带此前对话。旧消息、会话、模型选择和累计用量会保留，未发送的草稿也会保留。重置本身不调用模型。</p>
@@ -303,6 +336,13 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
           <button type="button" disabled={action !== null || hasPendingReset} onClick={() => setConfirmReset(false)}>取消重置</button>
         </div>
       </div>}
+      {confirmCompact && <div className="result" role="group" aria-label="确认整理上下文">
+        <p>使用本会话上次的模型生成摘要并保留近期上下文，旧消息和草稿保留。摘要可能遗漏细节，整理会调用模型并产生费用；内容较少时不调用模型。</p>
+        <div className="provider-actions"><button type="button" disabled={!status || (status.running && !hasPendingCompact) || action !== null || hasPending || hasPendingResume} onClick={() => void compactContext()}>
+          {action === "compact" ? "提交整理中..." : hasPendingCompact ? "重试同一整理请求" : "确认整理上下文"}</button>
+          <button type="button" disabled={action !== null || hasPendingCompact} onClick={() => setConfirmCompact(false)}>取消整理</button></div>
+      </div>}
+      {status?.compaction && status.compaction.status !== "running" && <p role="status" className="muted">{{ completed: "上下文已整理，摘要和旧消息可在历史中查看。", unchanged: "当前内容较少，无需整理；未调用模型。", stopped: "整理已停止，原上下文保留。", failed: "整理未完成，原上下文保留；请检查模型、凭据或网络。" }[status.compaction.status]}</p>}
       {status?.contextReset && <p className="provider-notice" role="status">已开始新上下文。此前消息仍可在历史中查看。</p>}
       {(status?.canResume || hasPendingResume) && <p className="muted">继续使用上次发送时的模型{status?.model ? `（${status.model.providerId} / ${status.model.modelId}）` : ""}{status?.thinkingLevel && status.thinkingLevel !== "off" ? `及推理强度“${thinkingLabels[status.thinkingLevel]}”` : ""}，不新增用户消息；会再次调用模型，可能产生费用。</p>}
       <details className="chat-notes"><summary>对话说明</summary><div><p className="muted">草稿在本次打开期间按会话保留。</p>      <p className="muted">发送会调用所选服务商，可能产生费用。开启沙箱计算后，助手可运行 Python 或 JavaScript；每次执行限时 3 秒，Python 内存 256 MiB、JavaScript 内存 32 MiB。Python 支持标准库，每次执行状态独立；沙箱无法访问本机文件、终端或网络。</p>
@@ -311,7 +351,7 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
       <p className="muted">生成期间退出后，未完成请求会在重启时恢复，可能再次调用模型；需要结束时请先停止生成。</p>
 </div></details>
       {status?.running && <div className="chat-live">
-        <p role="status">{status.phase === "approval" ? "等待批准文件修改..." : status.phase === "analyzing" ? "分析助手正在处理..." : status.phase === "checking" ? "正在检查语法..." : status.phase === "searching" ? "正在搜索文件..." : status.phase === "reading" ? "正在读取文件..." : status.phase === "computing" ? "正在计算..." : status.phase === "thinking" ? "正在思考..." : status.phase === "responding" ? "正在回复..." : "正在生成回复..."}
+        <p role="status">{status.phase === "compacting" ? "正在整理上下文..." : status.phase === "approval" ? "等待批准文件修改..." : status.phase === "analyzing" ? "分析助手正在处理..." : status.phase === "checking" ? "正在检查语法..." : status.phase === "searching" ? "正在搜索文件..." : status.phase === "reading" ? "正在读取文件..." : status.phase === "computing" ? "正在计算..." : status.phase === "thinking" ? "正在思考..." : status.phase === "responding" ? "正在回复..." : "正在生成回复..."}
           {status.toolProgress && <span className="muted"> · 工具 {status.toolProgress.used} / {status.toolProgress.limit}</span>}</p>
         <ThinkingBlock text={status.partialThinking ?? ""} truncated={status.thinkingTruncated} />
         {status.partialText && <pre className="transcript-content">{status.partialText}</pre>}

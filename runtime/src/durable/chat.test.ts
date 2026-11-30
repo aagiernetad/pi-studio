@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { test, type TestContext } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
-import { AgentDoc, LiveDoc, UsageDoc, configure, type ConversationId, type SubmissionId } from "@earendil-works/pi-durable";
+import { AgentDoc, LiveDoc, UsageDoc, configure, type ConversationId, type SubmissionId, type TaskId } from "@earendil-works/pi-durable";
 import { DurableHost } from "./host.js";
 import { createUserConversation } from "./conversations.js";
 import { registerChatHandlers } from "./chat-handlers.js";
@@ -130,6 +130,85 @@ async function fixture(context: TestContext) {
     async reopen() { await host.close(); host = await DurableHost.open(directory, credentials); },
   };
 }
+
+test("manual compaction keeps raw history, summarizes through the shared bounded model and survives idempotent retries", { timeout: 20_000 }, async context => {
+  const f = await fixture(context);
+  for (let index = 0; index < 4; index++) {
+    const submitted = await f.request("conversation.chat.submit", f.input(`history-${index}:` + "a".repeat(7800))); assert.ok(submitted.success);
+    await f.settled(submitted.result.submissionId);
+  }
+  const input = { conversationId: f.conversation.id, requestId: randomUUID() };
+  f.enableUsage();
+  const result = await f.request("conversation.context.compact", input); assert.ok(result.success);
+  const task = await f.host.harness.waitForTask(result.result.taskId as TaskId, BACKGROUND_CONTEXT);
+  assert.equal(task.state.status, "terminal"); assert.equal(task.state.outcome.status, "completed");
+  const conversation = await f.host.conversation(f.conversation.id as ConversationId); assert.ok(conversation);
+  const compacted = await conversation.context(BACKGROUND_CONTEXT);
+  assert.equal(compacted.head?.kind, "pi.compaction");
+  assert.match(JSON.stringify(compacted.messages), /本地回复完成/);
+  assert.equal(JSON.stringify(compacted.messages).includes("history-0:"), false);
+  const raw = await f.request("conversation.entries", { conversationId: f.conversation.id, limit: 20 }); assert.ok(raw.success);
+  assert.equal((raw.result.items as { kind: string }[]).filter(entry => entry.kind === "studio.chat-input").length, 4);
+  assert.equal(f.calls.length, 5); assert.ok(Number(f.calls[4]?.max_tokens) <= 2048); assert.equal(f.calls[4]?.tools, undefined);
+  const usage = await f.host.harness.snapshot(UsageDoc, f.conversation.id as ConversationId, BACKGROUND_CONTEXT);
+  assert.equal(usage?.models[`${f.config.id}/${f.config.modelId}`]?.totalTokens, 17);
+  await f.reopen(); await f.credentials.modify(f.config.id, async () => undefined);
+  const duplicate = await f.request("conversation.context.compact", input); assert.ok(duplicate.success); assert.deepEqual(duplicate.result, result.result);
+  const conflict = await f.request("conversation.context.reset", input); assert.ok(!conflict.success && conflict.error.code === "REQUEST_ID_CONFLICT");
+  const status = await f.request("conversation.chat.status", { conversationId: f.conversation.id }); assert.ok(status.success);
+  assert.equal(status.result.running, false); assert.equal((status.result.compaction as { status: string }).status, "completed");
+  assert.equal(f.calls.length, 5);
+  const reset = await f.request("conversation.context.reset", { conversationId: f.conversation.id, requestId: randomUUID() }); assert.ok(reset.success);
+  const oldRetry = await f.request("conversation.context.compact", input); assert.ok(oldRetry.success); assert.deepEqual(oldRetry.result, result.result);
+  const cleared = await f.request("conversation.chat.status", { conversationId: f.conversation.id }); assert.ok(cleared.success); assert.equal(cleared.result.compaction, null);
+  const empty = await f.request("conversation.context.compact", { conversationId: f.conversation.id, requestId: randomUUID() }); assert.ok(!empty.success && empty.error.code === "CONTEXT_EMPTY");
+});
+
+test("manual compaction skips short contexts and rejects hidden conversations and operation conflicts", { timeout: 20_000 }, async context => {
+  const f = await fixture(context);
+  const sent = { ...f.input() }; const submitted = await f.request("conversation.chat.submit", sent); assert.ok(submitted.success); await f.settled(submitted.result.submissionId);
+  const conflict = await f.request("conversation.context.compact", { conversationId: f.conversation.id, requestId: sent.requestId }); assert.ok(!conflict.success && conflict.error.code === "REQUEST_ID_CONFLICT");
+  const hidden = await f.host.createConversation();
+  const denied = await f.request("conversation.context.compact", { conversationId: hidden.id, requestId: randomUUID() }); assert.ok(!denied.success && denied.error.code === "CONVERSATION_NOT_FOUND");
+  const result = await f.request("conversation.context.compact", { conversationId: f.conversation.id, requestId: randomUUID() }); assert.ok(result.success);
+  await f.host.harness.waitForTask(result.result.taskId as TaskId, BACKGROUND_CONTEXT);
+  const status = await f.request("conversation.chat.status", { conversationId: f.conversation.id }); assert.ok(status.success); assert.equal((status.result.compaction as { status: string }).status, "unchanged");
+  assert.equal(f.calls.length, 1);
+});
+
+test("manual compaction stops and recovers natively, and model failure preserves the prior context", { timeout: 20_000 }, async context => {
+  const f = await fixture(context);
+  for (let index = 0; index < 4; index++) {
+    const submitted = await f.request("conversation.chat.submit", f.input("unchanged-history-" + index + "a".repeat(7800))); assert.ok(submitted.success); await f.settled(submitted.result.submissionId);
+  }
+  f.setMode("slow");
+  const input = { conversationId: f.conversation.id, requestId: randomUUID() };
+  const result = await f.request("conversation.context.compact", input); assert.ok(result.success);
+  let deadline = Date.now() + 5000;
+  while (f.calls.length < 5) { assert.ok(Date.now() < deadline); await new Promise(resolve => setTimeout(resolve, 10)); }
+  const status = await f.request("conversation.chat.status", { conversationId: f.conversation.id }); assert.ok(status.success && status.result.running && status.result.phase === "compacting");
+  for (const method of ["conversation.context.compact", "conversation.context.reset", "conversation.chat.resume"]) {
+    const denied = await f.request(method, { conversationId: f.conversation.id, requestId: randomUUID() }); assert.ok(!denied.success && denied.error.code === "CONVERSATION_BUSY");
+  }
+  const busy = await f.request("conversation.chat.submit", f.input()); assert.ok(!busy.success && busy.error.code === "CONVERSATION_BUSY");
+  assert.ok((await f.request("conversation.chat.abort", { conversationId: f.conversation.id })).success);
+  assert.equal((await f.host.harness.waitForTask(result.result.taskId as TaskId, BACKGROUND_CONTEXT)).state.outcome.status, "aborted");
+  const stopped = await f.request("conversation.chat.status", { conversationId: f.conversation.id }); assert.ok(stopped.success); assert.equal((stopped.result.compaction as { status: string }).status, "stopped");
+  f.setMode("error");
+  const failed = await f.request("conversation.context.compact", { ...input, requestId: randomUUID() }); assert.ok(failed.success);
+  await f.host.harness.waitForTask(failed.result.taskId as TaskId, BACKGROUND_CONTEXT);
+  const failedStatus = await f.request("conversation.chat.status", { conversationId: f.conversation.id }); assert.ok(failedStatus.success); assert.equal((failedStatus.result.compaction as { status: string }).status, "failed");
+  assert.equal(JSON.stringify(failedStatus).includes("synthetic-chat-secret"), false);
+  const conversation = await f.host.conversation(f.conversation.id as ConversationId); assert.ok(conversation);
+  assert.equal((await conversation.context(BACKGROUND_CONTEXT)).head, undefined);
+  f.setMode("slow");
+  const resumed = await f.request("conversation.context.compact", { ...input, requestId: randomUUID() }); assert.ok(resumed.success);
+  const count = f.calls.length; deadline = Date.now() + 5000;
+  while (f.calls.length <= count) { assert.ok(Date.now() < deadline); await new Promise(resolve => setTimeout(resolve, 10)); }
+  f.setMode("success"); await f.reopen();
+  assert.equal((await f.host.harness.waitForTask(resumed.result.taskId as TaskId, BACKGROUND_CONTEXT)).state.outcome.status, "completed");
+  const restored = await f.request("conversation.chat.status", { conversationId: f.conversation.id }); assert.ok(restored.success); assert.equal((restored.result.compaction as { status: string }).status, "completed");
+});
 
 test("analysis worker is opt-in, gets only explicit input and no tools, returns native usage without double-counting", { timeout: 20_000 }, async context => {
   const f = await fixture(context);
