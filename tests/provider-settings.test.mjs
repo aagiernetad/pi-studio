@@ -911,6 +911,45 @@ test("批准前检查提案语法，不写入文件，切换格式及会话后�
   assert.equal(await page.evaluate(() => window.fixture.fileDecisionArgs?.length ?? 0), 0);
 }, true));
 
+test("TypeScript 文件和提案展示解析结果，区分类型检查并保留审批", async () => fixture(async page => {
+  const dialog = page.getByRole('dialog', { name: '审阅文件修改', exact: true });
+  for (const [index, path] of ['typed.ts', 'typed.mts', 'typed.cts'].entries()) {
+    await page.evaluate(({ index, path }) => {
+      const id = 'typed-' + index;
+      window.fixture.fileChanges[1] = { id, path, status: 'pending', operation: 'create' };
+      window.fixture.filePreviews[id] = { before: '', after: "export const value: number = 'type mismatch';", checkAvailable: true };
+      window.fixture.fileCheckReport = { language: 'typescript', valid: true, diagnostic: '', truncated: false };
+      Object.assign(window.fixture.statuses[1], { running: true, phase: 'approval' });
+    }, { index, path });
+    await page.getByTitle(path, { exact: true }).waitFor();
+    await page.getByRole('button', { name: '查看差异', exact: true }).click();
+    await dialog.getByLabel('文件差异', { exact: true }).waitFor();
+    assert.equal(await dialog.getByLabel('提案语法格式').count(), index === 0 ? 1 : 0);
+    if (index === 0) await dialog.getByLabel('提案语法格式').selectOption('commonjs');
+    await dialog.getByRole('button', { name: '检查提案语法', exact: true }).click();
+    await dialog.getByText('TypeScript 解析通过，未检查类型。', { exact: true }).waitFor();
+    assert.equal(await dialog.getByRole('button', { name: '批准并写入', exact: true }).isEnabled(), true);
+    assert.equal(await page.evaluate(() => window.fixture.fileDecisionArgs?.length ?? 0), 0);
+    await page.evaluate(() => { window.fixture.fileCheckReport = { language: 'typescript', valid: false, diagnostic: '<script>SyntaxError</script>', truncated: false }; });
+    await dialog.getByRole('button', { name: '检查提案语法', exact: true }).click();
+    await dialog.getByText('TypeScript 解析未通过。', { exact: true }).waitFor();
+    assert.match(await dialog.innerText(), /<script>SyntaxError<\/script>/); assert.equal(await dialog.locator('script').count(), 0);
+    await page.keyboard.press('Escape');
+  }
+  const first = await page.evaluate(() => window.fixture.fileCheckArgs[0]);
+  assert.deepEqual(first, { conversationId: 1, changeId: 'typed-0', format: 'commonjs' });
+  await page.evaluate(() => {
+    window.fixture.entries[1] = [
+      { id: 3, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'workspace_check', content: [{ type: 'text', text: JSON.stringify({ path: 'typed.ts', language: 'typescript', valid: true, diagnostic: '', truncated: false }) }] }] },
+      { id: 4, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'workspace_check', content: [{ type: 'text', text: JSON.stringify({ path: 'bad.ts', language: 'typescript', valid: false, diagnostic: '<img src=x>SyntaxError', truncated: false }) }] }] },
+    ];
+  });
+  await page.getByRole('button', { name: '刷新历史', exact: true }).click();
+  const transcript = page.locator('.transcript-list');
+  await transcript.getByText('typed.ts：TypeScript 解析通过，未检查类型。', { exact: true }).waitFor();
+  assert.match(await transcript.innerText(), /bad.ts：TypeScript 解析未通过。/); assert.equal(await transcript.locator('img').count(), 0);
+}, true));
+
 test("迟到差异和决定不串会话，旧轮询不恢复待批准，新提案不被旧操作锁住", async () => fixture(async page => {
   await page.evaluate(() => {
     window.fixture.fileChanges[1] = { id: 'edit-one', path: 'README.md', status: 'pending' };

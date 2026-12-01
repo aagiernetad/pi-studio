@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 
 export type FileChange = { id: string; path: string; operation?: "edit" | "create"; status: "pending" | "applying" | "applied" | "rejected" | "failed" };
 type Preview = FileChange & { before: string; after: string; checkAvailable?: boolean };
-type Check = { changeId: string; format: "module" | "commonjs"; valid: boolean; diagnostic: string; truncated: boolean };
+type Check = { changeId: string; format: "module" | "commonjs"; language?: "javascript" | "typescript"; valid: boolean; diagnostic: string; truncated: boolean };
 const labels = { pending: "待批准", applying: "写入中", applied: "已写入", rejected: "已拒绝", failed: "未完成，请检查文件与历史" };
 
 function Diff({ before, after }: { before: string; after: string }) {
@@ -89,12 +89,12 @@ export default function ConversationFileChange({ conversationId, change, locked,
         <details className="chat-notes"><summary>完整文件</summary>{change.operation !== "create" && <><p>原内容</p><pre className="transcript-content">{preview.before}</pre></>}<p>{change.operation === "create" ? "新文件" : "修改后"}</p><pre className="transcript-content">{preview.after}</pre></details></>}
       {preview?.checkAvailable && change.status === "pending" && <div className="proposal-check">
         <div className="provider-actions">
-          {/\.js$/i.test(change.path) && <label className="provider-field"><select aria-label="提案语法格式" value={format} disabled={locked || acting || checking} onChange={event => {
+          {/\.[jt]s$/i.test(change.path) && <label className="provider-field"><select aria-label="提案语法格式" value={format} disabled={locked || acting || checking} onChange={event => {
             setFormat(event.target.value as "module" | "commonjs"); checkVersion.current++; setCheck(null); setCheckError("");
           }}><option value="module">ES module</option><option value="commonjs">CommonJS</option></select></label>}
           <button type="button" disabled={locked || acting || checking || loading} onClick={() => void checkProposal()}>{checking ? "正在检查提案..." : "检查提案语法"}</button>
         </div>
-        {check && <div role="status"><p>{check.valid ? "提案语法检查通过。" : "提案存在语法错误。"}</p>
+        {check && <div role="status"><p>{check.language === "typescript" ? check.valid ? "TypeScript 解析通过，未检查类型。" : "TypeScript 解析未通过。" : check.valid ? "提案语法检查通过。" : "提案存在语法错误。"}</p>
           {check.diagnostic && <pre className="transcript-content">{check.diagnostic}</pre>}{check.truncated && <p className="muted">诊断内容已截断。</p>}</div>}
         {checkError && <p className="error" role="alert">{checkError}</p>}
       </div>}

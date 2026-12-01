@@ -8,14 +8,19 @@ const Reply = z.discriminatedUnion("ok", [
   z.object({ ok: z.literal(true), report: Report }).strict(),
   z.object({ ok: z.literal(false), code: z.enum(["CHECK_UNAVAILABLE", "CHECK_FAILED", "CHECK_TIMEOUT", "CHECK_ABORTED", "INVALID_PARAMS"]) }).strict(),
 ]);
-export function canCheckJavaScript(): boolean {
+export function canCheckSource(): boolean {
   return process.platform === "win32" && Boolean(process.env.PI_STUDIO_CHECK_HELPER && isAbsolute(process.env.PI_STUDIO_CHECK_HELPER));
 }
 let active = 0;
-/** Parse stdin with a fixed --check command in an OS sandbox. Never execute source or fall back to host Node. */
-export async function checkJavaScript(source: string, format: "module" | "commonjs", signal: AbortSignal): Promise<z.infer<typeof Report>> {
+export function sourceCheckOptions(path: string, format: "module" | "commonjs") {
+  if (!/\.(?:[mc]?[jt]s)$/i.test(path)) return null;
+  return { language: /\.(?:[mc]?ts)$/i.test(path) ? "typescript" as const : "javascript" as const,
+    format: /\.[mc][jt]s$/i.test(path) ? (/\.m[jt]s$/i.test(path) ? "module" as const : "commonjs" as const) : format };
+}
+/** Parse stdin in an OS sandbox. TypeScript is transformed then compiled, never evaluated or linked. */
+export async function checkSource(source: string, options: NonNullable<ReturnType<typeof sourceCheckOptions>>, signal: AbortSignal): Promise<z.infer<typeof Report>> {
   signal.throwIfAborted();
-  if (!canCheckJavaScript()) throw new RuntimeApplicationError("CHECK_UNAVAILABLE", "Isolated syntax checking requires the Windows desktop.");
+  if (!canCheckSource()) throw new RuntimeApplicationError("CHECK_UNAVAILABLE", "Isolated syntax checking requires the Windows desktop.");
   if (active >= 2) throw new RuntimeApplicationError("CHECK_BUSY", "Syntax checker is busy.");
   const env: NodeJS.ProcessEnv = {};
   for (const name of ["SystemRoot", "LOCALAPPDATA", "USERPROFILE", "TEMP", "TMP"]) if (process.env[name]) env[name] = process.env[name];
@@ -58,6 +63,6 @@ export async function checkJavaScript(source: string, format: "module" | "common
       } catch (cause) { reject(cause); }
     });
     if (signal.aborted) abort();
-    else child.stdin.write(JSON.stringify({ node: process.execPath, source, format }) + "\n");
+    else child.stdin.write(JSON.stringify({ node: process.execPath, source, ...options }) + "\n");
   });
 }

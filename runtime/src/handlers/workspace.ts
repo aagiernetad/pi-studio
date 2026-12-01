@@ -8,7 +8,7 @@ import type { RuntimeHandlerRegistry } from "./registry.js";
 
 export const WORKSPACE_FILE_LIMIT = 64 * 1024;
 const ENTRY_LIMIT = 200;
-const textExtensions = new Set([".txt", ".md", ".json", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".css", ".html", ".rs", ".toml", ".yaml", ".yml", ".py", ".sql", ".csv", ".xml", ".svg", ".sh"]);
+const textExtensions = new Set([".txt", ".md", ".json", ".ts", ".mts", ".cts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".css", ".html", ".rs", ".toml", ".yaml", ".yml", ".py", ".sql", ".csv", ".xml", ".svg", ".sh"]);
 const textNames = new Set(["Dockerfile", "Makefile", "LICENSE", ".gitignore"]);
 const previewable = (name: string) => textExtensions.has(extname(name).toLowerCase()) || textNames.has(name);
 const Empty = z.object({}).strict();

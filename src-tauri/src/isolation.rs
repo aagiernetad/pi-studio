@@ -1,4 +1,4 @@
-//! A fixed Node syntax checker, supervised in an ephemeral Windows AppContainer.
+//! Fixed JavaScript / TypeScript parsers, supervised in an ephemeral Windows AppContainer.
 //! No shell, project paths, application storage, network capabilities or inherited environment.
 use serde::{Deserialize, Serialize};
 use std::{
@@ -21,6 +21,8 @@ use windows_sys::Win32::{
 
 type Result<T> = std::result::Result<T, &'static str>;
 const OUTPUT_LIMIT: usize = 12 * 1024;
+// Source arrives only over stdin. These constructors compile without linking or running it.
+const TYPESCRIPT_CHECK: &str = "const fs=require('node:fs'),m=require('node:module'),vm=require('node:vm');try{const js=m.stripTypeScriptTypes(fs.readFileSync(0,'utf8'),{mode:'transform'});if(process.argv[1]==='module')new vm.SourceTextModule(js);else new vm.Script(m.wrap(js));}catch(e){if(e instanceof SyntaxError||e.code==='ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX'){console.error(e.stack);process.exitCode=1;}else process.exitCode=2;}";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -28,6 +30,12 @@ struct Request {
     node: PathBuf,
     source: String,
     format: String,
+    #[serde(default = "javascript")]
+    language: String,
+}
+
+fn javascript() -> String {
+    "javascript".into()
 }
 
 #[derive(Debug, Serialize)]
@@ -176,6 +184,7 @@ fn check(request: Request, cancelled: &AtomicBool) -> Result<Report> {
     }
     if request.source.len() > 64 * 1024
         || !["module", "commonjs"].contains(&request.format.as_str())
+        || !["javascript", "typescript"].contains(&request.language.as_str())
         || !request.node.is_absolute()
         || !request
             .node
@@ -232,9 +241,16 @@ fn check(request: Request, cancelled: &AtomicBool) -> Result<Report> {
     startup.StartupInfo.hStdOutput = output_write.as_raw_handle();
     startup.StartupInfo.hStdError = output_write.as_raw_handle();
     startup.lpAttributeList = attributes.pointer();
+    let arguments = if request.language == "typescript" {
+        format!(
+            "--no-warnings --experimental-vm-modules --eval \"{TYPESCRIPT_CHECK}\" {}",
+            request.format
+        )
+    } else {
+        format!("--check --input-type={}", request.format)
+    };
     let mut command = wide(&format!(
-        "\"{executable}\" --max-old-space-size=64 --check --input-type={}",
-        request.format
+        "\"{executable}\" --max-old-space-size=64 {arguments}"
     ));
     let environment = wide(&format!(
         "LOCALAPPDATA={}\0SystemRoot={system_root}\0TEMP={}\0TMP={}\0USERPROFILE={}\0",
@@ -338,7 +354,11 @@ fn check(request: Request, cancelled: &AtomicBool) -> Result<Report> {
         .map_err(|_| "CHECK_FAILED")?;
     checked(exited)?;
     let diagnostic = String::from_utf8_lossy(&output).replace(&profile.directory, "[sandbox]");
-    if exit != 0 && !(exit == 1 && diagnostic.contains("SyntaxError")) {
+    if exit != 0
+        && !(exit == 1
+            && (diagnostic.contains("SyntaxError")
+                || diagnostic.contains("ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX")))
+    {
         return Err("CHECK_FAILED");
     }
     Ok(Report {
@@ -409,6 +429,7 @@ mod tests {
                     node: node.clone(),
                     source: source.into(),
                     format: format.into(),
+                    language: "javascript".into(),
                 },
                 &AtomicBool::new(false),
             )
@@ -422,12 +443,55 @@ mod tests {
                 Request {
                     node,
                     source: "x".repeat(65537),
-                    format: "module".into()
+                    format: "module".into(),
+                    language: "javascript".into(),
                 },
                 &AtomicBool::new(false)
             )
             .unwrap_err(),
             "INVALID_PARAMS"
         );
+    }
+
+    #[test]
+    fn parses_typescript_without_typechecking_importing_or_running_source() {
+        let output = std::process::Command::new("node")
+            .args(["-p", "process.execPath"])
+            .output()
+            .unwrap();
+        let node = Path::new(String::from_utf8(output.stdout).unwrap().trim()).to_path_buf();
+        for (source, format, valid) in [
+            (
+                "import { missing } from './never-load.mjs'; export const answer: number = 'type mismatch'; throw new Error('must not execute');",
+                "module",
+                true,
+            ),
+            (
+                "enum State { Ready, Done }; export const state: State = State.Ready;",
+                "module",
+                true,
+            ),
+            (
+                "const answer: number = 42; module.exports = answer;",
+                "commonjs",
+                true,
+            ),
+            ("export const answer: number = ;", "module", false),
+            ("export const answer: number = 42;", "commonjs", false),
+        ] {
+            let report = check(
+                Request {
+                    node: node.clone(),
+                    source: source.into(),
+                    format: format.into(),
+                    language: "typescript".into(),
+                },
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            assert_eq!(report.valid, valid, "{source}");
+            assert_eq!(report.diagnostic.is_empty(), valid);
+            assert!(!report.diagnostic.contains("PiStudio.Check."));
+        }
     }
 }

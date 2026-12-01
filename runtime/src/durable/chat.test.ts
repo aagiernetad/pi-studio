@@ -19,7 +19,7 @@ import { configuredProvider, writeProviderConfig } from "./provider-config.js";
 import { RuntimeHandlerRegistry } from "../handlers/registry.js";
 import { RuntimeRequestDispatcher } from "../handlers/dispatcher.js";
 import { registerWorkspaceHandlers } from "../handlers/workspace.js";
-import { canCheckJavaScript } from "./javascript-check.js";
+import { canCheckSource } from "./source-check.js";
 
 async function fixture(context: TestContext) {
   const directory = await mkdtemp(join(tmpdir(), "pi-studio-chat-"));
@@ -609,7 +609,7 @@ test("syntax checking keeps directory grants and path boundaries and never falls
   const input = f.input("检查已授权文件的语法");
   const admitted = await f.request("conversation.chat.submit", input); assert.ok(admitted.success);
   await f.settled(admitted.result.submissionId);
-  assert.equal(JSON.stringify(f.calls[0]?.tools).includes('"workspace_check"'), canCheckJavaScript());
+  assert.equal(JSON.stringify(f.calls[0]?.tools).includes('"workspace_check"'), canCheckSource());
   // Exercise the registered native tool even where desktop isolation is unavailable.
   // Such a recovered configuration must reject safely rather than execute on the host.
   const check = f.host.workspaceTools.tools?.find(tool => tool.name === "workspace_check"); assert.ok(check);
@@ -625,15 +625,34 @@ test("syntax checking keeps directory grants and path boundaries and never falls
     return [...messages].reverse().find(message => message.role === "tool")?.content ?? "";
   }
   const output = await run({ grantId, path: "index.mjs", format: "commonjs" });
-  if (canCheckJavaScript()) {
+  if (canCheckSource()) {
     const report = JSON.parse(output) as { valid: boolean; sha256: string; format: string };
     assert.equal(report.valid, true); assert.equal(report.format, "module");
     assert.equal(report.sha256, createHash("sha256").update(source).digest("hex"));
     await writeFile(join(root, "index.mjs"), "const = 1;");
     assert.match(await run({ grantId, path: "index.mjs" }), /"valid":false.*SyntaxError/);
   } else assert.match(output, /CHECK_UNAVAILABLE/);
+  for (const [path, format, text] of [
+    ['typed.mts', 'module', "enum State { Ready, Done }; export const state: State = State.Ready; throw new Error('never run');"],
+    ['typed.cts', 'commonjs', 'const answer: number = 42; module.exports = answer;'],
+    ['typed.ts', 'module', "export const answer: number = 'not a number';"],
+  ] as const) {
+    await writeFile(join(root, path), text);
+    const result = await run({ grantId, path, format: format === 'module' ? 'commonjs' : 'module' });
+    if (canCheckSource()) {
+      const report = JSON.parse(result) as { valid: boolean; sha256: string; format: string; language: string };
+      assert.equal(report.valid, path !== 'typed.ts', '.ts honors the chosen CommonJS format; fixed extensions override it');
+      assert.equal(report.language, 'typescript'); assert.equal(report.format, path === 'typed.ts' ? 'commonjs' : format);
+      assert.equal(report.sha256, createHash('sha256').update(text).digest('hex'));
+      if (path === 'typed.ts') assert.match(await run({ grantId, path, format: 'module' }), /"valid":true/, 'syntax success must not claim type checking');
+    } else assert.match(result, /CHECK_UNAVAILABLE/);
+    assert.equal(await readFile(join(root, path), 'utf8'), text);
+  }
+  await writeFile(join(root, 'typed.ts'), 'export const answer: number = ;');
+  assert.match(await run({ grantId, path: 'typed.ts' }), canCheckSource() ? /"valid":false.*SyntaxError/ : /CHECK_UNAVAILABLE/);
+
   for (const [path, error] of [[".hidden.js", "WORKSPACE_FILE_UNSUPPORTED"], ["../outside.js", "WORKSPACE_FILE_UNSUPPORTED"],
-    ["escape/outside.js", "WORKSPACE_PATH_DENIED"], ["README.md", "WORKSPACE_FILE_UNSUPPORTED"], ["large.js", "WORKSPACE_FILE_TOO_LARGE"]]) {
+    ["escape/outside.js", "WORKSPACE_PATH_DENIED"], ["README.md", "WORKSPACE_FILE_UNSUPPORTED"], ["ui.tsx", "WORKSPACE_FILE_UNSUPPORTED"], ["large.js", "WORKSPACE_FILE_TOO_LARGE"]]) {
     assert.match(await run({ grantId, path }), new RegExp(error!));
   }
   assert.match(await run({ grantId, path: "index.mjs", command: "whoami" }), /command: unknown field/);
@@ -770,34 +789,39 @@ test("proposal syntax checks parse immutable proposed content without writing or
   const f = await fixture(context);
   const root = join(f.directory, "project"); await mkdir(root);
   await writeFile(join(root, "index.mjs"), "export const answer = 1;");
+  await writeFile(join(root, "index.ts"), "export const answer: number = 1;");
   const chosen = await f.request("workspace.open", { path: root }); assert.ok(chosen.success);
   const allowed = await f.request("conversation.workspace.authorize", { conversationId: f.conversation.id, workspaceId: (chosen.result.workspace as { id: string }).id }); assert.ok(allowed.success);
   const grantId = (allowed.result.grant as { id: string }).id;
   const other = await createUserConversation(f.host.harness, randomUUID(), "另一会话");
-  for (const creating of [false, true]) {
-    const path = creating ? "new.cjs" : "index.mjs";
+  for (const [creating, path, content] of [
+    [false, "index.mjs", ""], [true, "new.cjs", "throw new Error('must not execute'); module.exports = 42;"],
+    [false, "index.ts", ""], [true, "new.cts", "const answer: number = 42; module.exports = answer; throw new Error('must not execute');"],
+  ] as const) {
     f.setTool(creating ? "workspace_propose_create" : "workspace_propose_edit", creating ?
-      { grantId, path, content: "throw new Error('must not execute'); module.exports = 42;" } : { grantId, path, oldText: "1", newText: "=" });
+      { grantId, path, content } : { grantId, path, oldText: "1", newText: "=" });
     const submitted = await f.request("conversation.chat.submit", f.input("检查提案后再决定")); assert.ok(submitted.success);
     const change = await f.pendingChange();
     const input = { conversationId: f.conversation.id, changeId: change.id, format: creating ? "module" : "commonjs" };
     const preview = await f.request("conversation.workspace.change", { conversationId: f.conversation.id, changeId: change.id }); assert.ok(preview.success);
-    assert.equal(preview.result.checkAvailable, canCheckJavaScript());
+    assert.equal(preview.result.checkAvailable, canCheckSource());
     const foreign = await f.request("conversation.workspace.check", { ...input, conversationId: other.id });
     assert.ok(!foreign.success && foreign.error.code === "WORKSPACE_CHANGE_NOT_FOUND");
     const invalid = await f.request("conversation.workspace.check", { ...input, source: "console.log('untrusted renderer source')" });
     assert.ok(!invalid.success && invalid.error.code === "INVALID_PARAMS");
     const checked = await f.request("conversation.workspace.check", input);
-    if (canCheckJavaScript()) {
+    if (canCheckSource()) {
       assert.ok(checked.success);
       assert.equal(checked.result.changeId, change.id); assert.equal(checked.result.valid, creating);
-      assert.equal(checked.result.format, creating ? "commonjs" : "module");
+      assert.equal(checked.result.format, creating || path.endsWith(".ts") ? "commonjs" : "module");
+      assert.equal(checked.result.language, path.endsWith(".ts") || path.endsWith(".cts") ? "typescript" : "javascript");
       assert.equal(checked.result.sha256, createHash("sha256").update(String(preview.result.after)).digest("hex"));
       if (!creating) assert.match(String(checked.result.diagnostic), /SyntaxError/);
     } else assert.ok(!checked.success && checked.error.code === "CHECK_UNAVAILABLE");
     assert.equal(f.host.workspace.changeState(f.conversation.id)?.status, "pending");
     assert.equal(await readFile(join(root, "index.mjs"), "utf8"), "export const answer = 1;");
-    assert.deepEqual(await readdir(root), ["index.mjs"], "checks neither write nor approve either proposal");
+    assert.equal(await readFile(join(root, "index.ts"), "utf8"), "export const answer: number = 1;");
+    assert.deepEqual((await readdir(root)).sort(), ["index.mjs", "index.ts"], "checks neither write nor approve either proposal");
     assert.ok((await f.request("conversation.workspace.decide", { conversationId: f.conversation.id, changeId: change.id, approved: false })).success);
     assert.equal((await f.settled(submitted.result.submissionId)).status, "done");
     const terminal = await f.request("conversation.workspace.check", input);
@@ -806,7 +830,7 @@ test("proposal syntax checks parse immutable proposed content without writing or
   f.setTool("workspace_propose_create", { grantId, path: "revoked.js", content: "const x = 1;" });
   const submitted = await f.request("conversation.chat.submit", f.input("撤销检查权限")); assert.ok(submitted.success);
   const change = await f.pendingChange();
-  if (canCheckJavaScript()) {
+  if (canCheckSource()) {
     let reads = 0;
     const original = f.host.workspace.changePreview;
     f.host.workspace.changePreview = (conversationId, changeId, signal) => {

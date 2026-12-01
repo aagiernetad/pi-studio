@@ -72,7 +72,7 @@ function modelText(value: unknown): string | null {
               (typeof value.skippedEntries === "number" && value.skippedEntries > 0 ? "\n（部分文件或目录未能读取）" : "")); continue;
           }
           if (record.toolName === "workspace_check" && typeof value.path === "string" && typeof value.valid === "boolean") {
-            text.push(value.path + (value.valid ? "：语法检查通过。" : "：发现语法错误。") +
+            text.push(value.path + (value.language === "typescript" ? value.valid ? "：TypeScript 解析通过，未检查类型。" : "：TypeScript 解析未通过。" : value.valid ? "：语法检查通过。" : "：发现语法错误。") +
               (typeof value.diagnostic === "string" && value.diagnostic ? "\n" + value.diagnostic : "") + (value.truncated ? "\n（诊断内容已截断）" : "")); continue;
           }
           if ((record.toolName === "workspace_propose_edit" || record.toolName === "workspace_propose_create") && typeof value.path === "string" && (value.status === "applied" || value.status === "rejected")) {

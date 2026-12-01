@@ -8,7 +8,7 @@ import { RuntimeHandlerRegistry } from "../handlers/registry.js";
 import { supportsConnectionTest } from "../handlers/provider-test.js";
 import { getUserConversation } from "./conversations.js";
 import type { DurableHost } from "./host.js";
-import { canCheckJavaScript, checkJavaScript } from "./javascript-check.js";
+import { canCheckSource, checkSource, sourceCheckOptions } from "./source-check.js";
 import { analysisExtension } from "./analysis.js";
 import { admitCompaction, clearCompactionNotice, compactionState, priorCompaction, requireIdle } from "./compaction.js";
 
@@ -72,19 +72,19 @@ export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: Dur
     const input = params(ChangeParams, request.params);
     const conversation = await visible(input.conversationId);
     const preview = host.workspace.changePreview(conversation.id, input.changeId, context.signal);
-    return { ...preview, checkAvailable: canCheckJavaScript() && /\.(?:js|mjs|cjs)$/i.test(preview.path) };
+    return { ...preview, checkAvailable: canCheckSource() && Boolean(sourceCheckOptions(preview.path, "module")) };
   });
   registry.register("conversation.workspace.check", async (request, context) => {
     const input = params(CheckChangeParams, request.params);
     const conversation = await visible(input.conversationId);
     const preview = host.workspace.changePreview(conversation.id, input.changeId, context.signal);
     if (preview.status !== "pending") throw new RuntimeApplicationError("WORKSPACE_CHANGE_DECIDED", "Proposal is no longer pending.");
-    if (!/\.(?:js|mjs|cjs)$/i.test(preview.path)) throw new RuntimeApplicationError("WORKSPACE_FILE_UNSUPPORTED", "Only JavaScript proposals can be checked.");
-    const format = /\.mjs$/i.test(preview.path) ? "module" : /\.cjs$/i.test(preview.path) ? "commonjs" : input.format;
-    const report = await checkJavaScript(preview.after, format, context.signal);
+    const options = sourceCheckOptions(preview.path, input.format);
+    if (!options) throw new RuntimeApplicationError("WORKSPACE_FILE_UNSUPPORTED", "Only JavaScript and TypeScript proposals can be checked.");
+    const report = await checkSource(preview.after, options, context.signal);
     const current = host.workspace.changePreview(conversation.id, input.changeId, context.signal);
     if (current.status !== "pending") throw new RuntimeApplicationError("WORKSPACE_CHANGE_DECIDED", "Proposal is no longer pending.");
-    return { changeId: preview.id, path: preview.path, sha256: createHash("sha256").update(preview.after).digest("hex"), format, ...report };
+    return { changeId: preview.id, path: preview.path, sha256: createHash("sha256").update(preview.after).digest("hex"), ...options, ...report };
   });
   registry.register("conversation.workspace.decide", async (request, context) => {
     const input = params(DecideParams, request.params);
@@ -133,7 +133,7 @@ export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: Dur
         if ((await tx.doc(LiveDoc, conversation.id)).compactions?.length) throw new RuntimeApplicationError("CONVERSATION_BUSY", "Context is being compacted.");
         const grant = host.workspace.authorization(conversation.id);
         const extensions = [...(input.sandbox ? [host.sandbox.extension] : []), ...(grant ? [host.workspaceTools] : []), ...(input.analysis ? [analysisExtension] : [])];
-        const tools = extensions.flatMap(extension => extension.tools ?? []).filter(tool => tool.name !== "workspace_check" || canCheckJavaScript());
+        const tools = extensions.flatMap(extension => extension.tools ?? []).filter(tool => tool.name !== "workspace_check" || canCheckSource());
         const id = await conversation.submit(tx, {
           type: "input", requestId: input.requestId, content: input.content, whenBusy: "reject",
           entry: { kind: "studio.chat-input", data: { providerId: input.providerId, modelId: input.modelId, thinkingLevel: input.thinkingLevel, sandbox: input.sandbox, analysis: input.analysis, toolRounds: input.toolRounds, workspaceGrantId: grant?.id ?? null } },
