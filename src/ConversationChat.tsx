@@ -3,6 +3,7 @@ import ConversationModelPicker from "./ConversationModelPicker";
 import ConversationContextUsage from "./ConversationContextUsage";
 import ConversationDirectory, { type DirectoryState } from "./ConversationDirectory";
 import ConversationFileChange, { type FileChange } from "./ConversationFileChange";
+import ConversationPlan, { type TaskPlan } from "./ConversationPlan";
 import ThinkingBlock from "./ThinkingBlock";
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -15,6 +16,7 @@ type Status = {
   model: { providerId: string; modelId: string } | null; failureReason: string | null;
   canResume: boolean;
   contextReset: boolean;
+  plan?: TaskPlan | null;
   thinkingLevel?: ThinkingLevel;
   sandbox?: boolean;
   analysis?: boolean;
@@ -285,6 +287,7 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
   const disabled = !status || status.running || action !== null || hasPending || hasPendingResume || confirmReset || hasPendingReset || confirmCompact || hasPendingCompact;
   return (
     <div className="chat-panel" aria-label="模型对话">
+      {status?.plan && <ConversationPlan plan={status.plan} />}
       {status?.fileChange && <ConversationFileChange key={status.fileChange.id} conversationId={conversationId} change={status.fileChange}
         locked={action !== null} onBusy={busy => { working.current = busy; setAction(busy ? "workspace" : null); }}
         onChange={next => { directoryVersion.current++; setStatus(previous => previous ? { ...previous, fileChange: next } : previous); }} />}

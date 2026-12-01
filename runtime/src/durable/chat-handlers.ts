@@ -11,6 +11,7 @@ import type { DurableHost } from "./host.js";
 import { canCheckSource, checkSource, sourceCheckOptions } from "./source-check.js";
 import { analysisExtension } from "./analysis.js";
 import { admitCompaction, clearCompactionNotice, compactionState, priorCompaction, requireIdle } from "./compaction.js";
+import { PlanDoc, clearPlan, planExtension } from "./plan.js";
 
 const ConversationParams = z.object({ conversationId: z.number().int().positive() }).strict();
 const SubmitParams = ConversationParams.extend({
@@ -133,6 +134,7 @@ export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: Dur
         if ((await tx.doc(LiveDoc, conversation.id)).compactions?.length) throw new RuntimeApplicationError("CONVERSATION_BUSY", "Context is being compacted.");
         const grant = host.workspace.authorization(conversation.id);
         const extensions = [...(input.sandbox ? [host.sandbox.extension] : []), ...(grant ? [host.workspaceTools] : []), ...(input.analysis ? [analysisExtension] : [])];
+        if (extensions.length) extensions.push(planExtension);
         const tools = extensions.flatMap(extension => extension.tools ?? []).filter(tool => tool.name !== "workspace_check" || canCheckSource());
         const id = await conversation.submit(tx, {
           type: "input", requestId: input.requestId, content: input.content, whenBusy: "reject",
@@ -258,6 +260,7 @@ export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: Dur
       context.signal.throwIfAborted();
       const id = await conversation.submit(tx, { type: "write", requestId: input.requestId, entry: { kind: ResetEntry.kind, head: "self" } });
       await clearCompactionNotice(tx, conversation.id);
+      await clearPlan(tx, conversation.id);
       return id;
     }, BACKGROUND_CONTEXT);
     const submitted = await host.harness.submission(submissionId, BACKGROUND_CONTEXT);
@@ -280,6 +283,7 @@ export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: Dur
       const live = await tx.doc(LiveDoc, conversation.id);
       const content = live.run ? live.generation?.message?.content ?? [] : [];
       const compaction = await compactionState(tx, conversation.id);
+      const plan = await tx.doc(PlanDoc, conversation.id);
       const thinking = content.flatMap(item => item.type === "thinking" && !item.redacted ? [item.thinking] : []).join("\n");
       let phase: "waiting" | "thinking" | "responding" | "computing" | "reading" | "searching" | "checking" | "analyzing" | "compacting" | "approval" | null = live.run ? "waiting" : compaction?.status === "running" ? "compacting" : null;
       for (const item of content) {
@@ -287,11 +291,12 @@ export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: Dur
         if (item.type === "text" && item.text) phase = "responding";
       }
       const pendingTool = live.tools?.find(tool => tool.status !== "done");
-      if (live.run && pendingTool) phase = pendingTool.name === "agent_analyze" ? "analyzing" : pendingTool.name === "workspace_check" ? "checking" : pendingTool.name === "workspace_search" ? "searching" : pendingTool.name.startsWith("workspace_") ? "reading" : "computing";
+      if (live.run && pendingTool) phase = pendingTool.name === "update_plan" ? "responding" : pendingTool.name === "agent_analyze" ? "analyzing" : pendingTool.name === "workspace_check" ? "checking" : pendingTool.name === "workspace_search" ? "searching" : pendingTool.name.startsWith("workspace_") ? "reading" : "computing";
       const fileChange = host.workspace.changeState(conversation.id);
       if (live.run && fileChange?.status === "pending") phase = "approval";
       return {
         conversationId, running: Boolean(live.run || compaction?.status === "running"), latestEntryId: latest ?? null, compaction,
+        plan: plan.steps.length ? { revision: plan.revision, steps: plan.steps.map(step => ({ text: step.text, status: step.status })) } : null,
         model: agent.model ? { providerId: agent.model.provider, modelId: agent.model.modelId } : null,
         thinkingLevel: agent.thinkingLevel ?? "off",
         sandbox: Array.isArray(agent.extensions) && agent.extensions.includes("codemode"),

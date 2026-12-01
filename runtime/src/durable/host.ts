@@ -19,6 +19,7 @@ import { createSandbox } from "./sandbox.js";
 import { createWorkspace } from "../handlers/workspace.js";
 import { createWorkspaceTools } from "./workspace-tools.js";
 import { analysisExtension } from "./analysis.js";
+import { planExtension } from "./plan.js";
 
 /**
  * Pi Durable 应用级宿主。
@@ -62,6 +63,7 @@ export class DurableHost {
     registry.install(sandbox.extension);
     registry.install(workspaceTools);
     registry.install(analysisExtension);
+    registry.install(planExtension);
 
     const harness = await Harness.open(
       storage,

@@ -508,6 +508,55 @@ test("聊天超时重试保留同一请求，历史直接显示消息正文", as
   assert.equal(await chat.getByLabel('消息内容').inputValue(), '');
 }, true));
 
+test("任务计划按会话显示进度，纯文本、折叠状态与窄窗草稿保持完整", async () => fixture(async page => {
+  const chat = page.locator('.chat-panel');
+  await chat.getByLabel('消息内容').fill('保留未发送的下一步');
+  assert.equal(await chat.locator('.task-plan').count(), 0);
+  await page.evaluate(() => {
+    const steps = [{ text: '检查输入', status: 'completed' }, { text: '<script>实现改动</script>', status: 'active' }, { text: '验证结果', status: 'pending' }];
+    window.fixture.statuses[1].plan = { revision: 1, steps };
+    window.fixture.entries[1] = [
+      { id: 3, kind: 'pi.assistant', data: null, model: [{ role: 'assistant', content: [{ type: 'toolCall', name: 'update_plan', arguments: { steps } }], stopReason: 'toolUse' }] },
+      { id: 4, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'update_plan', content: [{ type: 'text', text: JSON.stringify({ revision: 1, steps }) }] }] },
+    ];
+  });
+  const plan = chat.locator('.task-plan');
+  await plan.locator('summary').waitFor();
+  assert.match(await plan.locator('summary').innerText(), /1 \/ 3/);
+  assert.equal(await plan.getAttribute('open'), null);
+  await plan.locator('summary').click();
+  assert.equal(await plan.getByRole('listitem').count(), 3);
+  assert.equal(await plan.getByRole('img', { name: '已完成', exact: true }).count(), 1);
+  assert.equal(await plan.getByRole('img', { name: '进行中', exact: true }).count(), 1);
+  assert.equal(await plan.locator('script').count(), 0);
+  await page.getByRole('button', { name: '刷新历史', exact: true }).click();
+  const transcript = page.locator('.transcript-list');
+  await transcript.getByText('任务计划已更新。', { exact: true }).waitFor();
+  await transcript.getByText('更新计划', { exact: true }).click();
+  assert.match(await transcript.innerText(), /进行中 · <script>实现改动<\/script>/);
+  assert.equal(await transcript.locator('script').count(), 0);
+  await page.evaluate(() => { window.fixture.statuses[1].plan = { revision: 2, steps: [{ text: '检查输入', status: 'completed' }, { text: '实现改动', status: 'completed' }, { text: '验证结果', status: 'active' }] }; });
+  await plan.locator('summary').filter({ hasText: '2 / 3' }).waitFor();
+  assert.equal(await plan.getAttribute('open'), '');
+  assert.match(await plan.locator('summary').innerText(), /验证结果/);
+  assert.equal(await chat.getByLabel('消息内容').inputValue(), '保留未发送的下一步');
+  await page.getByRole('button', { name: /会话乙/ }).click();
+  assert.equal(await chat.locator('.task-plan').count(), 0);
+  await page.getByRole('button', { name: /会话甲/ }).click();
+  await plan.locator('summary').filter({ hasText: '2 / 3' }).waitFor();
+  for (const theme of ['dark', 'light']) {
+    await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, theme);
+    await page.setViewportSize({ width: 390, height: 844 });
+    if (await plan.getAttribute('open') === null) await plan.locator('summary').click();
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    await chat.getByLabel('消息内容').scrollIntoViewIfNeeded();
+    assert.equal(await chat.getByLabel('消息内容').isEnabled(), true);
+  }
+  await page.evaluate(() => { window.fixture.statuses[1].plan = null; });
+  await plan.waitFor({ state: 'detached' });
+  assert.equal(await chat.getByLabel('消息内容').inputValue(), '保留未发送的下一步');
+}, true));
+
 test("整理上下文保留草稿，确认后可停止，跨会话重试复用原请求并展示摘要", async () => fixture(async page => {
   const chat = page.locator('.chat-panel');
   await chat.getByLabel('消息内容').fill('尚未发送的任务草稿');

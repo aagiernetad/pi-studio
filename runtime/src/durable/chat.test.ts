@@ -20,6 +20,7 @@ import { RuntimeHandlerRegistry } from "../handlers/registry.js";
 import { RuntimeRequestDispatcher } from "../handlers/dispatcher.js";
 import { registerWorkspaceHandlers } from "../handlers/workspace.js";
 import { canCheckSource } from "./source-check.js";
+import { PlanDoc, writePlan } from "./plan.js";
 
 async function fixture(context: TestContext) {
   const directory = await mkdtemp(join(tmpdir(), "pi-studio-chat-"));
@@ -113,7 +114,7 @@ async function fixture(context: TestContext) {
     finishThinking() { finishThinking(); },
     setScript(code: string, repeat = false, tool: "codemode" | "python" = "codemode") { script = code; repeatScript = repeat; scriptRounds = Infinity; scriptTool = tool; toolArguments = null; },
     setScriptRounds(code: string, rounds: number) { script = code; repeatScript = true; scriptRounds = rounds; scriptTool = "codemode"; toolArguments = null; },
-    setTool(name: "agent_analyze" | "workspace_list" | "workspace_read" | "workspace_search" | "workspace_propose_edit" | "workspace_propose_create" | "workspace_check", args: Record<string, unknown>, repeat = false) { script = ""; repeatScript = repeat; scriptRounds = Infinity; scriptTool = name; toolArguments = args; },
+    setTool(name: "update_plan" | "agent_analyze" | "workspace_list" | "workspace_read" | "workspace_search" | "workspace_propose_edit" | "workspace_propose_create" | "workspace_check", args: Record<string, unknown>, repeat = false) { script = ""; repeatScript = repeat; scriptRounds = Infinity; scriptTool = name; toolArguments = args; },
     async pendingChange() {
       const deadline = Date.now() + 5000;
       while (true) {
@@ -130,6 +131,69 @@ async function fixture(context: TestContext) {
     async reopen() { await host.close(); host = await DurableHost.open(directory, credentials); },
   };
 }
+
+test("task plans run through native tools, survive stop/restart and stay isolated across conversations, fork and reset", { timeout: 20_000 }, async context => {
+  const f = await fixture(context);
+  const plain = await f.request("conversation.chat.submit", f.input()); assert.ok(plain.success); await f.settled(plain.result.submissionId);
+  assert.equal(f.calls[0]?.tools, undefined);
+  const steps = [{ text: "读取需求", status: "completed" }, { text: "实现改动", status: "active" }, { text: "验证结果", status: "pending" }];
+  f.setTool("update_plan", { steps });
+  f.setMode("slow");
+  const input = { ...f.input("分阶段完成任务"), analysis: true };
+  const result = await f.request("conversation.chat.submit", input); assert.ok(result.success);
+  const deadline = Date.now() + 5000;
+  while (f.calls.length < 3) { assert.ok(Date.now() < deadline); await new Promise(resolve => setTimeout(resolve, 10)); }
+  const status = await f.request("conversation.chat.status", { conversationId: f.conversation.id }); assert.ok(status.success);
+  assert.deepEqual(status.result.plan, { revision: 1, steps });
+  assert.match(JSON.stringify(f.calls.at(-1)?.messages), /Current plan:.*实现改动/);
+  assert.equal((await f.children()).length, 0, "plan recording does not create workers or schedule steps");
+  assert.ok((await f.request("conversation.chat.abort", { conversationId: f.conversation.id })).success);
+  await f.settled(result.result.submissionId);
+  f.setMode("success"); await f.reopen();
+  const restored = await f.request("conversation.chat.status", { conversationId: f.conversation.id }); assert.ok(restored.success); assert.deepEqual(restored.result.plan, status.result.plan);
+  const other = await createUserConversation(f.host.harness, randomUUID(), "独立会话");
+  const isolated = await f.request("conversation.chat.status", { conversationId: other.id }); assert.ok(isolated.success && isolated.result.plan === null);
+  const resumed = await f.request("conversation.chat.resume", { conversationId: f.conversation.id, requestId: randomUUID() }); assert.ok(resumed.success); await f.settled(resumed.result.submissionId);
+  assert.match(JSON.stringify(f.calls.at(-1)?.messages), /Current plan:.*实现改动/);
+  const history = await f.request("conversation.entries", { conversationId: f.conversation.id, limit: 20 }); assert.ok(history.success);
+  const completed = (history.result.items as { id: number; kind: string; model?: { stopReason?: string }[] }[]).find(entry => entry.kind === "pi.assistant" && entry.model?.some(message => message.stopReason === "stop")); assert.ok(completed);
+  const fork = await f.request("conversation.fork", { conversationId: f.conversation.id, entryId: completed.id, requestId: randomUUID() }); assert.ok(fork.success);
+  const childStatus = await f.request("conversation.chat.status", { conversationId: (fork.result.conversation as { id: number }).id }); assert.ok(childStatus.success && childStatus.result.plan === null);
+  const doc = await f.host.harness.snapshot(PlanDoc, f.conversation.id as ConversationId, BACKGROUND_CONTEXT); assert.ok(doc);
+  const duplicate = await f.host.harness.commit(tx => writePlan(tx, f.conversation.id as ConversationId, doc.lastTaskId as TaskId, { steps: [{ text: "replayed arguments must not overwrite progress", status: "pending" }] }), BACKGROUND_CONTEXT);
+  assert.deepEqual(duplicate, status.result.plan);
+  assert.ok((await f.request("conversation.context.reset", { conversationId: f.conversation.id, requestId: randomUUID() })).success);
+  await f.host.harness.commit(tx => writePlan(tx, f.conversation.id as ConversationId, doc.lastTaskId as TaskId, { steps: doc.steps }), BACKGROUND_CONTEXT);
+  const cleared = await f.request("conversation.chat.status", { conversationId: f.conversation.id }); assert.ok(cleared.success && cleared.result.plan === null);
+});
+
+test("task plans reject invalid parallel progress, preserve newer updates against stale replay and share tool-round limits", { timeout: 20_000 }, async context => {
+  const f = await fixture(context);
+  const first = [{ text: "检查输入", status: "active" }];
+  f.setTool("update_plan", { steps: first }, true);
+  const input = { ...f.input(), analysis: true, toolRounds: 1 };
+  const submitted = await f.request("conversation.chat.submit", input); assert.ok(submitted.success);
+  assert.equal((await f.settled(submitted.result.submissionId)).status, "unanswered");
+  assert.equal(f.calls.length, 1, "plan recording shares the user-selected tool-round budget");
+  const limited = await f.request("conversation.chat.status", { conversationId: f.conversation.id }); assert.ok(limited.success && limited.result.canResume && limited.result.failureReason === "turn_limit");
+  const doc = await f.host.harness.snapshot(PlanDoc, f.conversation.id as ConversationId, BACKGROUND_CONTEXT); assert.ok(doc);
+  f.setTool("update_plan", { steps: [{ text: "检查输入", status: "completed" }, { text: "验证结果", status: "active" }] });
+  const next = await f.request("conversation.chat.submit", { ...f.input("继续验证"), analysis: true }); assert.ok(next.success); await f.settled(next.result.submissionId);
+  await assert.rejects(f.host.harness.commit(tx => writePlan(tx, f.conversation.id as ConversationId, doc.lastTaskId as TaskId, { steps: doc.steps }), BACKGROUND_CONTEXT), /newer plan/);
+  const current = await f.request("conversation.chat.status", { conversationId: f.conversation.id }); assert.ok(current.success); assert.equal((current.result.plan as { revision: number }).revision, 2);
+  for (const steps of [[], [{ text: " ", status: "pending" }], [{ text: "a\nb", status: "pending" }], [{ text: "a", status: "active" }, { text: "b", status: "active" }], Array.from({ length: 9 }, () => ({ text: "too many", status: "pending" }))]) {
+    f.setTool("update_plan", { steps });
+    const invalid = await f.request("conversation.chat.submit", { ...f.input(), analysis: true }); assert.ok(invalid.success); await f.settled(invalid.result.submissionId);
+    const after = await f.request("conversation.chat.status", { conversationId: f.conversation.id }); assert.ok(after.success); assert.deepEqual(after.result.plan, current.result.plan);
+  }
+  const resetInput = { conversationId: f.conversation.id, requestId: randomUUID() };
+  assert.ok((await f.request("conversation.context.reset", resetInput)).success);
+  f.setTool("update_plan", { steps: first });
+  const newer = await f.request("conversation.chat.submit", { ...f.input("新的任务"), analysis: true }); assert.ok(newer.success); await f.settled(newer.result.submissionId);
+  const newStatus = await f.request("conversation.chat.status", { conversationId: f.conversation.id }); assert.ok(newStatus.success);
+  assert.ok((await f.request("conversation.context.reset", resetInput)).success);
+  const lateReset = await f.request("conversation.chat.status", { conversationId: f.conversation.id }); assert.ok(lateReset.success); assert.deepEqual(lateReset.result.plan, newStatus.result.plan, "retrying an old reset cannot clear a newer plan");
+});
 
 test("manual compaction keeps raw history, summarizes through the shared bounded model and survives idempotent retries", { timeout: 20_000 }, async context => {
   const f = await fixture(context);

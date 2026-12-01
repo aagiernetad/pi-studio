@@ -49,8 +49,11 @@ function modelText(value: unknown): string | null {
     const record: Record<string, unknown> = item;
     if (record.role !== "user" && record.role !== "assistant" && record.role !== "toolResult") continue;
     if (record.stopReason === "error") { text.push("模型请求失败，请检查凭据、模型权限或网络。"); continue; }
-    if (record.role === "toolResult" && ["agent_analyze", "workspace_list", "workspace_read", "workspace_search", "workspace_propose_edit", "workspace_propose_create", "workspace_check"].includes(String(record.toolName)) && Array.isArray(record.content)) {
+    if (record.role === "toolResult" && ["update_plan", "agent_analyze", "workspace_list", "workspace_read", "workspace_search", "workspace_propose_edit", "workspace_propose_create", "workspace_check"].includes(String(record.toolName)) && Array.isArray(record.content)) {
       const raw = record.content.filter(part => part?.type === "text").map(part => part.text).join("\n");
+      if (record.toolName === "update_plan" && ["PLAN_STALE", "PLAN_UNAVAILABLE", "PLAN_FAILED", "INVALID_PARAMS"].includes(raw)) {
+        text.push(raw === "PLAN_STALE" ? "计划已变化，旧更新未覆盖当前步骤。" : "计划未更新，请检查任务步骤或稍后重试。"); continue;
+      }
       if (record.toolName === "agent_analyze") {
         const errors: Record<string, string> = { ANALYSIS_LIMIT: "本条消息已使用分析助手，可由主助手继续处理。", ANALYSIS_BUSY: "分析助手正在处理其他任务，请稍后再试。", ANALYSIS_FAILED: "分析助手调用未完成。", ANALYSIS_UNAVAILABLE: "分析助手当前不可用。" };
         if (errors[raw]) { text.push(errors[raw]); continue; }
@@ -59,6 +62,7 @@ function modelText(value: unknown): string | null {
         const result: unknown = JSON.parse(raw);
         if (result && typeof result === "object") {
           const value = result as Record<string, unknown>;
+          if (record.toolName === "update_plan" && Array.isArray(value.steps)) { text.push("任务计划已更新。"); continue; }
           if (record.toolName === "agent_analyze" && typeof value.answer === "string") {
             const usage = value.usage && typeof value.usage === "object" ? value.usage as Record<string, unknown> : null;
             text.push((value.status === "completed" ? value.answer || "分析助手未返回文本。" : "分析助手未完成。") + (value.truncated ? "\n（分析结果已截断）" : "") +
@@ -109,8 +113,15 @@ function toolCalls(value: unknown): { code: string; language: string }[] {
   return value.flatMap(message => message?.role === "assistant" && Array.isArray(message.content)
     ? message.content.flatMap((part: unknown) => {
       if (!part || typeof part !== "object" || !("type" in part) || part.type !== "toolCall" ||
-        !("name" in part) || !["codemode", "python", "agent_analyze", "workspace_list", "workspace_read", "workspace_search", "workspace_propose_edit", "workspace_propose_create", "workspace_check"].includes(String(part.name)) || !("arguments" in part)) return [];
+        !("name" in part) || !["codemode", "python", "update_plan", "agent_analyze", "workspace_list", "workspace_read", "workspace_search", "workspace_propose_edit", "workspace_propose_create", "workspace_check"].includes(String(part.name)) || !("arguments" in part)) return [];
       const args = part.arguments;
+      if (part.name === "update_plan") {
+        if (!args || typeof args !== "object" || !("steps" in args) || !Array.isArray(args.steps)) return [];
+        const labels: Record<string, string> = { pending: "待处理", active: "进行中", completed: "已完成" };
+        const lines = args.steps.flatMap((step: unknown) => step && typeof step === "object" && "text" in step && typeof step.text === "string" && "status" in step && typeof step.status === "string" && labels[step.status]
+          ? [`${labels[step.status]} · ${step.text}`] : []);
+        return [{ code: lines.join("\n"), language: "更新计划" }];
+      }
       if (part.name === "agent_analyze") {
         return args && typeof args === "object" && "task" in args && typeof args.task === "string" ? [{ code: args.task, language: "委派分析" }] : [];
       }
@@ -366,7 +377,7 @@ export default function ConversationTranscript({
               tabIndex={-1}
             >
               <div className="transcript-entry-header">
-                <strong>{entry.kind === "studio.chat-input" || entry.kind === "pi.user" ? "你" : entry.kind === "pi.assistant" ? "助手" : entry.kind === "pi.compaction" ? "上下文摘要" : entry.kind === "pi.reset" ? "新上下文" : entry.kind === "pi.tool-result" && Array.isArray(entry.model) && entry.model.some(message => message?.toolName === "agent_analyze") ? "分析结果" : entry.kind === "pi.tool-result" ?
+                <strong>{entry.kind === "studio.chat-input" || entry.kind === "pi.user" ? "你" : entry.kind === "pi.assistant" ? "助手" : entry.kind === "pi.compaction" ? "上下文摘要" : entry.kind === "pi.reset" ? "新上下文" : entry.kind === "pi.tool-result" && Array.isArray(entry.model) && entry.model.some(message => message?.toolName === "update_plan") ? "计划记录" : entry.kind === "pi.tool-result" && Array.isArray(entry.model) && entry.model.some(message => message?.toolName === "agent_analyze") ? "分析结果" : entry.kind === "pi.tool-result" ?
                   Array.isArray(entry.model) && entry.model.some(message => typeof message?.toolName === "string" && message.toolName.startsWith("workspace_")) ? "文件结果" : "计算结果" : entry.kind}</strong>
 
               </div>
