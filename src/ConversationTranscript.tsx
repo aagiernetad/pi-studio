@@ -49,7 +49,7 @@ function modelText(value: unknown): string | null {
     const record: Record<string, unknown> = item;
     if (record.role !== "user" && record.role !== "assistant" && record.role !== "toolResult") continue;
     if (record.stopReason === "error") { text.push("模型请求失败，请检查凭据、模型权限或网络。"); continue; }
-    if (record.role === "toolResult" && ["update_plan", "agent_analyze", "workspace_list", "workspace_read", "workspace_search", "workspace_propose_edit", "workspace_propose_create", "workspace_check"].includes(String(record.toolName)) && Array.isArray(record.content)) {
+    if (record.role === "toolResult" && ["update_plan", "agent_analyze", "workspace_list", "workspace_read", "workspace_search", "workspace_propose_edit", "workspace_propose_create", "workspace_check", "workspace_test"].includes(String(record.toolName)) && Array.isArray(record.content)) {
       const raw = record.content.filter(part => part?.type === "text").map(part => part.text).join("\n");
       if (record.toolName === "update_plan" && ["PLAN_STALE", "PLAN_UNAVAILABLE", "PLAN_FAILED", "INVALID_PARAMS"].includes(raw)) {
         text.push(raw === "PLAN_STALE" ? "计划已变化，旧更新未覆盖当前步骤。" : "计划未更新，请检查任务步骤或稍后重试。"); continue;
@@ -62,6 +62,11 @@ function modelText(value: unknown): string | null {
         const result: unknown = JSON.parse(raw);
         if (result && typeof result === "object") {
           const value = result as Record<string, unknown>;
+          if (record.toolName === "workspace_test" && typeof value.exitCode === "number") {
+            text.push(`隔离测试进程已退出（退出码 ${value.exitCode}）。` +
+              (typeof value.diagnostic === "string" && value.diagnostic ? "\n" + value.diagnostic : "") + (value.truncated ? "\n（输出已截断）" : "") +
+              (Array.isArray(value.files) ? "\n文件快照：\n" + value.files.flatMap(file => file && typeof file.path === "string" && typeof file.sha256 === "string" ? [file.path + " · " + file.sha256] : []).join("\n") : "")); continue;
+          }
           if (record.toolName === "update_plan" && Array.isArray(value.steps)) { text.push("任务计划已更新。"); continue; }
           if (record.toolName === "agent_analyze" && typeof value.answer === "string") {
             const usage = value.usage && typeof value.usage === "object" ? value.usage as Record<string, unknown> : null;
@@ -115,8 +120,11 @@ function toolCalls(value: unknown): { code: string; language: string }[] {
   return value.flatMap(message => message?.role === "assistant" && Array.isArray(message.content)
     ? message.content.flatMap((part: unknown) => {
       if (!part || typeof part !== "object" || !("type" in part) || part.type !== "toolCall" ||
-        !("name" in part) || !["codemode", "python", "update_plan", "agent_analyze", "workspace_list", "workspace_read", "workspace_search", "workspace_propose_edit", "workspace_propose_create", "workspace_check"].includes(String(part.name)) || !("arguments" in part)) return [];
+        !("name" in part) || !["codemode", "python", "update_plan", "agent_analyze", "workspace_list", "workspace_read", "workspace_search", "workspace_propose_edit", "workspace_propose_create", "workspace_check", "workspace_test"].includes(String(part.name)) || !("arguments" in part)) return [];
       const args = part.arguments;
+      if (part.name === "workspace_test") {
+        return args && typeof args === "object" && "tests" in args && Array.isArray(args.tests) ? [{ code: args.tests.filter(path => typeof path === "string").join("\n"), language: "隔离项目测试" }] : [];
+      }
       if (part.name === "update_plan") {
         if (!args || typeof args !== "object" || !("steps" in args) || !Array.isArray(args.steps)) return [];
         const labels: Record<string, string> = { pending: "待处理", active: "进行中", completed: "已完成" };

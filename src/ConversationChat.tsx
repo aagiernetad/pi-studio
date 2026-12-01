@@ -20,17 +20,19 @@ type Status = {
   thinkingLevel?: ThinkingLevel;
   sandbox?: boolean;
   analysis?: boolean;
+  projectTests?: boolean;
+  projectTestsAvailable?: boolean;
   compaction?: { taskId: number; status: "running" | "completed" | "unchanged" | "stopped" | "failed" } | null;
   toolRounds?: number;
   toolProgress?: { used: number; limit: number } | null;
-  phase?: "waiting" | "thinking" | "responding" | "computing" | "reading" | "searching" | "checking" | "analyzing" | "compacting" | "approval" | null;
+  phase?: "waiting" | "thinking" | "responding" | "computing" | "reading" | "searching" | "checking" | "testing" | "analyzing" | "compacting" | "approval" | null;
   fileChange?: FileChange | null;
   workspace?: DirectoryState["workspace"];
   workspaceGrant?: DirectoryState["workspaceGrant"];
   partialThinking?: string;
   thinkingTruncated?: boolean;
 };
-type Input = { conversationId: number; requestId: string; providerId: string; modelId: string; content: string; thinkingLevel?: ThinkingLevel; sandbox?: boolean; analysis?: boolean; toolRounds?: number };
+type Input = { conversationId: number; requestId: string; providerId: string; modelId: string; content: string; thinkingLevel?: ThinkingLevel; sandbox?: boolean; analysis?: boolean; projectTests?: boolean; testGrantId?: string; toolRounds?: number };
 type CompactInput = { conversationId: number; requestId: string };
 export type ConversationDraft = { content: string; input: Input | null; compact?: CompactInput | null };
 export type DraftUpdate =
@@ -53,10 +55,12 @@ function message(cause: unknown): string {
     CHAT_NOT_RESUMABLE: "当前会话已无待继续的回复，请检查最新历史。",
     CONTEXT_EMPTY: "当前是新上下文，暂时无需整理。",
     CREDENTIAL_STORE_UNAVAILABLE: "无法读取系统凭据，请稍后重试。",
+    WORKSPACE_NOT_AUTHORIZED: "隔离测试需要重新授权当前会话的目录。",
+    CHECK_UNAVAILABLE: "隔离测试需要可用的 Windows 桌面运行环境。",
   };
   return (code && messages[code]) || "提交结果尚未确认，可重试同一请求，不会重复发送。";
 }
-const rejected = (cause: unknown) => typeof cause === "string" && /^(INVALID_PARAMS|MODEL_NOT_FOUND|PROVIDER_NOT_CONFIGURED|CHAT_UNSUPPORTED|THINKING_LEVEL_UNSUPPORTED|CONVERSATION_BUSY|CONVERSATION_NOT_FOUND|REQUEST_ID_CONFLICT|CHAT_NOT_RESUMABLE|CONTEXT_EMPTY|CREDENTIAL_STORE_UNAVAILABLE):/.test(cause);
+const rejected = (cause: unknown) => typeof cause === "string" && /^(INVALID_PARAMS|MODEL_NOT_FOUND|PROVIDER_NOT_CONFIGURED|CHAT_UNSUPPORTED|THINKING_LEVEL_UNSUPPORTED|CONVERSATION_BUSY|CONVERSATION_NOT_FOUND|REQUEST_ID_CONFLICT|CHAT_NOT_RESUMABLE|CONTEXT_EMPTY|CREDENTIAL_STORE_UNAVAILABLE|WORKSPACE_NOT_AUTHORIZED|CHECK_UNAVAILABLE):/.test(cause);
 
 export default function ConversationChat({ conversationId, onEntriesChanged, catalogRevision = 0, draft, onDraftUpdate }: {
   conversationId: number; onEntriesChanged: () => void; catalogRevision?: number;
@@ -69,6 +73,7 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
   const [thinkingChoice, setThinkingChoice] = useState<{ providerId: string; modelId: string; level: ThinkingLevel } | null>(null);
   const [sandbox, setSandbox] = useState(draft?.input?.sandbox ?? false);
   const [analysis, setAnalysis] = useState(draft?.input?.analysis ?? false);
+  const [testGrantId, setTestGrantId] = useState<string | null>(draft?.input?.testGrantId ?? null);
   const [toolRounds, setToolRounds] = useState(draft?.input?.toolRounds ?? 3);
   const [modelsLoading, setModelsLoading] = useState(true);
   const [status, setStatus] = useState<Status | null>(null);
@@ -169,6 +174,7 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
     if (!pending.current) pending.current = { conversationId, requestId: crypto.randomUUID(), providerId, modelId, content: content.trim(),
       ...(thinkingLevel !== "off" ? { thinkingLevel } : {}), ...(sandbox ? { sandbox: true } : {}),
       ...(analysis ? { analysis: true } : {}),
+      ...(testGrantId && testGrantId === status.workspaceGrant?.id ? { projectTests: true, testGrantId } : {}),
       ...(toolRounds !== 3 ? { toolRounds } : {}) };
     const input = pending.current;
     if (!input.content) return;
@@ -312,6 +318,9 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
         <label className="appearance-checkbox" title="允许向同一模型的独立助手委派一次分析，只共享显式任务文本；会额外调用模型。">
           <input type="checkbox" checked={analysis} disabled={disabled} onChange={event => setAnalysis(event.target.checked)} />分析助手
         </label>
+        <label className="appearance-checkbox" title="执行授权目录中的 JavaScript 测试快照；固定 Node 测试命令，隔离且离线，不挂载正式项目或安装依赖。">
+          <input type="checkbox" checked={Boolean(testGrantId && testGrantId === status?.workspaceGrant?.id)} disabled={disabled || !status?.workspaceGrant || !status.projectTestsAvailable} onChange={event => setTestGrantId(event.target.checked ? status?.workspaceGrant?.id ?? null : null)} />隔离测试
+        </label>
         <ConversationDirectory conversationId={conversationId} state={{ workspace: status?.workspace ?? null, workspaceGrant: status?.workspaceGrant ?? null }}
           disabled={disabled} locked={action !== null} onBusy={busy => { working.current = busy; setAction(busy ? "workspace" : null); }}
           onChange={next => { directoryVersion.current++; setStatus(previous => previous ? { ...previous, ...next } : previous); }} />
@@ -354,7 +363,7 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
       <p className="muted">生成期间退出后，未完成请求会在重启时恢复，可能再次调用模型；需要结束时请先停止生成。</p>
 </div></details>
       {status?.running && <div className="chat-live">
-        <p role="status">{status.phase === "compacting" ? "正在整理上下文..." : status.phase === "approval" ? "等待批准文件修改..." : status.phase === "analyzing" ? "分析助手正在处理..." : status.phase === "checking" ? "正在检查语法..." : status.phase === "searching" ? "正在搜索文件..." : status.phase === "reading" ? "正在读取文件..." : status.phase === "computing" ? "正在计算..." : status.phase === "thinking" ? "正在思考..." : status.phase === "responding" ? "正在回复..." : "正在生成回复..."}
+        <p role="status">{status.phase === "compacting" ? "正在整理上下文..." : status.phase === "approval" ? "等待批准文件修改..." : status.phase === "analyzing" ? "分析助手正在处理..." : status.phase === "testing" ? "正在隔离运行测试..." : status.phase === "checking" ? "正在检查语法..." : status.phase === "searching" ? "正在搜索文件..." : status.phase === "reading" ? "正在读取文件..." : status.phase === "computing" ? "正在计算..." : status.phase === "thinking" ? "正在思考..." : status.phase === "responding" ? "正在回复..." : "正在生成回复..."}
           {status.toolProgress && <span className="muted"> · 工具 {status.toolProgress.used} / {status.toolProgress.limit}</span>}</p>
         <ThinkingBlock text={status.partialThinking ?? ""} truncated={status.thinkingTruncated} />
         {status.partialText && <pre className="transcript-content">{status.partialText}</pre>}

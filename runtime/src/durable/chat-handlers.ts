@@ -20,8 +20,10 @@ const SubmitParams = ConversationParams.extend({
   thinkingLevel: z.enum(["off", "minimal", "low", "medium", "high", "xhigh", "max"]).default("off"),
   sandbox: z.boolean().default(false),
   analysis: z.boolean().default(false),
+  projectTests: z.boolean().default(false),
+  testGrantId: z.uuid().optional(),
   toolRounds: z.number().int().min(1).max(12).default(3),
-});
+}).refine(input => input.projectTests === (input.testGrantId !== undefined));
 const ResumeParams = ConversationParams.extend({ requestId: z.uuid() });
 const ResetParams = ConversationParams.extend({ requestId: z.uuid() });
 const AuthorizeParams = ConversationParams.extend({ workspaceId: z.uuid() });
@@ -116,6 +118,8 @@ export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: Dur
         metadata.providerId !== input.providerId || metadata.modelId !== input.modelId ||
         (metadata.thinkingLevel ?? "off") !== input.thinkingLevel || (metadata.sandbox ?? false) !== input.sandbox ||
         (metadata.analysis ?? false) !== input.analysis ||
+        (metadata.projectTests ?? false) !== input.projectTests ||
+        (metadata.testGrantId ?? null) !== (input.testGrantId ?? null) ||
         (metadata.toolRounds ?? 3) !== input.toolRounds ||
         entry?.model?.[0]?.role !== "user" || entry.model[0].content !== input.content) {
         throw new RuntimeApplicationError("REQUEST_ID_CONFLICT", "Request id was used for another input.");
@@ -136,12 +140,15 @@ export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: Dur
         checkThinkingLevel();
         if ((await tx.doc(LiveDoc, conversation.id)).compactions?.length) throw new RuntimeApplicationError("CONVERSATION_BUSY", "Context is being compacted.");
         const grant = host.workspace.authorization(conversation.id);
+        if (input.projectTests && (!grant || grant.id !== input.testGrantId)) throw new RuntimeApplicationError("WORKSPACE_NOT_AUTHORIZED", "Authorize this directory before enabling isolated tests.");
+        if (input.projectTests && !canCheckSource()) throw new RuntimeApplicationError("CHECK_UNAVAILABLE", "Isolated tests require the Windows desktop.");
         const extensions = [...(input.sandbox ? [host.sandbox.extension] : []), ...(grant ? [host.workspaceTools] : []), ...(input.analysis ? [analysisExtension] : [])];
         if (extensions.length) extensions.push(planExtension);
-        const tools = extensions.flatMap(extension => extension.tools ?? []).filter(tool => tool.name !== "workspace_check" || canCheckSource());
+        const tools = extensions.flatMap(extension => extension.tools ?? []).filter(tool =>
+          (tool.name !== "workspace_check" || canCheckSource()) && (tool.name !== "workspace_test" || input.projectTests));
         const id = await conversation.submit(tx, {
           type: "input", requestId: input.requestId, content: input.content, whenBusy: "reject",
-          entry: { kind: "studio.chat-input", data: { providerId: input.providerId, modelId: input.modelId, thinkingLevel: input.thinkingLevel, sandbox: input.sandbox, analysis: input.analysis, toolRounds: input.toolRounds, workspaceGrantId: grant?.id ?? null } },
+          entry: { kind: "studio.chat-input", data: { providerId: input.providerId, modelId: input.modelId, thinkingLevel: input.thinkingLevel, sandbox: input.sandbox, analysis: input.analysis, projectTests: input.projectTests, testGrantId: input.testGrantId ?? null, toolRounds: input.toolRounds, workspaceGrantId: grant?.id ?? null } },
         });
         await clearCompactionNotice(tx, conversation.id);
         await configure(tx, conversation.id, {
@@ -288,13 +295,13 @@ export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: Dur
       const compaction = await compactionState(tx, conversation.id);
       const plan = await tx.doc(PlanDoc, conversation.id);
       const thinking = content.flatMap(item => item.type === "thinking" && !item.redacted ? [item.thinking] : []).join("\n");
-      let phase: "waiting" | "thinking" | "responding" | "computing" | "reading" | "searching" | "checking" | "analyzing" | "compacting" | "approval" | null = live.run ? "waiting" : compaction?.status === "running" ? "compacting" : null;
+      let phase: "waiting" | "thinking" | "responding" | "computing" | "reading" | "searching" | "checking" | "testing" | "analyzing" | "compacting" | "approval" | null = live.run ? "waiting" : compaction?.status === "running" ? "compacting" : null;
       for (const item of content) {
         if (item.type === "thinking" && (item.thinking || item.redacted)) phase = "thinking";
         if (item.type === "text" && item.text) phase = "responding";
       }
       const pendingTool = live.tools?.find(tool => tool.status !== "done");
-      if (live.run && pendingTool) phase = pendingTool.name === "update_plan" ? "responding" : pendingTool.name === "agent_analyze" ? "analyzing" : pendingTool.name === "workspace_check" ? "checking" : pendingTool.name === "workspace_search" ? "searching" : pendingTool.name.startsWith("workspace_") ? "reading" : "computing";
+      if (live.run && pendingTool) phase = pendingTool.name === "update_plan" ? "responding" : pendingTool.name === "agent_analyze" ? "analyzing" : pendingTool.name === "workspace_test" ? "testing" : pendingTool.name === "workspace_check" ? "checking" : pendingTool.name === "workspace_search" ? "searching" : pendingTool.name.startsWith("workspace_") ? "reading" : "computing";
       const fileChange = host.workspace.changeState(conversation.id);
       if (live.run && fileChange?.status === "pending") phase = "approval";
       return {
@@ -304,6 +311,8 @@ export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: Dur
         thinkingLevel: agent.thinkingLevel ?? "off",
         sandbox: Array.isArray(agent.extensions) && agent.extensions.includes("codemode"),
         analysis: Array.isArray(agent.extensions) && agent.extensions.includes("analysis"),
+        projectTests: Array.isArray(agent.tools) && agent.tools.includes("workspace_test"),
+        projectTestsAvailable: canCheckSource(),
         toolRounds: toolsEnabled ? agent.maxTurns ?? 3 : 3,
         toolProgress: live.run && toolsEnabled ? { used: live.run.turns, limit: agent.maxTurns ?? 3 } : null,
         workspace: host.workspace.state().workspace,

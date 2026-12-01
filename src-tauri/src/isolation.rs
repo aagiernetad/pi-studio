@@ -1,4 +1,4 @@
-//! Fixed JavaScript / TypeScript parsers, supervised in an ephemeral Windows AppContainer.
+//! Fixed parsers and snapshot-only Node tests in an ephemeral Windows AppContainer.
 //! No shell, project paths, application storage, network capabilities or inherited environment.
 use serde::{Deserialize, Serialize};
 use std::{
@@ -28,10 +28,22 @@ const TYPESCRIPT_CHECK: &str = "const fs=require('node:fs'),m=require('node:modu
 #[serde(deny_unknown_fields)]
 struct Request {
     node: PathBuf,
+    #[serde(default)]
     source: String,
     format: String,
     #[serde(default = "javascript")]
     language: String,
+    #[serde(default)]
+    files: Vec<Snapshot>,
+    #[serde(default)]
+    tests: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Snapshot {
+    path: String,
+    text: String,
 }
 
 fn javascript() -> String {
@@ -44,6 +56,30 @@ struct Report {
     valid: bool,
     diagnostic: String,
     truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exit_code: Option<u32>,
+}
+
+fn snapshot_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= 240
+        && path.split('/').all(|part| {
+            let stem = part.split('.').next().unwrap_or("").to_uppercase();
+            let numbered_device = stem
+                .strip_prefix("COM")
+                .or_else(|| stem.strip_prefix("LPT"))
+                .is_some_and(|suffix| {
+                    ["1", "2", "3", "4", "5", "6", "7", "8", "9", "¹", "²", "³"].contains(&suffix)
+                });
+            !part.is_empty()
+                && !part.starts_with('.')
+                && !part.ends_with(['.', ' '])
+                && !part
+                    .chars()
+                    .any(|c| c.is_control() || "\\:\"<>|?*".contains(c))
+                && !["CON", "PRN", "AUX", "NUL"].contains(&stem.as_str())
+                && !numbered_device
+        })
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -182,6 +218,7 @@ fn check(request: Request, cancelled: &AtomicBool) -> Result<Report> {
     if cancelled.load(Ordering::Acquire) {
         return Err("CHECK_ABORTED");
     }
+    let testing = !request.tests.is_empty();
     if request.source.len() > 64 * 1024
         || !["module", "commonjs"].contains(&request.format.as_str())
         || !["javascript", "typescript"].contains(&request.language.as_str())
@@ -193,6 +230,40 @@ fn check(request: Request, cancelled: &AtomicBool) -> Result<Report> {
     {
         return Err("INVALID_PARAMS");
     }
+    if testing {
+        let mut names = std::collections::HashSet::new();
+        if !request.source.is_empty()
+            || request.language != "javascript"
+            || request.files.is_empty()
+            || request.files.len() > 12
+            || request.tests.len() > 3
+            || request
+                .files
+                .iter()
+                .map(|file| file.text.len())
+                .sum::<usize>()
+                > 128 * 1024
+            || request.files.iter().any(|file| {
+                !snapshot_path(&file.path)
+                    || file.text.len() > 64 * 1024
+                    || file.path.eq_ignore_ascii_case("package.json")
+                    || !["js", "mjs", "cjs", "json"]
+                        .iter()
+                        .any(|ext| file.path.ends_with(&format!(".{ext}")))
+                    || !names.insert(file.path.to_lowercase())
+            })
+            || request.tests.iter().any(|path| {
+                ![".test.mjs", ".test.cjs", ".test.js"]
+                    .iter()
+                    .any(|ext| path.ends_with(ext))
+                    || !request.files.iter().any(|file| file.path == *path)
+            })
+        {
+            return Err("INVALID_PARAMS");
+        }
+    } else if !request.files.is_empty() {
+        return Err("INVALID_PARAMS");
+    }
     let executable = request
         .node
         .to_str()
@@ -200,6 +271,28 @@ fn check(request: Request, cancelled: &AtomicBool) -> Result<Report> {
         .ok_or("INVALID_PARAMS")?;
     let system_root = std::env::var("SystemRoot").map_err(|_| "CHECK_UNAVAILABLE")?;
     let profile = Profile::create()?;
+    if testing {
+        std::fs::write(
+            PathBuf::from(&profile.directory).join("package.json"),
+            if request.format == "module" {
+                r#"{"type":"module"}"#
+            } else {
+                r#"{"type":"commonjs"}"#
+            },
+        )
+        .map_err(|_| "CHECK_UNAVAILABLE")?;
+        for file in &request.files {
+            let target = PathBuf::from(&profile.directory).join(&file.path);
+            std::fs::create_dir_all(target.parent().ok_or("INVALID_PARAMS")?)
+                .map_err(|_| "CHECK_FAILED")?;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(target)
+                .and_then(|mut handle| handle.write_all(file.text.as_bytes()))
+                .map_err(|_| "CHECK_FAILED")?;
+        }
+    }
     // The Job handle is private to this helper. OS closure on abort/crash kills the checker.
     let job = unsafe { owned(CreateJobObjectW(null(), null()))? };
     let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
@@ -241,7 +334,18 @@ fn check(request: Request, cancelled: &AtomicBool) -> Result<Report> {
     startup.StartupInfo.hStdOutput = output_write.as_raw_handle();
     startup.StartupInfo.hStdError = output_write.as_raw_handle();
     startup.lpAttributeList = attributes.pointer();
-    let arguments = if request.language == "typescript" {
+    let arguments = if testing {
+        format!(
+            "--permission --allow-fs-read=\"{}\" --no-addons --no-warnings --preserve-symlinks --preserve-symlinks-main --test --experimental-test-isolation=none --test-reporter=tap --test-timeout=2000 {}",
+            profile.directory,
+            request
+                .tests
+                .iter()
+                .map(|path| format!("\"./{path}\""))
+                .collect::<Vec<_>>()
+                .join(" ")
+        )
+    } else if request.language == "typescript" {
         format!(
             "--no-warnings --experimental-vm-modules --eval \"{TYPESCRIPT_CHECK}\" {}",
             request.format
@@ -353,8 +457,25 @@ fn check(request: Request, cancelled: &AtomicBool) -> Result<Report> {
         .map_err(|_| "CHECK_FAILED")?
         .map_err(|_| "CHECK_FAILED")?;
     checked(exited)?;
-    let diagnostic = String::from_utf8_lossy(&output).replace(&profile.directory, "[sandbox]");
-    if exit != 0
+    let mut diagnostic = String::from_utf8_lossy(&output).into_owned();
+    let mut private_paths = vec![
+        profile.directory.clone(),
+        profile.directory.replace('\\', "/"),
+        profile.directory.replace('\\', "\\\\"),
+    ];
+    if let Ok(url) = tauri::Url::from_directory_path(&profile.directory) {
+        private_paths.push(url.to_string());
+    }
+    for path in private_paths {
+        while let Some(start) = diagnostic
+            .to_ascii_lowercase()
+            .find(&path.to_ascii_lowercase())
+        {
+            diagnostic.replace_range(start..start + path.len(), "[sandbox]");
+        }
+    }
+    if !testing
+        && exit != 0
         && !(exit == 1
             && (diagnostic.contains("SyntaxError")
                 || diagnostic.contains("ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX")))
@@ -365,6 +486,7 @@ fn check(request: Request, cancelled: &AtomicBool) -> Result<Report> {
         valid: exit == 0,
         diagnostic,
         truncated,
+        exit_code: testing.then_some(exit),
     })
 }
 
@@ -408,6 +530,138 @@ mod tests {
     use super::*;
     use std::path::Path;
     #[test]
+    fn runs_snapshot_tests_without_host_files_environment_network_or_child_processes() {
+        let output = std::process::Command::new("node")
+            .args(["-p", "process.execPath"])
+            .output()
+            .unwrap();
+        let node = Path::new(String::from_utf8(output.stdout).unwrap().trim()).to_path_buf();
+        let outside =
+            std::env::temp_dir().join(format!("pi-studio-test-outside-{}.txt", std::process::id()));
+        std::fs::write(&outside, "unchanged-host-marker").unwrap();
+        let quoted = serde_json::to_string(&outside.to_string_lossy()).unwrap();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        unsafe {
+            std::env::set_var(
+                "PI_STUDIO_ISOLATION_TEST_MARKER",
+                "synthetic-private-marker",
+            );
+        }
+        let request = Request {
+            node,
+            source: String::new(),
+            format: "module".into(),
+            language: "javascript".into(),
+            files: vec![
+                Snapshot {
+                    path: "src/add.mjs".into(),
+                    text: "export const add = (a,b) => a+b;".into(),
+                },
+                Snapshot {
+                    path: "add.test.mjs".into(),
+                    text: format!(
+                        r#"
+import test from 'node:test'; import assert from 'node:assert/strict'; import fs from 'node:fs';
+import net from 'node:net'; import {{execFileSync}} from 'node:child_process'; import {{add}} from './src/add.mjs';
+test('snapshot boundaries', async () => {{
+ assert.equal(add(2,3),5); assert.equal(process.env.PI_STUDIO_ISOLATION_TEST_MARKER,undefined);
+ assert.throws(()=>fs.readFileSync({quoted})); assert.throws(()=>fs.writeFileSync({quoted},'changed'));
+ assert.throws(()=>execFileSync(process.execPath,['-e','process.exit(0)']));
+ await new Promise((resolve,reject)=>{{const socket=net.connect({port},'127.0.0.1');
+ socket.setTimeout(500,()=>{{socket.destroy();reject(new Error('network not denied'));}});
+ socket.on('connect',()=>{{socket.destroy();reject(new Error('network connected'));}});
+ socket.on('error',error=>{{try{{assert.ok(['EACCES','EPERM','ECONNREFUSED','ETIMEDOUT','ERR_ACCESS_DENIED'].includes(error.code),error.code);resolve();}}catch(error){{reject(error);}}}});}});
+ assert.throws(()=>fs.writeFileSync('src/add.mjs','private snapshot mutation'));
+}});
+"#
+                    ),
+                },
+            ],
+            tests: vec!["add.test.mjs".into()],
+        };
+        let report = check(request, &AtomicBool::new(false)).unwrap();
+        unsafe {
+            std::env::remove_var("PI_STUDIO_ISOLATION_TEST_MARKER");
+        }
+        let host_text = std::fs::read_to_string(&outside).unwrap();
+        std::fs::remove_file(&outside).unwrap();
+        assert!(report.valid, "{}", report.diagnostic);
+        assert_eq!(report.exit_code, Some(0));
+        assert_eq!(host_text, "unchanged-host-marker");
+        assert!(
+            matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+            "sandbox did not reach the live listener"
+        );
+        assert!(report.diagnostic.contains("snapshot boundaries"));
+        assert!(!report.diagnostic.contains("PiStudio.Check."));
+    }
+
+    #[test]
+    fn snapshot_tests_report_failures_bound_output_and_time_and_clean_profiles() {
+        let output = std::process::Command::new("node")
+            .args(["-p", "process.execPath"])
+            .output()
+            .unwrap();
+        let node = Path::new(String::from_utf8(output.stdout).unwrap().trim()).to_path_buf();
+        let request = |path: &str, text: &str| Request {
+            node: node.clone(),
+            source: String::new(),
+            format: "module".into(),
+            language: "javascript".into(),
+            files: vec![Snapshot {
+                path: path.into(),
+                text: text.into(),
+            }],
+            tests: vec![path.into()],
+        };
+        let failed = check(request("fail.test.mjs", "import test from 'node:test'; import assert from 'node:assert/strict'; test('fails',()=>assert.equal(1,2));"), &AtomicBool::new(false)).unwrap();
+        assert!(!failed.valid);
+        assert_eq!(failed.exit_code, Some(1));
+        assert!(failed.diagnostic.contains("not ok"));
+        assert!(!failed.diagnostic.contains("PiStudio.Check."));
+        let output = check(
+            request(
+                "output.test.mjs",
+                "import test from 'node:test'; test('output',()=>console.log('x'.repeat(30000)));",
+            ),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(output.valid && output.truncated);
+        assert!(output.diagnostic.len() <= OUTPUT_LIMIT);
+        assert_eq!(
+            check(
+                request("loop.test.mjs", "while(true){}"),
+                &AtomicBool::new(false)
+            )
+            .unwrap_err(),
+            "CHECK_TIMEOUT"
+        );
+        for path in [
+            "../escape.test.mjs",
+            "a/../../escape.test.mjs",
+            "C:/escape.test.mjs",
+            ".hidden.test.mjs",
+            "NUL.test.mjs",
+            "bad\".test.mjs",
+        ] {
+            assert_eq!(
+                check(request(path, ""), &AtomicBool::new(false)).unwrap_err(),
+                "INVALID_PARAMS"
+            );
+        }
+        let profile = Profile::create().unwrap();
+        let path = PathBuf::from(&profile.directory);
+        std::fs::write(path.join("snapshot.txt"), "synthetic snapshot").unwrap();
+        drop(profile);
+        assert!(
+            !path.exists(),
+            "normal profile deletion removes staged contents"
+        );
+    }
+    #[test]
     fn checks_javascript_in_a_real_appcontainer_without_executing_it() {
         let node = std::process::Command::new("node")
             .args(["-p", "process.execPath"])
@@ -430,6 +684,8 @@ mod tests {
                     source: source.into(),
                     format: format.into(),
                     language: "javascript".into(),
+                    files: vec![],
+                    tests: vec![],
                 },
                 &AtomicBool::new(false),
             )
@@ -445,6 +701,8 @@ mod tests {
                     source: "x".repeat(65537),
                     format: "module".into(),
                     language: "javascript".into(),
+                    files: vec![],
+                    tests: vec![],
                 },
                 &AtomicBool::new(false)
             )
@@ -485,6 +743,8 @@ mod tests {
                     source: source.into(),
                     format: format.into(),
                     language: "typescript".into(),
+                    files: vec![],
+                    tests: vec![],
                 },
                 &AtomicBool::new(false),
             )

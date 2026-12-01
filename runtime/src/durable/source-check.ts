@@ -3,7 +3,7 @@ import { isAbsolute } from "node:path";
 import { z } from "zod";
 import { RuntimeApplicationError } from "../protocol/errors.js";
 
-const Report = z.object({ valid: z.boolean(), diagnostic: z.string().max(16000), truncated: z.boolean() }).strict();
+const Report = z.object({ valid: z.boolean(), diagnostic: z.string().max(16000), truncated: z.boolean(), exitCode: z.number().int().nonnegative().optional() }).strict();
 const Reply = z.discriminatedUnion("ok", [
   z.object({ ok: z.literal(true), report: Report }).strict(),
   z.object({ ok: z.literal(false), code: z.enum(["CHECK_UNAVAILABLE", "CHECK_FAILED", "CHECK_TIMEOUT", "CHECK_ABORTED", "INVALID_PARAMS"]) }).strict(),
@@ -19,6 +19,14 @@ export function sourceCheckOptions(path: string, format: "module" | "commonjs") 
 }
 /** Parse stdin in an OS sandbox. TypeScript is transformed then compiled, never evaluated or linked. */
 export async function checkSource(source: string, options: NonNullable<ReturnType<typeof sourceCheckOptions>>, signal: AbortSignal): Promise<z.infer<typeof Report>> {
+  return isolatedCheck({ source, ...options }, signal);
+}
+export async function testSources(files: { path: string; text: string }[], tests: string[], format: "module" | "commonjs", signal: AbortSignal) {
+  const report = await isolatedCheck({ files, tests, format }, signal);
+  if (report.exitCode === undefined) throw new RuntimeApplicationError("CHECK_FAILED", "Test runner did not report an exit code.");
+  return { ...report, exitCode: report.exitCode };
+}
+async function isolatedCheck(input: Record<string, unknown>, signal: AbortSignal): Promise<z.infer<typeof Report>> {
   signal.throwIfAborted();
   if (!canCheckSource()) throw new RuntimeApplicationError("CHECK_UNAVAILABLE", "Isolated syntax checking requires the Windows desktop.");
   if (active >= 2) throw new RuntimeApplicationError("CHECK_BUSY", "Syntax checker is busy.");
@@ -63,6 +71,6 @@ export async function checkSource(source: string, options: NonNullable<ReturnTyp
       } catch (cause) { reject(cause); }
     });
     if (signal.aborted) abort();
-    else child.stdin.write(JSON.stringify({ node: process.execPath, source, ...options }) + "\n");
+    else child.stdin.write(JSON.stringify({ node: process.execPath, ...input }) + "\n");
   });
 }
