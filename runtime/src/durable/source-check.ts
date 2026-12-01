@@ -1,7 +1,13 @@
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { isAbsolute } from "node:path";
 import { z } from "zod";
+import type { createWorkspace } from "../handlers/workspace.js";
 import { RuntimeApplicationError } from "../protocol/errors.js";
+
+export const testSelection = z.object({ files: z.array(z.string().min(1).max(240)).min(1).max(12),
+  tests: z.array(z.string().min(1).max(240)).min(1).max(3), format: z.enum(["module", "commonjs"]).default("module") }).strict()
+  .refine(input => new Set(input.files.map(path => path.toLowerCase())).size === input.files.length && new Set(input.tests).size === input.tests.length && input.tests.every(path => input.files.includes(path)));
 
 const Report = z.object({ valid: z.boolean(), diagnostic: z.string().max(16000), truncated: z.boolean(), exitCode: z.number().int().nonnegative().optional() }).strict();
 const Reply = z.discriminatedUnion("ok", [
@@ -25,6 +31,33 @@ export async function testSources(files: { path: string; text: string }[], tests
   const report = await isolatedCheck({ files, tests, format }, signal);
   if (report.exitCode === undefined) throw new RuntimeApplicationError("CHECK_FAILED", "Test runner did not report an exit code.");
   return { ...report, exitCode: report.exitCode };
+}
+/** Read and revalidate the same bounded snapshots for model tests and proposal review. */
+export async function testWorkspace(workspace: ReturnType<typeof createWorkspace>, conversationId: number,
+  input: z.infer<typeof testSelection> & { grantId: string }, signal: AbortSignal, overlay?: { path: string; text: string }) {
+  const grant = workspace.authorized(conversationId, input.grantId, signal);
+  const files: { path: string; text: string }[] = [];
+  let bytes = 0;
+  for (const path of input.files) {
+    workspace.authorized(conversationId, input.grantId, signal);
+    if (path.split("/").some(part => part.startsWith("."))) throw new RuntimeApplicationError("WORKSPACE_PATH_DENIED", "Hidden paths are unavailable.");
+    if (!/\.(?:[mc]?js|json)$/.test(path) || path.toLowerCase() === "package.json") throw new RuntimeApplicationError("WORKSPACE_FILE_UNSUPPORTED", "Select JavaScript snapshots, not package configuration.");
+    const file = overlay?.path === path ? overlay : await workspace.read({ workspaceId: grant.workspaceId, path }, signal);
+    bytes += Buffer.byteLength(file.text);
+    if (bytes > 128 * 1024) throw new RuntimeApplicationError("WORKSPACE_FILE_TOO_LARGE", "Test snapshots exceed 128 KiB.");
+    files.push({ path, text: file.text });
+  }
+  if (!input.tests.every(path => /\.test\.[mc]?js$/.test(path))) throw new RuntimeApplicationError("INVALID_PARAMS", "Select explicit .test JavaScript files.");
+  workspace.authorized(conversationId, input.grantId, signal);
+  const report = await testSources(files, input.tests, input.format, signal);
+  for (const file of files) {
+    if (overlay?.path === file.path) continue; // The caller validates the proposal's original file and pending status.
+    const after = await workspace.read({ workspaceId: grant.workspaceId, path: file.path }, signal);
+    if (after.text !== file.text) throw new RuntimeApplicationError("WORKSPACE_FILE_CHANGED", "Snapshot source changed during testing.");
+  }
+  workspace.authorized(conversationId, input.grantId, signal);
+  return { tests: input.tests, format: input.format,
+    files: files.map(file => ({ path: file.path, sha256: createHash("sha256").update(file.text).digest("hex") })), ...report };
 }
 async function isolatedCheck(input: Record<string, unknown>, signal: AbortSignal): Promise<z.infer<typeof Report>> {
   signal.throwIfAborted();

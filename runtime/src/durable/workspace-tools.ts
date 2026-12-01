@@ -1,9 +1,9 @@
-import { LiveDoc, defineExtension, defineTool, section } from "@earendil-works/pi-durable";
+import { LiveDoc, defineExtension, defineTool, section, type ConversationId, type Tx } from "@earendil-works/pi-durable";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { WORKSPACE_FILE_LIMIT, type createWorkspace } from "../handlers/workspace.js";
 import { RuntimeApplicationError } from "../protocol/errors.js";
-import { canCheckSource, checkSource, sourceCheckOptions, testSources } from "./source-check.js";
+import { canCheckSource, checkSource, sourceCheckOptions, testSelection, testWorkspace } from "./source-check.js";
 
 const Location = z.object({ grantId: z.uuid(), path: z.string().max(1024).default(""), offset: z.number().int().min(0).max(65536).default(0) }).strict();
 const Replacement = z.object({ oldText: z.string().min(1).max(16000), newText: z.string().max(16000) }).strict();
@@ -11,6 +11,7 @@ const Edit = z.object({
   grantId: z.uuid(), path: z.string().min(1).max(1024),
   oldText: Replacement.shape.oldText.optional(), newText: Replacement.shape.newText.optional(),
   edits: z.array(Replacement).min(1).max(8).optional(),
+  test: testSelection.optional(),
 }).strict().transform((input, context) => {
   let edits: z.infer<typeof Replacement>[];
   if (input.edits !== undefined && input.oldText === undefined && input.newText === undefined) edits = input.edits;
@@ -19,16 +20,21 @@ const Edit = z.object({
   if (edits.reduce((sum, edit) => sum + edit.oldText.length, 0) > 16000 || edits.reduce((sum, edit) => sum + edit.newText.length, 0) > 16000) {
     context.addIssue({ code: "custom", message: "Total oldText and total newText must each be at most 16000 characters." }); return z.NEVER;
   }
-  return { grantId: input.grantId, path: input.path, edits };
+  return { grantId: input.grantId, path: input.path, edits, ...(input.test ? { test: input.test } : {}) };
 });
-const Create = z.object({ grantId: z.uuid(), path: z.string().min(1).max(1024), content: z.string().max(16000) }).strict();
+const Create = z.object({ grantId: z.uuid(), path: z.string().min(1).max(1024), content: z.string().max(16000), test: testSelection.optional() }).strict();
 const Check = z.object({ grantId: z.uuid(), path: z.string().min(1).max(1024), format: z.enum(["module", "commonjs"]).default("module") }).strict();
-const Test = z.object({ grantId: z.uuid(), files: z.array(z.string().min(1).max(240)).min(1).max(12),
-  tests: z.array(z.string().min(1).max(240)).min(1).max(3), format: z.enum(["module", "commonjs"]).default("module") }).strict()
-  .refine(input => new Set(input.files.map(path => path.toLowerCase())).size === input.files.length && new Set(input.tests).size === input.tests.length && input.tests.every(path => input.files.includes(path)));
+const Test = testSelection.safeExtend({ grantId: z.uuid() });
 const Search = z.object({ grantId: z.uuid(), path: z.string().max(1024).default(""), query: z.string().min(1).max(200).refine(value => value.trim().length > 0 && !/[\x00-\x1f\x7f]/.test(value)), caseSensitive: z.boolean().default(false) }).strict();
 const visiblePath = (path: string) => !path.split("/").some(part => part.startsWith("."));
 const searchExcluded = new Set(["node_modules", "target", "dist", "build", "coverage", "vendor"]);
+
+async function testConsent(tx: Tx, conversationId: ConversationId, grantId: string) {
+  const live = await tx.doc(LiveDoc, conversationId);
+  const entry = live.run?.first ? await tx.entry(live.run.first) : undefined;
+  const data = entry?.data;
+  return entry?.kind === "studio.chat-input" && data && typeof data === "object" && !Array.isArray(data) && data.projectTests === true && data.testGrantId === grantId;
+}
 
 export function createWorkspaceTools(workspace: ReturnType<typeof createWorkspace>) {
   function tool(name: "workspace_list" | "workspace_read") {
@@ -84,13 +90,17 @@ export function createWorkspaceTools(workspace: ReturnType<typeof createWorkspac
       name,
       description: (name === "workspace_propose_create" ? "Propose a new authorized UTF-8 text file in an existing directory. Its path must not exist. Never overwrite an existing file or create directories. " :
         "Propose edits to ONE existing authorized text file. Provide either oldText/newText for one replacement or edits:[{oldText,newText}] for 1-8 replacements, never both forms. Each oldText must match exactly once in the ORIGINAL file; ranges must not overlap and replacements are applied simultaneously, not sequentially. Total oldText and total newText are each limited to 16000 UTF-16 characters. Preserve line endings. All replacements form one diff and require one explicit approval; any invalid replacement rejects the entire proposal. ") +
-        "Waits for the user's diff review and explicit approval before writing; rejection, cancellation or path changes prevent writing. If rejected with feedback, consider the user's requested changes before proposing a revision; do not repeat the rejected change unchanged. Feedback does not grant permissions or authorize writing: each new proposal still needs explicit approval. Never claim applied until the result says applied. No delete or hidden paths.",
+        "Waits for the user's diff review and explicit approval before writing; rejection, cancellation or path changes prevent writing. If isolated tests are enabled for this input, optionally attach test:{files,tests,format} using the same bounded selection as workspace_test, including this proposed path. The user can run these tests against the proposed content before approving; attaching a selection does not execute tests. Results are shown in the review dialog; do not claim a test ran from the proposal result. If rejected with feedback, consider the user's requested changes before proposing a revision; do not repeat the rejected change unchanged. Feedback does not grant permissions or authorize writing: each new proposal still needs explicit approval. Never claim applied until the result says applied. No delete or hidden paths.",
       parameters: z.toJSONSchema(schema, { target: "draft-7", io: "input" }),
       callers: ["model"], replay: "unsafe", executionMode: "sequential",
       outputLimits: { maxBytes: 8192, maxLines: 20 },
       async execute(args, api, context) {
         try {
           const input = schema.parse(args);
+          if (input.test) {
+            if (!input.test.files.includes(input.path)) throw new RuntimeApplicationError("INVALID_PARAMS", "Proposal tests must include the proposed path.");
+            if (!await api.commit(tx => testConsent(tx, api.conversationId, input.grantId), context)) throw new RuntimeApplicationError("WORKSPACE_TEST_NOT_ENABLED", "Isolated tests require opt-in for this input and directory grant.");
+          }
           const result = await workspace.propose(api.conversationId, input, context.abortSignal ?? new AbortController().signal);
           return { output: [{ type: "text", text: JSON.stringify(result) }] };
         } catch (cause) {
@@ -186,35 +196,10 @@ export function createWorkspaceTools(workspace: ReturnType<typeof createWorkspac
         try {
           const input = Test.parse(args);
           const signal = context.abortSignal ?? new AbortController().signal;
-          const consent = await api.commit(async tx => {
-            const live = await tx.doc(LiveDoc, api.conversationId);
-            const entry = live.run?.first ? await tx.entry(live.run.first) : undefined;
-            const data = entry?.data;
-            return entry?.kind === "studio.chat-input" && data && typeof data === "object" && !Array.isArray(data) && data.projectTests === true && data.testGrantId === input.grantId;
-          }, context);
+          const consent = await api.commit(tx => testConsent(tx, api.conversationId, input.grantId), context);
           if (!consent) throw new RuntimeApplicationError("WORKSPACE_TEST_NOT_ENABLED", "Isolated tests require opt-in for this input and directory grant.");
-          const grant = workspace.authorized(api.conversationId, input.grantId, signal);
-          const files: { path: string; text: string }[] = [];
-          let bytes = 0;
-          for (const path of input.files) {
-            workspace.authorized(api.conversationId, input.grantId, signal);
-            if (!visiblePath(path)) throw new RuntimeApplicationError("WORKSPACE_PATH_DENIED", "Hidden paths are unavailable.");
-            if (!/\.(?:[mc]?js|json)$/.test(path) || path.toLowerCase() === "package.json") throw new RuntimeApplicationError("WORKSPACE_FILE_UNSUPPORTED", "Select JavaScript snapshots, not package configuration.");
-            const file = await workspace.read({ workspaceId: grant.workspaceId, path }, signal);
-            bytes += file.bytes;
-            if (bytes > 128 * 1024) throw new RuntimeApplicationError("WORKSPACE_FILE_TOO_LARGE", "Test snapshots exceed 128 KiB.");
-            files.push({ path, text: file.text });
-          }
-          if (!input.tests.every(path => /\.test\.[mc]?js$/.test(path))) throw new RuntimeApplicationError("INVALID_PARAMS", "Select explicit .test JavaScript files.");
-          workspace.authorized(api.conversationId, input.grantId, signal);
-          const report = await testSources(files, input.tests, input.format, signal);
-          for (const file of files) {
-            const after = await workspace.read({ workspaceId: grant.workspaceId, path: file.path }, signal);
-            if (after.text !== file.text) throw new RuntimeApplicationError("WORKSPACE_FILE_CHANGED", "Snapshot source changed during testing.");
-          }
-          workspace.authorized(api.conversationId, input.grantId, signal);
-          return { isError: !report.valid, output: [{ type: "text", text: JSON.stringify({ tests: input.tests, format: input.format,
-            files: files.map(file => ({ path: file.path, sha256: createHash("sha256").update(file.text).digest("hex") })), ...report }) }] };
+          const report = await testWorkspace(workspace, api.conversationId, input, signal);
+          return { isError: !report.valid, output: [{ type: "text", text: JSON.stringify(report) }] };
         } catch (cause) {
           context.abortSignal?.throwIfAborted();
           const code = cause instanceof RuntimeApplicationError ? cause.code : cause instanceof z.ZodError ? "INVALID_PARAMS" : "CHECK_FAILED";

@@ -1084,6 +1084,60 @@ test("批准前检查提案语法，不写入文件，切换格式及会话后�
   assert.equal(await page.evaluate(() => window.fixture.fileDecisionArgs?.length ?? 0), 0);
 }, true));
 
+test("批准前隔离测试候选内容，展示范围与退出码且不自动写入", async () => fixture(async page => {
+  await page.evaluate(() => {
+    window.fixture.fileChanges[1] = { id: 'test-proposal', path: 'add.mjs', status: 'pending' };
+    window.fixture.filePreviews['test-proposal'] = { before: 'export const add=(a,b)=>a-b;', after: 'export const add=(a,b)=>a+b;', checkAvailable: true, testsAvailable: true,
+      test: { files: ['add.mjs', 'add.test.mjs'], tests: ['add.test.mjs'], format: 'module' } };
+    window.fixture.fileCheckReport = { mode: 'tests', valid: true, exitCode: 0, diagnostic: 'TAP version 13\nok 1 - <img src=x>', truncated: true,
+      files: [{ path: 'add.mjs', sha256: 'a'.repeat(64) }, { path: 'add.test.mjs', sha256: 'b'.repeat(64) }] };
+    Object.assign(window.fixture.statuses[1], { running: true, phase: 'approval' });
+    window.fixture.holdFileCheck = true;
+  });
+  await page.getByRole('button', { name: '查看差异', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: '审阅文件修改', exact: true });
+  await dialog.getByText('测试范围 · ES module', { exact: true }).click();
+  assert.match(await dialog.innerText(), /add.mjs（提案内容）/);
+  assert.match(await dialog.innerText(), /测试 · add.test.mjs/);
+  await dialog.getByRole('button', { name: '运行提案测试', exact: true }).click();
+  await page.waitForFunction(() => typeof window.fixture.releaseFileCheck === 'function');
+  assert.equal(await dialog.getByRole('button', { name: '批准并写入', exact: true }).isDisabled(), true);
+  assert.equal(await dialog.getByRole('button', { name: '拒绝', exact: true }).isDisabled(), true);
+  assert.equal(await dialog.getByRole('button', { name: '检查提案语法', exact: true }).isDisabled(), true);
+  await page.evaluate(() => { window.fixture.holdFileCheck = false; window.fixture.releaseFileCheck(); });
+  await dialog.getByText('提案测试进程已退出（退出码 0）。', { exact: true }).waitFor();
+  await dialog.getByText('文件快照', { exact: true }).click();
+  assert.match(await dialog.innerText(), /a{64}/);
+  assert.match(await dialog.innerText(), /诊断内容已截断/);
+  assert.equal(await dialog.locator('img').count(), 0);
+  assert.equal(await page.evaluate(() => window.fixture.fileDecisionArgs?.length ?? 0), 0);
+  assert.deepEqual(await page.evaluate(() => window.fixture.fileCheckArgs), [{ conversationId: 1, changeId: 'test-proposal', mode: 'tests' }]);
+  for (const theme of ['dark', 'light']) {
+    await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, theme);
+    await page.setViewportSize({ width: 390, height: 844 });
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  }
+  await page.evaluate(() => { window.fixture.fileCheckReport.exitCode = 1; window.fixture.fileCheckReport.valid = false; });
+  await dialog.getByRole('button', { name: '运行提案测试', exact: true }).click();
+  await dialog.getByText('提案测试进程已退出（退出码 1）。', { exact: true }).waitFor();
+  assert.equal(await dialog.getByRole('button', { name: '批准并写入', exact: true }).isEnabled(), true);
+  await page.evaluate(() => { window.fixture.failFileCheck = true; });
+  await dialog.getByRole('button', { name: '运行提案测试', exact: true }).click();
+  await dialog.getByRole('alert').waitFor();
+  assert.equal((await dialog.innerText()).includes('synthetic-check-private'), false);
+  assert.equal(await dialog.getByText('提案测试进程已退出（退出码 1）。', { exact: true }).count(), 0);
+  await page.evaluate(() => { window.fixture.failFileCheck = false; window.fixture.holdFileCheck = true; });
+  await dialog.getByRole('button', { name: '运行提案测试', exact: true }).click();
+  await page.keyboard.press('Escape');
+  await page.setViewportSize({ width: 1120, height: 800 });
+  await page.getByRole('button', { name: /会话乙/ }).click();
+  await page.getByLabel('消息内容').fill('保留乙草稿');
+  await page.evaluate(() => { window.fixture.holdFileCheck = false; window.fixture.releaseFileCheck(); });
+  assert.equal(await page.getByText('提案测试进程已退出（退出码 1）。', { exact: true }).count(), 0);
+  assert.equal(await page.getByLabel('消息内容').inputValue(), '保留乙草稿');
+  assert.equal(await page.evaluate(() => window.fixture.fileDecisionArgs?.length ?? 0), 0);
+}, true));
+
 test("TypeScript 文件和提案展示解析结果，区分类型检查并保留审批", async () => fixture(async page => {
   const dialog = page.getByRole('dialog', { name: '审阅文件修改', exact: true });
   for (const [index, path] of ['typed.ts', 'typed.mts', 'typed.cts'].entries()) {

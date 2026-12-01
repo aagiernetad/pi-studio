@@ -221,6 +221,100 @@ test("isolated project tests bound inputs and withhold results after a source ch
   assert.equal(JSON.stringify(f.calls).includes("private-test-output"), false, "late diagnostics are never sent to the model after source or authorization changes");
 });
 
+test("proposal snapshot tests verify edits and new files before approval without writing them", { timeout: 30_000 }, async context => {
+  const f = await fixture(context);
+  const root = join(f.directory, "proposal-tests"); await mkdir(root);
+  const source = "export const add = (a,b) => a-b;";
+  await writeFile(join(root, "add.mjs"), source);
+  const testSource = (path: string) => `import test from 'node:test'; import assert from 'node:assert/strict'; import {add} from './${path}'; test('addition',()=>assert.equal(add(2,3),5));`;
+  await writeFile(join(root, "add.test.mjs"), testSource("add.mjs"));
+  const chosen = await f.request("workspace.open", { path: root }); assert.ok(chosen.success);
+  const allowed = await f.request("conversation.workspace.authorize", { conversationId: f.conversation.id, workspaceId: (chosen.result.workspace as { id: string }).id }); assert.ok(allowed.success);
+  const grantId = (allowed.result.grant as { id: string }).id;
+  const selection = { files: ["add.mjs", "add.test.mjs"], tests: ["add.test.mjs"] };
+  f.setTool("workspace_propose_edit", { grantId, path: "add.mjs", oldText: "a-b", newText: "a+b", test: selection });
+  const plain = await f.request("conversation.chat.submit", f.input()); assert.ok(plain.success); await f.settled(plain.result.submissionId);
+  assert.match(JSON.stringify(f.calls.at(-1)?.messages), /WORKSPACE_TEST_NOT_ENABLED/);
+  assert.equal(f.host.workspace.changeState(f.conversation.id), null);
+  if (!canCheckSource()) return;
+  for (const [path, after, approved, exitCode] of [
+    ["add.mjs", "export const add = (a,b) => a*b;", false, 1],
+    ["add.mjs", "export const add = (a,b) => a+b;", true, 0],
+    ["new.mjs", "export const add = (a,b) => a+b;", true, 0],
+  ] as const) {
+    const creating = path === "new.mjs";
+    const testPath = creating ? "new.test.mjs" : "add.test.mjs";
+    if (creating) await writeFile(join(root, testPath), testSource(path));
+    const test = { files: [path, testPath], tests: [testPath] };
+    f.setTool(creating ? "workspace_propose_create" : "workspace_propose_edit", { grantId, path, test,
+      ...(creating ? { content: after } : { oldText: source, newText: after }) });
+    const submitted = await f.request("conversation.chat.submit", { ...f.input("先测试提案再批准"), projectTests: true, testGrantId: grantId }); assert.ok(submitted.success);
+    const change = await f.pendingChange();
+    const input = { conversationId: f.conversation.id, changeId: change.id };
+    const preview = await f.request("conversation.workspace.change", input); assert.ok(preview.success);
+    assert.deepEqual(preview.result.test, { ...test, format: "module" }); assert.equal(preview.result.testsAvailable, true);
+    const result = await f.request("conversation.workspace.check", { ...input, mode: "tests" }); assert.ok(result.success);
+    assert.equal(result.result.mode, "tests"); assert.equal(result.result.exitCode, exitCode);
+    assert.match(String(result.result.diagnostic), exitCode === 0 ? /ok 1/ : /not ok/);
+    assert.equal((result.result.files as { sha256: string }[])[0]?.sha256, createHash("sha256").update(after).digest("hex"));
+    assert.equal(f.host.workspace.changeState(f.conversation.id)?.status, "pending");
+    if (creating) await assert.rejects(readFile(join(root, path)), { code: "ENOENT" });
+    else assert.equal(await readFile(join(root, path), "utf8"), source);
+    assert.ok((await f.request("conversation.workspace.decide", { ...input, approved })).success);
+    await f.settled(submitted.result.submissionId);
+    assert.equal(await readFile(join(root, path), "utf8"), approved ? after : source);
+    const decided = await f.request("conversation.workspace.check", { ...input, mode: "tests" });
+    assert.ok(!decided.success && decided.error.code === "WORKSPACE_CHANGE_DECIDED");
+  }
+});
+
+test("proposal snapshot tests withhold stale results and reject changed scope, source, status and authorization", { timeout: 30_000 }, async context => {
+  const f = await fixture(context);
+  if (!canCheckSource()) return;
+  const root = join(f.directory, "proposal-races"); await mkdir(root);
+  await writeFile(join(root, "index.mjs"), "export const value=1;");
+  await writeFile(join(root, "index.test.mjs"), "import test from 'node:test'; test('candidate-diagnostic',()=>{});");
+  const chosen = await f.request("workspace.open", { path: root }); assert.ok(chosen.success);
+  const allowed = await f.request("conversation.workspace.authorize", { conversationId: f.conversation.id, workspaceId: (chosen.result.workspace as { id: string }).id }); assert.ok(allowed.success);
+  const grantId = (allowed.result.grant as { id: string }).id;
+  const originalRead = f.host.workspace.read;
+  const test = { files: ["index.mjs", "index.test.mjs"], tests: ["index.test.mjs"] };
+  f.setTool("workspace_propose_edit", { grantId, path: "index.mjs", oldText: "1", newText: "2", test: { ...test, files: ["index.test.mjs"] } });
+  const invalid = await f.request("conversation.chat.submit", { ...f.input(), projectTests: true, testGrantId: grantId }); assert.ok(invalid.success); await f.settled(invalid.result.submissionId);
+  assert.match(JSON.stringify(f.calls.at(-1)?.messages), /INVALID_PARAMS/);
+  for (const scenario of ["no-selection", "source", "dependency", "decided", "created", "revoked"] as const) {
+    const creating = scenario === "created";
+    const path = creating ? "new.mjs" : "index.mjs";
+    await writeFile(join(root, "index.mjs"), "export const value=1;");
+    f.setTool(creating ? "workspace_propose_create" : "workspace_propose_edit", { grantId, path,
+      ...(creating ? { content: "export const value=2;" } : { oldText: "1", newText: "2" }),
+      ...(scenario === "no-selection" ? {} : { test: { ...test, files: [path, "index.test.mjs"] } }) });
+    const submitted = await f.request("conversation.chat.submit", { ...f.input(), projectTests: true, testGrantId: grantId }); assert.ok(submitted.success);
+    const change = await f.pendingChange();
+    const input = { conversationId: f.conversation.id, changeId: change.id, mode: "tests" };
+    const changedScope = await f.request("conversation.workspace.check", { ...input, files: ["other.mjs"] }); assert.ok(!changedScope.success && changedScope.error.code === "INVALID_PARAMS");
+    let reads = 0;
+    f.host.workspace.read = async (input, signal) => {
+      if (++reads === 2) {
+        if (scenario === "source") await writeFile(join(root, path), "export const value=3;");
+        if (scenario === "dependency") await writeFile(join(root, "index.test.mjs"), "// changed");
+        if (scenario === "created") await writeFile(join(root, path), "occupied");
+        if (scenario === "decided") f.host.workspace.decideChange(f.conversation.id, change.id, false, signal);
+        if (scenario === "revoked") f.host.workspace.revoke(f.conversation.id, grantId, signal);
+      }
+      return originalRead(input, signal);
+    };
+    const checked = await f.request("conversation.workspace.check", input);
+    f.host.workspace.read = originalRead;
+    const code = scenario === "no-selection" ? "WORKSPACE_TEST_NOT_ENABLED" : scenario === "decided" ? "WORKSPACE_CHANGE_DECIDED" : scenario === "created" ? "WORKSPACE_FILE_EXISTS" : scenario === "revoked" ? "WORKSPACE_NOT_AUTHORIZED" : "WORKSPACE_FILE_CHANGED";
+    assert.ok(!checked.success, scenario); assert.equal(checked.error.code, code, scenario);
+    assert.equal(JSON.stringify(checked).includes("candidate-diagnostic"), false);
+    if (scenario !== "revoked" && scenario !== "decided") assert.ok((await f.request("conversation.workspace.decide", { conversationId: f.conversation.id, changeId: change.id, approved: false })).success);
+    await f.settled(submitted.result.submissionId);
+    if (scenario === "dependency") await writeFile(join(root, "index.test.mjs"), "import test from 'node:test'; test('candidate-diagnostic',()=>{});");
+  }
+});
+
 test("task plans run through native tools, survive stop/restart and stay isolated across conversations, fork and reset", { timeout: 20_000 }, async context => {
   const f = await fixture(context);
   const plain = await f.request("conversation.chat.submit", f.input()); assert.ok(plain.success); await f.settled(plain.result.submissionId);

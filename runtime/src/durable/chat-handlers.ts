@@ -8,7 +8,7 @@ import { RuntimeHandlerRegistry } from "../handlers/registry.js";
 import { supportsConnectionTest } from "../handlers/provider-test.js";
 import { getUserConversation } from "./conversations.js";
 import type { DurableHost } from "./host.js";
-import { canCheckSource, checkSource, sourceCheckOptions } from "./source-check.js";
+import { canCheckSource, checkSource, sourceCheckOptions, testWorkspace } from "./source-check.js";
 import { analysisExtension } from "./analysis.js";
 import { admitCompaction, clearCompactionNotice, compactionState, priorCompaction, requireIdle } from "./compaction.js";
 import { PlanDoc, clearPlan, planExtension } from "./plan.js";
@@ -29,7 +29,7 @@ const ResetParams = ConversationParams.extend({ requestId: z.uuid() });
 const AuthorizeParams = ConversationParams.extend({ workspaceId: z.uuid() });
 const RevokeParams = ConversationParams.extend({ grantId: z.uuid() });
 const ChangeParams = ConversationParams.extend({ changeId: z.uuid() });
-const CheckChangeParams = ChangeParams.extend({ format: z.enum(["module", "commonjs"]).default("module") });
+const CheckChangeParams = ChangeParams.extend({ format: z.enum(["module", "commonjs"]).default("module"), mode: z.enum(["syntax", "tests"]).default("syntax") });
 const DecideParams = ChangeParams.extend({
   approved: z.boolean(),
   feedback: z.string().trim().min(1).max(1000).regex(/^[^\x00-\x08\x0b\x0c\x0e-\x1f\x7f]*$/).optional(),
@@ -78,13 +78,20 @@ export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: Dur
     const input = params(ChangeParams, request.params);
     const conversation = await visible(input.conversationId);
     const preview = host.workspace.changePreview(conversation.id, input.changeId, context.signal);
-    return { ...preview, checkAvailable: canCheckSource() && Boolean(sourceCheckOptions(preview.path, "module")) };
+    return { ...preview, checkAvailable: canCheckSource() && Boolean(sourceCheckOptions(preview.path, "module")), testsAvailable: canCheckSource() && Boolean(preview.test) };
   });
   registry.register("conversation.workspace.check", async (request, context) => {
     const input = params(CheckChangeParams, request.params);
     const conversation = await visible(input.conversationId);
     const preview = host.workspace.changePreview(conversation.id, input.changeId, context.signal);
     if (preview.status !== "pending") throw new RuntimeApplicationError("WORKSPACE_CHANGE_DECIDED", "Proposal is no longer pending.");
+    if (input.mode === "tests") {
+      if (!preview.test || !preview.test.files.includes(preview.path)) throw new RuntimeApplicationError("WORKSPACE_TEST_NOT_ENABLED", "This proposal has no test selection.");
+      const { grantId } = await host.workspace.validateChange(conversation.id, input.changeId, context.signal);
+      const report = await testWorkspace(host.workspace, conversation.id, { ...preview.test, grantId }, context.signal, { path: preview.path, text: preview.after });
+      await host.workspace.validateChange(conversation.id, input.changeId, context.signal);
+      return { mode: "tests", changeId: preview.id, path: preview.path, ...report };
+    }
     const options = sourceCheckOptions(preview.path, input.format);
     if (!options) throw new RuntimeApplicationError("WORKSPACE_FILE_UNSUPPORTED", "Only JavaScript and TypeScript proposals can be checked.");
     const report = await checkSource(preview.after, options, context.signal);

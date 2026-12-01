@@ -2,8 +2,9 @@ import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 
 export type FileChange = { id: string; path: string; operation?: "edit" | "create"; status: "pending" | "applying" | "applied" | "rejected" | "failed"; feedback?: string; editCount?: number };
-type Preview = FileChange & { before: string; after: string; checkAvailable?: boolean };
-type Check = { changeId: string; format: "module" | "commonjs"; language?: "javascript" | "typescript"; valid: boolean; diagnostic: string; truncated: boolean };
+type Preview = FileChange & { before: string; after: string; checkAvailable?: boolean; testsAvailable?: boolean; test?: { files: string[]; tests: string[]; format: "module" | "commonjs" } };
+type Check = { changeId: string; format: "module" | "commonjs"; language?: "javascript" | "typescript"; valid: boolean; diagnostic: string; truncated: boolean;
+  mode?: "tests"; exitCode?: number; files?: { path: string; sha256: string }[] };
 const labels = { pending: "待批准", applying: "写入中", applied: "已写入", rejected: "已拒绝", failed: "未完成，请检查文件与历史" };
 
 function Diff({ before, after }: { before: string; after: string }) {
@@ -34,6 +35,7 @@ export default function ConversationFileChange({ conversationId, change, locked,
   const [error, setError] = useState("");
   const [format, setFormat] = useState<"module" | "commonjs">("module");
   const [checking, setChecking] = useState(false);
+  const [checkMode, setCheckMode] = useState<"syntax" | "tests">("syntax");
   const [check, setCheck] = useState<Check | null>(null);
   const [checkError, setCheckError] = useState("");
   const [requestChanges, setRequestChanges] = useState(false);
@@ -73,15 +75,15 @@ export default function ConversationFileChange({ conversationId, change, locked,
       } catch { if (mounted.current) setError("决定结果尚未确认，请等待状态恢复；不要重复生成提案。"); }
     } finally { working.current = false; if (mounted.current) { setActing(false); onBusy(false); } }
   }
-  async function checkProposal() {
-    if (locked || checking || acting || loading || !preview?.checkAvailable || change.status !== "pending") return;
+  async function checkProposal(mode: "syntax" | "tests" = "syntax") {
+    if (locked || checking || acting || loading || !(mode === "tests" ? preview?.testsAvailable : preview?.checkAvailable) || change.status !== "pending") return;
     const current = ++checkVersion.current;
-    setChecking(true); setCheck(null); setCheckError("");
+    setChecking(true); setCheckMode(mode); setCheck(null); setCheckError("");
     try {
-      const result = await invoke<Check>("conversation_workspace_check", { input: { conversationId, changeId: change.id, format } });
+      const result = await invoke<Check>("conversation_workspace_check", { input: { conversationId, changeId: change.id, ...(mode === "tests" ? { mode } : { format }) } });
       if (mounted.current && current === checkVersion.current && result.changeId === change.id) setCheck(result);
     } catch {
-      if (mounted.current && current === checkVersion.current) setCheckError("语法检查未完成，请重试；提案或权限变化后需重新生成提案。");
+      if (mounted.current && current === checkVersion.current) setCheckError(`${mode === "tests" ? "提案测试" : "语法检查"}未完成，请重试；文件、提案或权限变化后需重新生成提案。`);
     } finally { if (mounted.current && current === checkVersion.current) setChecking(false); }
   }
   const statusLabel = change.status === "rejected" && change.feedback ? "已退回修改" : labels[change.status];
@@ -93,15 +95,19 @@ export default function ConversationFileChange({ conversationId, change, locked,
       {loading && <p role="status">正在读取差异...</p>}
       {preview && <><Diff before={preview.before} after={preview.after} />
         <details className="chat-notes"><summary>完整文件</summary>{change.operation !== "create" && <><p>原内容</p><pre className="transcript-content">{preview.before}</pre></>}<p>{change.operation === "create" ? "新文件" : "修改后"}</p><pre className="transcript-content">{preview.after}</pre></details></>}
-      {preview?.checkAvailable && change.status === "pending" && <div className="proposal-check">
+      {(preview?.checkAvailable || preview?.testsAvailable) && change.status === "pending" && <div className="proposal-check">
+        {preview.test && preview.testsAvailable && <details className="chat-notes"><summary>测试范围 · {preview.test.format === "module" ? "ES module" : "CommonJS"}</summary>
+          <pre className="transcript-content">{preview.test.files.map(path => `${preview.test!.tests.includes(path) ? "测试 · " : ""}${path}${path === change.path ? "（提案内容）" : ""}`).join("\n")}</pre></details>}
         <div className="provider-actions">
-          {/\.[jt]s$/i.test(change.path) && <label className="provider-field"><select aria-label="提案语法格式" value={format} disabled={locked || acting || checking} onChange={event => {
+          {preview.checkAvailable && /\.[jt]s$/i.test(change.path) && <label className="provider-field"><select aria-label="提案语法格式" value={format} disabled={locked || acting || checking} onChange={event => {
             setFormat(event.target.value as "module" | "commonjs"); checkVersion.current++; setCheck(null); setCheckError("");
           }}><option value="module">ES module</option><option value="commonjs">CommonJS</option></select></label>}
-          <button type="button" disabled={locked || acting || checking || loading} onClick={() => void checkProposal()}>{checking ? "正在检查提案..." : "检查提案语法"}</button>
+          {preview.checkAvailable && <button type="button" disabled={locked || acting || checking || loading} onClick={() => void checkProposal()}>{checking && checkMode === "syntax" ? "正在检查提案..." : "检查提案语法"}</button>}
+          {preview.testsAvailable && <button type="button" disabled={locked || acting || checking || loading} onClick={() => void checkProposal("tests")}>{checking && checkMode === "tests" ? "正在测试提案..." : "运行提案测试"}</button>}
         </div>
-        {check && <div role="status"><p>{check.language === "typescript" ? check.valid ? "TypeScript 解析通过，未检查类型。" : "TypeScript 解析未通过。" : check.valid ? "提案语法检查通过。" : "提案存在语法错误。"}</p>
-          {check.diagnostic && <pre className="transcript-content">{check.diagnostic}</pre>}{check.truncated && <p className="muted">诊断内容已截断。</p>}</div>}
+        {check && <div role="status"><p>{check.mode === "tests" ? `提案测试进程已退出（退出码 ${check.exitCode}）。` : check.language === "typescript" ? check.valid ? "TypeScript 解析通过，未检查类型。" : "TypeScript 解析未通过。" : check.valid ? "提案语法检查通过。" : "提案存在语法错误。"}</p>
+          {check.diagnostic && <pre className="transcript-content">{check.diagnostic}</pre>}{check.truncated && <p className="muted">诊断内容已截断。</p>}
+          {check.mode === "tests" && check.files && <details className="chat-notes"><summary>文件快照</summary><pre className="transcript-content">{check.files.map(file => `${file.path} · ${file.sha256}`).join("\n")}</pre></details>}</div>}
         {checkError && <p className="error" role="alert">{checkError}</p>}
       </div>}
       {change.status === "pending" && requestChanges && <textarea className="proposal-feedback" aria-label="修改意见" placeholder="告诉助手如何修改..." rows={3} maxLength={1000} autoFocus

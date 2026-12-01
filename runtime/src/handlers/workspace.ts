@@ -21,6 +21,7 @@ type Change = {
   status: "pending" | "applying" | "applied" | "rejected" | "failed";
   feedback?: string;
   editCount?: number;
+  test?: { files: string[]; tests: string[]; format: "module" | "commonjs" };
   decide: (approved: boolean) => void;
 };
 function fail(code: string): never { throw new RuntimeApplicationError(code, "Workspace operation could not be completed."); }
@@ -193,7 +194,7 @@ export function createWorkspace() {
     }
     fail("WORKSPACE_FILE_EXISTS");
   }
-  async function propose(conversationId: number, input: { grantId: string; path: string } & ({ edits: { oldText: string; newText: string }[] } | { content: string }), signal: AbortSignal) {
+  async function propose(conversationId: number, input: { grantId: string; path: string; test?: Change["test"] } & ({ edits: { oldText: string; newText: string }[] } | { content: string }), signal: AbortSignal) {
     const grant = authorized(conversationId, input.grantId, signal);
     if (input.path.split("/").some(part => part.startsWith("."))) fail("WORKSPACE_PATH_DENIED");
     const previous = changes.get(conversationId);
@@ -230,7 +231,8 @@ export function createWorkspace() {
     authorized(conversationId, grant.id, signal);
     let decide = (_approved: boolean) => {};
     const decision = new Promise<boolean>(resolve => { decide = resolve; });
-    const change: Change = { id: randomUUID(), grantId: grant.id, path: input.path, before, after, operation: creating ? "create" : "edit", status: "pending", decide, ...editCount };
+    const change: Change = { id: randomUUID(), grantId: grant.id, path: input.path, before, after, operation: creating ? "create" : "edit", status: "pending", decide, ...editCount,
+      ...(input.test ? { test: structuredClone(input.test) } : {}) };
     changes.set(conversationId, change);
     const abort = () => decide(false);
     signal.addEventListener("abort", abort, { once: true });
@@ -279,7 +281,22 @@ export function createWorkspace() {
       const change = changes.get(conversationId);
       if (!change || change.id !== changeId) fail("WORKSPACE_CHANGE_NOT_FOUND");
       authorized(conversationId, change.grantId, signal);
-      return { ...changeState(conversationId)!, before: change.before, after: change.after };
+      return { ...changeState(conversationId)!, before: change.before, after: change.after, ...(change.test ? { test: structuredClone(change.test) } : {}) };
+    },
+    async validateChange(conversationId: number, changeId: string, signal: AbortSignal) {
+      const change = changes.get(conversationId);
+      if (!change || change.id !== changeId) fail("WORKSPACE_CHANGE_NOT_FOUND");
+      const grant = authorized(conversationId, change.grantId, signal);
+      const pending = () => { if (change.status !== "pending") fail("WORKSPACE_CHANGE_DECIDED"); };
+      pending();
+      if (change.operation === "create") await creationTarget(current(grant.workspaceId, signal), change.path, signal);
+      else {
+        const file = await readVerified({ workspaceId: grant.workspaceId, path: change.path }, signal);
+        if (file.text !== change.before) fail("WORKSPACE_FILE_CHANGED");
+      }
+      authorized(conversationId, change.grantId, signal);
+      pending();
+      return { grantId: change.grantId };
     },
     decideChange(conversationId: number, changeId: string, approved: boolean, signal: AbortSignal, feedback?: string) {
       const change = changes.get(conversationId);
