@@ -452,6 +452,7 @@ pre,code,kbd { font-family:var(--mono-font); }
 .file-change-dialog { inset:0; margin:auto; width:800px; max-height:calc(100vh - 24px); }
 .file-change-dialog header strong { overflow-wrap:anywhere; min-width:0; }
 .file-change-dialog footer { flex-wrap:wrap; align-items:center; }
+.proposal-feedback { display:block; width:100%; min-height:84px; margin:12px 0; resize:vertical; }
 .file-diff { max-height:45vh; overflow:auto; tab-size:4; font:12px/1.7 var(--code-font,monospace); background:var(--field); padding:12px; border-radius:var(--r); }
 .file-diff span { display:block; min-width:max-content; }
 .diff-removed { background:color-mix(in srgb,#ed7575 12%,transparent); color:var(--text); }

@@ -80,7 +80,8 @@ function modelText(value: unknown): string | null {
               (typeof value.diagnostic === "string" && value.diagnostic ? "\n" + value.diagnostic : "") + (value.truncated ? "\n（诊断内容已截断）" : "")); continue;
           }
           if ((record.toolName === "workspace_propose_edit" || record.toolName === "workspace_propose_create") && typeof value.path === "string" && (value.status === "applied" || value.status === "rejected")) {
-            text.push(value.path + (value.status === "applied" ? value.operation === "create" ? "：已批准并新建。" : "：已批准并写入。" : "：已拒绝，文件未修改。")); continue;
+            text.push(value.path + (value.status === "applied" ? value.operation === "create" ? "：已批准并新建。" : "：已批准并写入。" :
+              typeof value.feedback === "string" && value.feedback ? "：已退回修改，文件未修改。\n修改意见：\n" + value.feedback : "：已拒绝，文件未修改。")); continue;
           }
           if (typeof value.text === "string") { text.push(value.text + (value.nextOffset !== null ? "\n（部分内容）" : "")); continue; }
           if (Array.isArray(value.items)) { text.push(value.items.map(item => typeof item?.name === "string" ? item.name + (item.kind === "directory" ? "/" : "") : "").join("\n") +

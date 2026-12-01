@@ -28,7 +28,10 @@ const AuthorizeParams = ConversationParams.extend({ workspaceId: z.uuid() });
 const RevokeParams = ConversationParams.extend({ grantId: z.uuid() });
 const ChangeParams = ConversationParams.extend({ changeId: z.uuid() });
 const CheckChangeParams = ChangeParams.extend({ format: z.enum(["module", "commonjs"]).default("module") });
-const DecideParams = ChangeParams.extend({ approved: z.boolean() });
+const DecideParams = ChangeParams.extend({
+  approved: z.boolean(),
+  feedback: z.string().trim().min(1).max(1000).regex(/^[^\x00-\x08\x0b\x0c\x0e-\x1f\x7f]*$/).optional(),
+}).refine(input => !input.approved || input.feedback === undefined);
 const resumableReasons = new Set(["aborted", "model_error", "interrupted", "restart_limit", "no_model", "turn_limit"]);
 
 export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: DurableHost): void {
@@ -90,7 +93,7 @@ export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: Dur
   registry.register("conversation.workspace.decide", async (request, context) => {
     const input = params(DecideParams, request.params);
     const conversation = await visible(input.conversationId);
-    const result = host.workspace.decideChange(conversation.id, input.changeId, input.approved, context.signal);
+    const result = host.workspace.decideChange(conversation.id, input.changeId, input.approved, context.signal, input.feedback);
     context.emit("conversation.workspace.changed", { conversationId: conversation.id });
     return result;
   });

@@ -170,6 +170,7 @@ async function fixture(run, withChat = false) {
             const change = state.fileChanges[args.input.conversationId];
             if (change.id !== args.input.changeId) throw 'WORKSPACE_CHANGE_NOT_FOUND: synthetic-file-private';
             change.status = args.input.approved ? 'applied' : 'rejected';
+            if (args.input.feedback !== undefined) change.feedback = args.input.feedback;
             const result = { change: structuredClone(change) };
             Object.assign(chatStatus(args.input.conversationId), { running: false, phase: null });
             if (state.holdFileDecisionReply) await new Promise(resolve => { state.releaseFileDecision = resolve; });
@@ -908,6 +909,75 @@ test("文件修改与新建先读取完整差异才可批准，丢失回复核�
   await page.getByRole('button', { name: '刷新历史', exact: true }).click();
   await page.getByText('新建提案', { exact: true }).waitFor();
   await page.getByText('docs/new.md：已批准并新建。', { exact: true }).waitFor();
+}, true));
+
+test("退回文件提案附带修改意见，丢失回复可核对且不串草稿与新提案", async () => fixture(async page => {
+  const feedback = '保留原有接口，只补充错误处理。\n<img src=x> **按纯文本显示**';
+  await page.getByLabel('消息内容').fill('保留当前草稿');
+  await page.evaluate(() => {
+    window.fixture.fileChanges[1] = { id: 'feedback-one', path: 'README.md', status: 'pending' };
+    window.fixture.filePreviews['feedback-one'] = { before: '原内容', after: '待审阅内容' };
+    Object.assign(window.fixture.statuses[1], { running: true, phase: 'approval' });
+  });
+  await page.getByRole('button', { name: '查看差异', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: '审阅文件修改', exact: true });
+  await dialog.getByLabel('文件差异', { exact: true }).waitFor();
+  assert.equal(await dialog.getByLabel('修改意见', { exact: true }).count(), 0);
+  await dialog.getByRole('button', { name: '提出修改', exact: true }).click();
+  const editor = dialog.getByLabel('修改意见', { exact: true });
+  const sendFeedback = dialog.getByRole('button', { name: '退回修改', exact: true });
+  await editor.waitFor(); assert.equal(await editor.evaluate(element => element === document.activeElement), true);
+  await editor.fill('   '); assert.equal(await sendFeedback.isDisabled(), true);
+  assert.equal(await editor.getAttribute('maxlength'), '1000');
+  await editor.fill(feedback);
+  await dialog.getByRole('button', { name: '取消', exact: true }).click();
+  assert.equal(await dialog.getByRole('button', { name: '批准并写入', exact: true }).isEnabled(), true);
+  assert.equal(await page.evaluate(() => window.fixture.fileDecisionArgs?.length ?? 0), 0);
+  await dialog.getByRole('button', { name: '提出修改', exact: true }).click();
+  assert.equal(await editor.inputValue(), feedback);
+  for (const theme of ['light', 'dark']) {
+    await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, theme);
+    await page.setViewportSize({ width: 390, height: 844 });
+    const box = await dialog.boundingBox();
+    assert.ok(box.x >= 0 && box.x + box.width <= 390 && box.y >= 0 && box.y + box.height <= 844);
+    assert.equal(await sendFeedback.isVisible(), true);
+  }
+  await editor.fill('  ' + feedback + '  ');
+  await page.evaluate(() => { window.fixture.loseFileDecisionReply = true; });
+  await sendFeedback.click();
+  await dialog.getByText('已退回修改', { exact: true }).waitFor();
+  assert.equal(await dialog.getByLabel('已发送的修改意见', { exact: true }).innerText(), feedback);
+  assert.equal(await dialog.getByLabel('已发送的修改意见', { exact: true }).locator('img, strong').count(), 0);
+  assert.equal(await dialog.getByRole('alert').count(), 0);
+  assert.deepEqual(await page.evaluate(() => window.fixture.fileDecisionArgs), [{ conversationId: 1, changeId: 'feedback-one', approved: false, feedback }]);
+  await page.keyboard.press('Escape');
+  assert.equal(await page.getByLabel('消息内容').inputValue(), '保留当前草稿');
+  await page.evaluate(feedback => {
+    window.fixture.entries[1] = [
+      { id: 3, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'workspace_propose_edit', content: [{ type: 'text', text: JSON.stringify({ path: 'README.md', status: 'rejected', feedback }) }] }] },
+      { id: 4, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'workspace_propose_create', content: [{ type: 'text', text: JSON.stringify({ path: 'guide.md', status: 'rejected', feedback }) }] }] },
+      { id: 5, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'workspace_propose_edit', content: [{ type: 'text', text: JSON.stringify({ path: 'old.md', status: 'rejected' }) }] }] },
+    ];
+    window.fixture.fileChanges[1] = { id: 'feedback-two', path: 'guide.md', operation: 'create', status: 'pending' };
+    window.fixture.filePreviews['feedback-two'] = { before: '', after: '修订内容' };
+  }, feedback);
+  await page.getByRole('button', { name: '刷新历史', exact: true }).click();
+  const transcript = page.locator('.transcript-list');
+  await transcript.getByText('old.md：已拒绝，文件未修改。', { exact: true }).waitFor();
+  assert.equal(await transcript.locator('pre.transcript-content').filter({ hasText: feedback }).count(), 2);
+  assert.equal(await transcript.locator('img').count(), 0);
+  await page.getByTitle('guide.md', { exact: true }).waitFor();
+  await page.getByRole('button', { name: '查看差异', exact: true }).click();
+  await dialog.getByRole('button', { name: '提出修改', exact: true }).click();
+  assert.equal(await editor.inputValue(), '');
+  await editor.fill('未发送的甲会话意见');
+  await page.keyboard.press('Escape');
+  await page.setViewportSize({ width: 1280, height: 850 });
+  await page.getByRole('button', { name: /会话乙/ }).click();
+  await page.getByLabel('消息内容').fill('乙草稿');
+  assert.equal(await page.getByLabel('修改意见', { exact: true }).count(), 0);
+  assert.equal(await page.evaluate(() => window.fixture.fileDecisionArgs.length), 1);
+  assert.equal(await page.getByLabel('消息内容').inputValue(), '乙草稿');
 }, true));
 
 test("批准前检查提案语法，不写入文件，切换格式及会话后不保留过期诊断", async () => fixture(async page => {

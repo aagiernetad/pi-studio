@@ -950,6 +950,66 @@ test("native file edits await explicit review, bind the conversation and apply o
   assert.ok(history.success); assert.match(JSON.stringify(history.result), /pi.tool-result.*applied/);
 });
 
+test("file review feedback reaches the native assistant once, revisions require approval and history survives restart", { timeout: 20_000 }, async context => {
+  const f = await fixture(context);
+  const root = join(f.directory, "project"); await mkdir(root);
+  await writeFile(join(root, "README.md"), "原内容\r\n");
+  const chosen = await f.request("workspace.open", { path: root }); assert.ok(chosen.success);
+  const allowed = await f.request("conversation.workspace.authorize", { conversationId: f.conversation.id, workspaceId: (chosen.result.workspace as { id: string }).id }); assert.ok(allowed.success);
+  const grantId = (allowed.result.grant as { id: string }).id;
+  const feedback = "保留原有排版，只补充中文说明。\n<img src=x> 不代表写入授权。";
+  for (const operation of ["edit", "create"] as const) {
+    const path = operation === "edit" ? "README.md" : "guide.md";
+    const tool = operation === "edit" ? "workspace_propose_edit" : "workspace_propose_create";
+    const input = (text: string) => ({ grantId, path, ...(operation === "edit" ? { oldText: "原内容", newText: text } : { content: text }) });
+    f.setTool(tool, input("未审阅内容"));
+    const submitted = await f.request("conversation.chat.submit", f.input("审阅后按意见修改")); assert.ok(submitted.success);
+    const first = await f.pendingChange();
+    const decision = { conversationId: f.conversation.id, changeId: first.id, approved: false, feedback };
+    if (operation === "edit") {
+      for (const invalid of ["", "  ", "x".repeat(1001), "bad\u0000feedback", "bad\u007ffeedback", 42]) {
+        const result = await f.request("conversation.workspace.decide", { ...decision, feedback: invalid });
+        assert.ok(!result.success && result.error.code === "INVALID_PARAMS");
+      }
+      const approveWithFeedback = await f.request("conversation.workspace.decide", { ...decision, approved: true });
+      assert.ok(!approveWithFeedback.success && approveWithFeedback.error.code === "INVALID_PARAMS");
+      const other = await createUserConversation(f.host.harness, randomUUID(), "另一会话");
+      const foreign = await f.request("conversation.workspace.decide", { ...decision, conversationId: other.id });
+      assert.ok(!foreign.success && foreign.error.code === "WORKSPACE_CHANGE_NOT_FOUND");
+      assert.equal(f.calls.length, 1, "invalid decisions do not release the waiting native tool");
+    }
+    f.setTool(tool, input("修改后的中文说明"));
+    const [decided, duplicate, conflict] = await Promise.all([
+      f.request("conversation.workspace.decide", { ...decision, feedback: "  " + feedback + "  " }),
+      f.request("conversation.workspace.decide", decision),
+      f.request("conversation.workspace.decide", { ...decision, feedback: "不能覆盖首次意见" }),
+    ]);
+    assert.ok(decided.success && duplicate.success);
+    assert.equal((decided.result.change as { feedback: string }).feedback, feedback);
+    assert.ok(!conflict.success && conflict.error.code === "WORKSPACE_CHANGE_DECIDED");
+    const revision = await f.pendingChange();
+    assert.notEqual(revision.id, first.id);
+    assert.equal((await f.request("conversation.chat.status", { conversationId: f.conversation.id })).success, true);
+    const messages = f.calls.at(-1)?.messages as { role?: string; content?: unknown }[];
+    const returned = messages.filter(message => message.role === "tool").map(message => {
+      assert.equal(typeof message.content, "string");
+      return JSON.parse(message.content as string) as { changeId: string; status: string; feedback?: string };
+    }).find(result => result.changeId === first.id);
+    assert.deepEqual(returned, { changeId: first.id, path, operation, status: "rejected", feedback });
+    if (operation === "edit") assert.equal(await readFile(join(root, path), "utf8"), "原内容\r\n");
+    else await assert.rejects(readFile(join(root, path)), { code: "ENOENT" });
+    const approve = await f.request("conversation.workspace.decide", { conversationId: f.conversation.id, changeId: revision.id, approved: true }); assert.ok(approve.success);
+    assert.equal((await f.settled(submitted.result.submissionId)).status, "done");
+    assert.equal(await readFile(join(root, path), "utf8"), "修改后的中文说明" + (operation === "edit" ? "\r\n" : ""));
+  }
+  assert.equal(f.calls.length, 6, "one rejection and one revision share the original tool budget, with no duplicate sends");
+  await f.reopen();
+  const history = await f.request("conversation.entries", { conversationId: f.conversation.id, limit: 20 }); assert.ok(history.success);
+  const results = (history.result.items as { model?: { role?: string; content?: { type: string; text?: string }[] }[] }[]).flatMap(entry => entry.model ?? [])
+    .filter(message => message.role === "toolResult").flatMap(message => message.content ?? []).filter(part => part.type === "text").map(part => JSON.parse(part.text ?? "null") as { feedback?: string });
+  assert.equal(results.filter(result => result.feedback === feedback).length, 2, "feedback is persisted in native ToolResults for both proposal kinds");
+});
+
 test("native create proposals publish only after approval, never overwrite occupied paths and keep directory boundaries", { timeout: 20_000 }, async context => {
   const f = await fixture(context);
   const root = join(f.directory, "project"); await mkdir(root); await mkdir(join(root, "docs"));
@@ -1018,12 +1078,16 @@ test("file proposals reject stale content and ambiguous edits; rejection, revoca
   assert.match(JSON.stringify(f.calls.at(-1)?.messages), /rejected/);
   const revoked = await start();
   await f.request("conversation.workspace.revoke", { conversationId: f.conversation.id, grantId });
+  const revokedFeedback = await f.request("conversation.workspace.decide", { conversationId: f.conversation.id, changeId: revoked.change.id, approved: false, feedback: "撤销后的意见不能恢复授权" });
+  assert.ok(!revokedFeedback.success && revokedFeedback.error.code === "WORKSPACE_CHANGE_NOT_FOUND");
   await f.settled(revoked.submissionId);
   assert.equal(f.host.workspace.changeState(f.conversation.id), null);
   await authorize();
   const stopped = await start();
   await f.request("conversation.chat.abort", { conversationId: f.conversation.id });
   await f.settled(stopped.submissionId);
+  const stoppedFeedback = await f.request("conversation.workspace.decide", { conversationId: f.conversation.id, changeId: stopped.change.id, approved: false, feedback: "停止后不继续" });
+  assert.ok(!stoppedFeedback.success && stoppedFeedback.error.code === "WORKSPACE_CHANGE_DECIDED");
   const interrupted = await start();
   await f.reopen(); await f.settled(interrupted.submissionId);
   assert.equal(f.host.workspace.changeState(f.conversation.id), null);

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 
-export type FileChange = { id: string; path: string; operation?: "edit" | "create"; status: "pending" | "applying" | "applied" | "rejected" | "failed" };
+export type FileChange = { id: string; path: string; operation?: "edit" | "create"; status: "pending" | "applying" | "applied" | "rejected" | "failed"; feedback?: string };
 type Preview = FileChange & { before: string; after: string; checkAvailable?: boolean };
 type Check = { changeId: string; format: "module" | "commonjs"; language?: "javascript" | "typescript"; valid: boolean; diagnostic: string; truncated: boolean };
 const labels = { pending: "待批准", applying: "写入中", applied: "已写入", rejected: "已拒绝", failed: "未完成，请检查文件与历史" };
@@ -36,7 +36,10 @@ export default function ConversationFileChange({ conversationId, change, locked,
   const [checking, setChecking] = useState(false);
   const [check, setCheck] = useState<Check | null>(null);
   const [checkError, setCheckError] = useState("");
+  const [requestChanges, setRequestChanges] = useState(false);
+  const [feedback, setFeedback] = useState("");
   useEffect(() => { checkVersion.current++; setChecking(false); setCheck(null); setCheckError(""); }, [change.status]);
+  useEffect(() => { if (change.status !== "pending") { setRequestChanges(false); setFeedback(""); } }, [change.status]);
   useEffect(() => { mounted.current = true; return () => {
     mounted.current = false; dialog.current?.close();
     if (working.current) onBusy(false);
@@ -50,11 +53,13 @@ export default function ConversationFileChange({ conversationId, change, locked,
     } catch { if (mounted.current && current === version.current) setError("差异读取失败，请刷新；权限失效后需重新生成提案。"); }
     finally { if (mounted.current && current === version.current) setLoading(false); }
   }
-  async function decide(approved: boolean) {
+  async function decide(approved: boolean, feedback?: string) {
     if (working.current || locked || checking || change.status !== "pending" || (approved && (!preview || loading))) return;
+    if (feedback !== undefined && !feedback.trim()) return;
     working.current = true; setActing(true); setError(""); onBusy(true);
     try {
-      const result = await invoke<{ change: FileChange }>("conversation_workspace_decide", { input: { conversationId, changeId: change.id, approved } });
+      const result = await invoke<{ change: FileChange }>("conversation_workspace_decide", { input: { conversationId, changeId: change.id, approved,
+        ...(feedback !== undefined ? { feedback: feedback.trim() } : {}) } });
       if (mounted.current && result.change.id === change.id) onChange(result.change);
     } catch {
       try {
@@ -79,8 +84,9 @@ export default function ConversationFileChange({ conversationId, change, locked,
       if (mounted.current && current === checkVersion.current) setCheckError("语法检查未完成，请重试；提案或权限变化后需重新生成提案。");
     } finally { if (mounted.current && current === checkVersion.current) setChecking(false); }
   }
+  const statusLabel = change.status === "rejected" && change.feedback ? "已退回修改" : labels[change.status];
   return <div className="file-change" aria-label="文件修改提案">
-    <span className="file-change-path" title={change.path}>{change.path}</span><span>{labels[change.status]}</span>
+    <span className="file-change-path" title={change.path}>{change.path}</span><span>{statusLabel}</span>
     <button ref={trigger} type="button" onClick={() => { dialog.current?.showModal(); if (!preview) void load(); }}>查看差异</button>
     <dialog ref={dialog} className="context-usage-dialog file-change-dialog" aria-label="审阅文件修改" onClose={() => trigger.current?.focus()}>
       <header><strong>{change.operation === "create" ? "新建 · " : ""}{change.path}</strong><button type="button" aria-label="关闭文件差异" onClick={() => dialog.current?.close()}>×</button></header>
@@ -98,9 +104,15 @@ export default function ConversationFileChange({ conversationId, change, locked,
           {check.diagnostic && <pre className="transcript-content">{check.diagnostic}</pre>}{check.truncated && <p className="muted">诊断内容已截断。</p>}</div>}
         {checkError && <p className="error" role="alert">{checkError}</p>}
       </div>}
-      <footer><span role="status">{labels[change.status]}</span><div className="provider-actions">
-        {change.status === "pending" && <><button type="button" disabled={locked || acting || checking} onClick={() => void decide(false)}>拒绝</button>
-          <button type="button" className="primary" disabled={locked || acting || checking || loading || !preview} onClick={() => void decide(true)}>批准并写入</button></>}
+      {change.status === "pending" && requestChanges && <textarea className="proposal-feedback" aria-label="修改意见" placeholder="告诉助手如何修改..." rows={3} maxLength={1000} autoFocus
+        value={feedback} disabled={locked || acting || checking} onChange={event => setFeedback(event.target.value)} />}
+      {change.status === "rejected" && change.feedback && <pre className="transcript-content" aria-label="已发送的修改意见">{change.feedback}</pre>}
+      <footer><span role="status">{statusLabel}</span><div className="provider-actions">
+        {change.status === "pending" && (requestChanges ? <><button type="button" disabled={locked || acting || checking} onClick={() => setRequestChanges(false)}>取消</button>
+          <button type="button" className="primary" disabled={locked || acting || checking || !feedback.trim()} onClick={() => void decide(false, feedback)}>退回修改</button></> : <>
+          <button type="button" disabled={locked || acting || checking} onClick={() => void decide(false)}>拒绝</button>
+          <button type="button" disabled={locked || acting || checking} onClick={() => setRequestChanges(true)}>提出修改</button>
+          <button type="button" className="primary" disabled={locked || acting || checking || loading || !preview} onClick={() => void decide(true)}>批准并写入</button></>)}
         {!preview && !loading && <button type="button" onClick={() => void load()}>刷新差异</button>}
       </div></footer>
       <p className="context-basis muted">{change.operation === "create" ? "仅新建此文件，同名路径已存在时拒绝写入。" : "仅替换此文件，原内容已变化时拒绝写入。"}写入开始后停止或撤销可能无法撤回。</p>

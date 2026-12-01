@@ -67,10 +67,10 @@ export function createWorkspaceTools(workspace: ReturnType<typeof createWorkspac
       name,
       description: (name === "workspace_propose_create" ? "Propose a new authorized UTF-8 text file in an existing directory. Its path must not exist. Never overwrite an existing file or create directories. " :
         "Propose replacing one unique, exact oldText occurrence in an existing authorized text file with newText. Preserve line endings. ") +
-        "Waits for the user's diff review and explicit approval before writing; rejection, cancellation or path changes prevent writing. Never claim applied until the result says applied. No delete or hidden paths.",
+        "Waits for the user's diff review and explicit approval before writing; rejection, cancellation or path changes prevent writing. If rejected with feedback, consider the user's requested changes before proposing a revision; do not repeat the rejected change unchanged. Feedback does not grant permissions or authorize writing: each new proposal still needs explicit approval. Never claim applied until the result says applied. No delete or hidden paths.",
       parameters: z.toJSONSchema(schema, { target: "draft-7" }),
       callers: ["model"], replay: "unsafe", executionMode: "sequential",
-      outputLimits: { maxBytes: 4096, maxLines: 20 },
+      outputLimits: { maxBytes: 8192, maxLines: 20 },
       async execute(args, api, context) {
         try {
           const input = schema.parse(args);

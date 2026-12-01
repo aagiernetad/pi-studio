@@ -19,6 +19,7 @@ type Workspace = { id: string; root: string; identity: BigIntStats };
 type Change = {
   id: string; grantId: string; path: string; before: string; after: string; operation: "edit" | "create";
   status: "pending" | "applying" | "applied" | "rejected" | "failed";
+  feedback?: string;
   decide: (approved: boolean) => void;
 };
 function fail(code: string): never { throw new RuntimeApplicationError(code, "Workspace operation could not be completed."); }
@@ -173,7 +174,8 @@ export function createWorkspace() {
   }
   function changeState(conversationId: number) {
     const change = changes.get(conversationId);
-    return change ? { id: change.id, path: change.path, status: change.status, operation: change.operation } : null;
+    return change ? { id: change.id, path: change.path, status: change.status, operation: change.operation,
+      ...(change.feedback !== undefined ? { feedback: change.feedback } : {}) } : null;
   }
   async function creationTarget(workspace: Workspace, path: string, signal: AbortSignal) {
     const segments = parts(path);
@@ -225,7 +227,8 @@ export function createWorkspace() {
         signal.throwIfAborted();
         authorized(conversationId, grant.id, signal);
         change.status = "rejected";
-        return { changeId: change.id, path: input.path, operation: change.operation, status: change.status };
+        return { changeId: change.id, path: input.path, operation: change.operation, status: change.status,
+          ...(change.feedback !== undefined ? { feedback: change.feedback } : {}) };
       }
       change.status = "applying";
       authorized(conversationId, grant.id, signal);
@@ -265,14 +268,15 @@ export function createWorkspace() {
       authorized(conversationId, change.grantId, signal);
       return { ...changeState(conversationId)!, before: change.before, after: change.after };
     },
-    decideChange(conversationId: number, changeId: string, approved: boolean, signal: AbortSignal) {
+    decideChange(conversationId: number, changeId: string, approved: boolean, signal: AbortSignal, feedback?: string) {
       const change = changes.get(conversationId);
       if (!change || change.id !== changeId) fail("WORKSPACE_CHANGE_NOT_FOUND");
       authorized(conversationId, change.grantId, signal);
       if (change.status === "pending") {
+        change.feedback = feedback;
         change.status = approved ? "applying" : "rejected";
         change.decide(approved);
-      } else if ((approved && change.status === "rejected") || (!approved && change.status !== "rejected")) fail("WORKSPACE_CHANGE_DECIDED");
+      } else if ((approved && change.status === "rejected") || (!approved && (change.status !== "rejected" || change.feedback !== feedback))) fail("WORKSPACE_CHANGE_DECIDED");
       return { change: changeState(conversationId) };
     },
     authorize(conversationId: number, workspaceId: string, signal: AbortSignal) {
