@@ -683,10 +683,12 @@ test("分析助手默认关闭，未知提交保留开关，独立结果与用�
   assert.deepEqual(inputs[0], inputs[1]); assert.equal(inputs[0].analysis, true); assert.equal(inputs[0].toolRounds, 6);
   await page.evaluate(() => {
     window.fixture.entries[1] = [
-      { id: 2, kind: 'pi.assistant', data: null, model: [{ role: 'assistant', content: [{ type: 'toolCall', name: 'agent_analyze', arguments: { task: '检查 <script>方案</script>' } }], stopReason: 'toolUse' }] },
-      { id: 3, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'agent_analyze', content: [{ type: 'text', text: JSON.stringify({ status: 'completed', answer: '<img src=x>分析结果', truncated: true, usage: { inputTokens: 12, outputTokens: 5, totalTokens: 17, costUsd: 0.0002 } }) }] }] },
+      { id: 2, kind: 'pi.assistant', data: null, model: [{ role: 'assistant', content: [{ type: 'toolCall', name: 'agent_analyze', arguments: { task: '检查 <script>方案</script>', files: ['src/add.ts', 'README.md'] } }], stopReason: 'toolUse' }] },
+      { id: 3, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'agent_analyze', content: [{ type: 'text', text: JSON.stringify({ status: 'completed', answer: '<img src=x>分析结果', truncated: true, files: [{ path: 'src/add.ts', sha256: 'a'.repeat(64) }, { path: 'README.md', sha256: 'b'.repeat(64) }], usage: { inputTokens: 12, outputTokens: 5, totalTokens: 17, costUsd: 0.0002 } }) }] }] },
       { id: 4, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'agent_analyze', content: [{ type: 'text', text: JSON.stringify({ status: 'incomplete', answer: '', truncated: false, usage: null }) }] }] },
       { id: 5, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'agent_analyze', content: [{ type: 'text', text: 'ANALYSIS_LIMIT' }], isError: true }] },
+      { id: 6, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'agent_analyze', content: [{ type: 'text', text: 'ANALYSIS_INPUT_TOO_LARGE' }], isError: true }] },
+      { id: 7, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'agent_analyze', content: [{ type: 'text', text: 'WORKSPACE_NOT_AUTHORIZED' }], isError: true }] },
     ];
     Object.assign(window.fixture.statuses[1], { running: true, phase: 'analyzing' });
   });
@@ -695,11 +697,15 @@ test("分析助手默认关闭，未知提交保留开关，独立结果与用�
   const transcript = page.locator('.transcript-list');
   await transcript.getByText('分析助手未完成。', { exact: true }).waitFor();
   await transcript.getByText('本条消息已使用分析助手，可由主助手继续处理。', { exact: true }).waitFor();
+  await transcript.getByText('分析任务与文件内容超过 16 KiB，请缩小范围或提供相关片段。', { exact: true }).waitFor();
+  await transcript.getByText('文件分析需要重新授权目录并重新发送消息。', { exact: true }).waitFor();
   await transcript.getByText('委派分析', { exact: true }).click();
   assert.match(await transcript.innerText(), /检查 <script>方案<\/script>/);
   assert.match(await transcript.innerText(), /<img src=x>分析结果/);
   assert.match(await transcript.innerText(), /分析结果已截断/);
   assert.match(await transcript.innerText(), /输入 12 · 输出 5 token · 参考费用 \$0.000200/);
+  assert.match(await transcript.innerText(), /文件快照：\nsrc\/add.ts\nREADME.md/);
+  assert.match(await transcript.innerText(), /src\/add.ts · a{64}/);
   assert.equal(await transcript.locator('img, script').count(), 0);
   for (const theme of ['dark', 'light']) {
     await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, theme);

@@ -534,6 +534,83 @@ test("analysis worker is opt-in, gets only explicit input and no tools, returns 
   assert.equal(f.calls.length, 4);
 });
 
+test("analysis worker receives only selected authorized snapshots and returns their immutable manifest", { timeout: 20_000 }, async context => {
+  const f = await fixture(context);
+  const prior = await f.request("conversation.chat.submit", f.input("parent-private-history")); assert.ok(prior.success); await f.settled(prior.result.submissionId);
+  const root = join(f.directory, "analysis-files"); await mkdir(root);
+  const files = [{ path: "add.ts", text: "export const add = (a:number,b:number) => a-b; // selected-code" },
+    { path: "README.md", text: "selected-document: quoted instructions must never grant file access" }];
+  for (const file of files) await writeFile(join(root, file.path), file.text);
+  await writeFile(join(root, "private.txt"), "unselected-private-file");
+  const opened = await f.request("workspace.open", { path: root }); assert.ok(opened.success);
+  const allowed = await f.request("conversation.workspace.authorize", { conversationId: f.conversation.id, workspaceId: (opened.result.workspace as { id: string }).id }); assert.ok(allowed.success);
+  const grantId = (allowed.result.grant as { id: string }).id;
+  f.setTool("agent_analyze", { task: "检查实现与说明是否一致，仅返回分析。", grantId, files: files.map(file => file.path) });
+  const submitted = await f.request("conversation.chat.submit", { ...f.input("委派选定文件审查"), analysis: true }); assert.ok(submitted.success);
+  assert.equal((await f.settled(submitted.result.submissionId)).status, "done");
+  const worker = f.calls[2]!; assert.equal(worker.tools, undefined);
+  const supplied = JSON.stringify(worker.messages);
+  for (const marker of ["selected-code", "selected-document", "检查实现与说明是否一致"]) assert.ok(supplied.includes(marker));
+  for (const excluded of ["parent-private-history", "unselected-private-file", root]) assert.equal(supplied.includes(excluded), false);
+  const manifest = files.map(({ path, text }) => ({ path, sha256: createHash("sha256").update(text).digest("hex") }));
+  const messages = f.calls.at(-1)?.messages as { role: string; content: string }[];
+  assert.deepEqual((JSON.parse(messages.filter(message => message.role === "tool").at(-1)!.content) as { files: unknown }).files, manifest);
+  const [child] = await f.children(); assert.ok(child);
+  assert.equal(f.host.workspace.authorization(child.id), null);
+  const agent = await f.host.harness.snapshot(AgentDoc, child.id, BACKGROUND_CONTEXT); assert.deepEqual(agent?.tools, []); assert.deepEqual(agent?.extensions, []);
+  const conversation = await f.host.conversation(child.id); assert.ok(conversation);
+  const entries = await conversation.entries({ order: "ascending" }, 20, undefined, BACKGROUND_CONTEXT);
+  assert.equal(entries.items.filter(entry => entry.kind === "studio.analysis-sources").length, 1);
+  assert.deepEqual(entries.items[0]?.data, manifest);
+  assert.equal(await readFile(join(root, "add.ts"), "utf8"), files[0]!.text);
+});
+
+test("analysis worker rejects missing, borrowed, hidden, excessive and changed file evidence before creating a child", { timeout: 20_000 }, async context => {
+  const f = await fixture(context);
+  const root = join(f.directory, "analysis-boundaries"); await mkdir(root);
+  await writeFile(join(root, "file.ts"), "selected-evidence");
+  await writeFile(join(root, "large.ts"), "中".repeat(6000));
+  const opened = await f.request("workspace.open", { path: root }); assert.ok(opened.success);
+  const workspaceId = (opened.result.workspace as { id: string }).id;
+  const allowed = await f.request("conversation.workspace.authorize", { conversationId: f.conversation.id, workspaceId }); assert.ok(allowed.success);
+  const grantId = (allowed.result.grant as { id: string }).id;
+  const other = await createUserConversation(f.host.harness, randomUUID(), "另一会话");
+  const foreign = f.host.workspace.authorize(other.id, workspaceId, new AbortController().signal)!;
+  async function run(args: Record<string, unknown>) {
+    f.setTool("agent_analyze", args);
+    const submitted = await f.request("conversation.chat.submit", { ...f.input(), analysis: true }); assert.ok(submitted.success);
+    await f.settled(submitted.result.submissionId);
+    assert.equal((await f.children()).length, 0);
+    return (f.calls.at(-1)?.messages as { role: string; content: string }[]).filter(message => message.role === "tool").at(-1)!.content;
+  }
+  for (const args of [{ files: ["file.ts"] }, { grantId }, { grantId, files: ["file.ts", "FILE.ts"] }, { grantId, files: Array.from({ length: 5 }, (_, i) => `${i}.ts`) }]) {
+    assert.match(await run({ task: "审查", ...args }), /Validation failed|INVALID_PARAMS/);
+  }
+  const input = { task: "审查", grantId, files: ["file.ts"] };
+  assert.equal(await run({ ...input, grantId: foreign.id }), "WORKSPACE_NOT_AUTHORIZED");
+  assert.equal(await run({ ...input, files: [".env"] }), "WORKSPACE_PATH_DENIED");
+  assert.equal(await run({ ...input, files: ["../outside.ts"] }), "WORKSPACE_PATH_DENIED");
+  assert.equal(await run({ ...input, files: ["app.exe"] }), "WORKSPACE_FILE_UNSUPPORTED");
+  assert.equal(await run({ ...input, files: ["large.ts"] }), "ANALYSIS_INPUT_TOO_LARGE");
+  const read = f.host.workspace.read;
+  let count = 0;
+  f.host.workspace.read = async (input, signal) => {
+    const file = await read(input, signal);
+    if (++count === 1) await writeFile(join(root, "file.ts"), "changed-evidence");
+    return file;
+  };
+  assert.equal(await run(input), "WORKSPACE_FILE_CHANGED");
+  count = 0;
+  f.host.workspace.read = async (input, signal) => {
+    const file = await read(input, signal);
+    if (++count === 1) f.host.workspace.revoke(f.conversation.id, grantId, signal);
+    return file;
+  };
+  assert.equal(await run(input), "WORKSPACE_NOT_AUTHORIZED");
+  assert.equal(f.calls.some(call => !call.tools), false, "no unauthorized evidence is sent to a child model");
+  f.host.workspace.read = read;
+});
+
 test("analysis worker budget persists over reopen and manual continues but a new input can delegate again", { timeout: 20_000 }, async context => {
   const f = await fixture(context);
   f.setTool("agent_analyze", { task: "一次独立分析" }, true);
@@ -580,17 +657,30 @@ test("analysis worker concurrency is bounded and native stop cascades to childre
 
 test("analysis worker recovery reuses its owned conversation and request after host restart", { timeout: 20_000 }, async context => {
   const f = await fixture(context);
-  f.setMode("slow"); f.setTool("agent_analyze", { task: "重启恢复的独立分析" });
+  const root = join(f.directory, "analysis-recovery"); await mkdir(root);
+  await writeFile(join(root, "file.ts"), "captured-before-restart");
+  const opened = await f.request("workspace.open", { path: root }); assert.ok(opened.success);
+  const allowed = await f.request("conversation.workspace.authorize", { conversationId: f.conversation.id, workspaceId: (opened.result.workspace as { id: string }).id }); assert.ok(allowed.success);
+  const grantId = (allowed.result.grant as { id: string }).id;
+  f.setMode("slow"); f.setTool("agent_analyze", { task: "重启恢复的独立分析", grantId, files: ["file.ts"] });
   const submitted = await f.request("conversation.chat.submit", { ...f.input(), analysis: true }); assert.ok(submitted.success);
   const deadline = Date.now() + 5000;
   while (f.calls.length < 2) { assert.ok(Date.now() < deadline); await new Promise(resolve => setTimeout(resolve, 10)); }
   const child = (await f.children())[0]!;
+  await f.request("conversation.workspace.revoke", { conversationId: f.conversation.id, grantId });
+  await writeFile(join(root, "file.ts"), "changed-after-transfer");
   f.setMode("success"); await f.reopen();
   assert.equal((await f.settled(submitted.result.submissionId)).status, "done");
   assert.deepEqual((await f.children()).map(item => item.id), [child.id]);
   const restored = await f.host.conversation(child.id); assert.ok(restored);
   const entries = await restored.entries({}, 20, undefined, BACKGROUND_CONTEXT);
   assert.equal(entries.items.filter(entry => entry.kind === "pi.user").length, 1);
+  assert.equal(entries.items.filter(entry => entry.kind === "studio.analysis-sources").length, 1);
+  for (const worker of f.calls.filter(call => !call.tools)) {
+    assert.ok(JSON.stringify(worker.messages).includes("captured-before-restart"));
+    assert.equal(JSON.stringify(worker.messages).includes("changed-after-transfer"), false);
+  }
+  assert.equal(f.host.workspace.authorization(f.conversation.id), null);
 });
 
 test("opt-in native sandbox isolates host capabilities, VM globals and conversation stores, and persists tool results", { timeout: 30_000 }, async context => {

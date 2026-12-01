@@ -9,7 +9,6 @@ import { supportsConnectionTest } from "../handlers/provider-test.js";
 import { getUserConversation } from "./conversations.js";
 import type { DurableHost } from "./host.js";
 import { canCheckSource, checkSource, sourceCheckOptions, testWorkspace } from "./source-check.js";
-import { analysisExtension } from "./analysis.js";
 import { admitCompaction, clearCompactionNotice, compactionState, priorCompaction, requireIdle } from "./compaction.js";
 import { PlanDoc, clearPlan, planExtension } from "./plan.js";
 
@@ -149,7 +148,7 @@ export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: Dur
         const grant = host.workspace.authorization(conversation.id);
         if (input.projectTests && (!grant || grant.id !== input.testGrantId)) throw new RuntimeApplicationError("WORKSPACE_NOT_AUTHORIZED", "Authorize this directory before enabling isolated tests.");
         if (input.projectTests && !canCheckSource()) throw new RuntimeApplicationError("CHECK_UNAVAILABLE", "Isolated tests require the Windows desktop.");
-        const extensions = [...(input.sandbox ? [host.sandbox.extension] : []), ...(grant ? [host.workspaceTools] : []), ...(input.analysis ? [analysisExtension] : [])];
+        const extensions = [...(input.sandbox ? [host.sandbox.extension] : []), ...(grant ? [host.workspaceTools] : []), ...(input.analysis ? [host.analysisTools] : [])];
         if (extensions.length) extensions.push(planExtension);
         const tools = extensions.flatMap(extension => extension.tools ?? []).filter(tool =>
           (tool.name !== "workspace_check" || canCheckSource()) && (tool.name !== "workspace_test" || input.projectTests));
