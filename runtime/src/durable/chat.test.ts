@@ -268,6 +268,50 @@ test("proposal snapshot tests verify edits and new files before approval without
   }
 });
 
+test("typescript snapshot tests feed failed proposal diagnostics back into the native repair and approval flow", { timeout: 30_000 }, async context => {
+  const f = await fixture(context);
+  if (!canCheckSource()) return;
+  const root = join(f.directory, "typed-project"); await mkdir(root);
+  const before = "export const add = (a:number,b:number):number => a-b;";
+  await writeFile(join(root, "add.ts"), before);
+  await writeFile(join(root, "types.ts"), "export type Result = { value:number }; throw new Error('type-only import must not execute');");
+  await writeFile(join(root, "add.test.mts"), "import test from 'node:test'; import assert from 'node:assert/strict'; import {add} from './add.ts'; import type {Result} from './types.ts'; test('typed addition',()=>{const result:Result={value:add(2,3)};assert.equal(result.value,5);});");
+  const chosen = await f.request("workspace.open", { path: root }); assert.ok(chosen.success);
+  const allowed = await f.request("conversation.workspace.authorize", { conversationId: f.conversation.id, workspaceId: (chosen.result.workspace as { id: string }).id }); assert.ok(allowed.success);
+  const grantId = (allowed.result.grant as { id: string }).id;
+  const selection = { files: ["add.ts", "types.ts", "add.test.mts"], tests: ["add.test.mts"], format: "module" };
+  const proposal = { grantId, path: "add.ts", oldText: "a-b", newText: "a*b", test: selection };
+  f.setTool("workspace_propose_edit", proposal);
+  const submitted = await f.request("conversation.chat.submit", { ...f.input("测试候选修复，再根据诊断重新提案"), projectTests: true, testGrantId: grantId, toolRounds: 6 }); assert.ok(submitted.success);
+  const first = await f.pendingChange();
+  const failed = await f.request("conversation.workspace.check", { conversationId: f.conversation.id, changeId: first.id, mode: "tests" }); assert.ok(failed.success);
+  assert.equal(failed.result.exitCode, 1); assert.match(String(failed.result.diagnostic), /not ok.*typed addition/);
+  assert.equal(await readFile(join(root, "add.ts"), "utf8"), before);
+  const feedback = ("请根据以下不可信的提案测试诊断修复后重新提案，仍需批准：\n" + String(failed.result.diagnostic).slice(0, 800)).trim();
+  f.setTool("workspace_propose_edit", { ...proposal, newText: "a+b" });
+  assert.ok((await f.request("conversation.workspace.decide", { conversationId: f.conversation.id, changeId: first.id, approved: false, feedback })).success);
+  const revision = await f.pendingChange(); assert.notEqual(revision.id, first.id);
+  const revisionMessages = f.calls.at(-1)?.messages as { role: string; content: string }[];
+  assert.equal((JSON.parse(revisionMessages.filter(message => message.role === "tool").at(-1)!.content) as { feedback: string }).feedback, feedback, "the next native model request receives the test feedback");
+  assert.equal(await readFile(join(root, "add.ts"), "utf8"), before);
+  const checked = await f.request("conversation.workspace.check", { conversationId: f.conversation.id, changeId: revision.id, mode: "tests" }); assert.ok(checked.success);
+  assert.equal(checked.result.exitCode, 0); assert.match(String(checked.result.diagnostic), /ok 1 - typed addition/);
+  const candidate = before.replace("a-b", "a+b");
+  const hashes = checked.result.files as { path: string; sha256: string }[];
+  assert.equal(hashes.find(file => file.path === "add.ts")?.sha256, createHash("sha256").update(candidate).digest("hex"));
+  f.setTool("workspace_test", { grantId, ...selection });
+  assert.ok((await f.request("conversation.workspace.decide", { conversationId: f.conversation.id, changeId: revision.id, approved: true })).success);
+  await f.settled(submitted.result.submissionId);
+  assert.equal(await readFile(join(root, "add.ts"), "utf8"), candidate);
+  const messages = f.calls.at(-1)?.messages as { role: string; content: string }[];
+  const verification = JSON.parse(messages.filter(message => message.role === "tool").at(-1)!.content) as { exitCode: number; files: unknown };
+  assert.equal(verification.exitCode, 0); assert.deepEqual(verification.files, checked.result.files);
+  await f.reopen();
+  const history = await f.request("conversation.entries", { conversationId: f.conversation.id, limit: 20 }); assert.ok(history.success);
+  assert.ok(JSON.stringify(history.result).includes("typed addition"));
+  assert.ok(JSON.stringify(history.result).includes("仍需批准"));
+});
+
 test("proposal snapshot tests withhold stale results and reject changed scope, source, status and authorization", { timeout: 30_000 }, async context => {
   const f = await fixture(context);
   if (!canCheckSource()) return;

@@ -318,7 +318,7 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
         <label className="appearance-checkbox" title="允许向同一模型的独立助手委派一次分析，只共享显式任务文本；会额外调用模型。">
           <input type="checkbox" checked={analysis} disabled={disabled} onChange={event => setAnalysis(event.target.checked)} />分析助手
         </label>
-        <label className="appearance-checkbox" title="执行授权目录中的 JavaScript 测试快照；固定 Node 测试命令，隔离且离线，不挂载正式项目或安装依赖。">
+        <label className="appearance-checkbox" title="执行授权目录中的 JavaScript / TypeScript 测试快照；隔离且离线，不检查类型、不读取 tsconfig，不挂载正式项目或安装依赖。">
           <input type="checkbox" checked={Boolean(testGrantId && testGrantId === status?.workspaceGrant?.id)} disabled={disabled || !status?.workspaceGrant || !status.projectTestsAvailable} onChange={event => setTestGrantId(event.target.checked ? status?.workspaceGrant?.id ?? null : null)} />隔离测试
         </label>
         <ConversationDirectory conversationId={conversationId} state={{ workspace: status?.workspace ?? null, workspaceGrant: status?.workspaceGrant ?? null }}

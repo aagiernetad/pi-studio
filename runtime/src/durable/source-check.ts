@@ -41,13 +41,13 @@ export async function testWorkspace(workspace: ReturnType<typeof createWorkspace
   for (const path of input.files) {
     workspace.authorized(conversationId, input.grantId, signal);
     if (path.split("/").some(part => part.startsWith("."))) throw new RuntimeApplicationError("WORKSPACE_PATH_DENIED", "Hidden paths are unavailable.");
-    if (!/\.(?:[mc]?js|json)$/.test(path) || path.toLowerCase() === "package.json") throw new RuntimeApplicationError("WORKSPACE_FILE_UNSUPPORTED", "Select JavaScript snapshots, not package configuration.");
+    if (!/\.(?:[mc]?[jt]s|json)$/.test(path) || path.toLowerCase() === "package.json") throw new RuntimeApplicationError("WORKSPACE_FILE_UNSUPPORTED", "Select JavaScript or TypeScript snapshots, not package configuration.");
     const file = overlay?.path === path ? overlay : await workspace.read({ workspaceId: grant.workspaceId, path }, signal);
     bytes += Buffer.byteLength(file.text);
     if (bytes > 128 * 1024) throw new RuntimeApplicationError("WORKSPACE_FILE_TOO_LARGE", "Test snapshots exceed 128 KiB.");
     files.push({ path, text: file.text });
   }
-  if (!input.tests.every(path => /\.test\.[mc]?js$/.test(path))) throw new RuntimeApplicationError("INVALID_PARAMS", "Select explicit .test JavaScript files.");
+  if (!input.tests.every(path => /\.test\.[mc]?[jt]s$/.test(path))) throw new RuntimeApplicationError("INVALID_PARAMS", "Select explicit .test JavaScript or TypeScript files.");
   workspace.authorized(conversationId, input.grantId, signal);
   const report = await testSources(files, input.tests, input.format, signal);
   for (const file of files) {

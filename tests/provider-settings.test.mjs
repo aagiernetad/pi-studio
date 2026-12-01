@@ -1138,6 +1138,68 @@ test("批准前隔离测试候选内容，展示范围与退出码且不自动�
   assert.equal(await page.evaluate(() => window.fixture.fileDecisionArgs?.length ?? 0), 0);
 }, true));
 
+test("失败提案测试可预填有界诊断，重测清除自动意见并保留手写意见", async () => fixture(async page => {
+  await page.evaluate(() => {
+    window.fixture.fileChanges[1] = { id: 'typed-failure', path: 'add.ts', status: 'pending' };
+    window.fixture.filePreviews['typed-failure'] = { before: 'export const add=(a:number,b:number)=>a-b;', after: 'export const add=(a:number,b:number)=>a*b;', checkAvailable: true, testsAvailable: true,
+      test: { files: ['add.ts', 'add.test.mts'], tests: ['add.test.mts'], format: 'module' } };
+    window.fixture.fileCheckReport = { mode: 'tests', valid: false, exitCode: 1, diagnostic: 'not ok 1 - typed addition\n<img src=x>\u001b' + '诊断😀'.repeat(600), truncated: false };
+    Object.assign(window.fixture.statuses[1], { running: true, phase: 'approval' });
+  });
+  await page.getByRole('button', { name: '查看差异', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: '审阅文件修改', exact: true });
+  const run = () => dialog.getByRole('button', { name: '运行提案测试', exact: true }).click();
+  const input = dialog.getByLabel('修改意见', { exact: true });
+  await run();
+  await dialog.getByRole('button', { name: '反馈测试失败', exact: true }).click();
+  const generated = await input.inputValue();
+  assert.ok(generated.length <= 1000);
+  assert.match(generated, /退出码 1/); assert.match(generated, /不可信/); assert.match(generated, /typed addition/); assert.match(generated, /诊断已截断/);
+  assert.equal(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(generated), false);
+  assert.equal(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(generated), false);
+  assert.equal(await page.evaluate(() => window.fixture.fileDecisionArgs?.length ?? 0), 0);
+  await dialog.getByRole('button', { name: '取消', exact: true }).click();
+  await dialog.getByLabel('提案语法格式').selectOption('commonjs');
+  await dialog.getByRole('button', { name: '提出修改', exact: true }).click();
+  assert.equal(await input.inputValue(), '', 'changing check format invalidates untouched automatic feedback');
+  await dialog.getByRole('button', { name: '取消', exact: true }).click();
+  await run();
+  await dialog.getByRole('button', { name: '反馈测试失败', exact: true }).click();
+  await dialog.getByRole('button', { name: '取消', exact: true }).click();
+  await page.evaluate(() => { window.fixture.failFileCheck = true; });
+  await run(); await dialog.getByRole('alert').waitFor();
+  await dialog.getByRole('button', { name: '提出修改', exact: true }).click();
+  assert.equal(await input.inputValue(), '', 'failed retest does not leave automatic feedback from an old result');
+  await input.fill('保留这条手写修改意见');
+  await dialog.getByRole('button', { name: '取消', exact: true }).click();
+  await page.evaluate(() => { window.fixture.failFileCheck = false; });
+  await run();
+  await dialog.getByRole('button', { name: '反馈测试失败', exact: true }).click();
+  assert.equal(await input.inputValue(), '保留这条手写修改意见');
+  await input.fill('');
+  await dialog.getByRole('button', { name: '取消', exact: true }).click();
+  await dialog.getByRole('button', { name: '反馈测试失败', exact: true }).click();
+  assert.equal(await input.inputValue(), generated);
+  for (const theme of ['dark', 'light']) {
+    await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, theme);
+    await page.setViewportSize({ width: 390, height: 844 });
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  }
+  await page.evaluate(() => { window.fixture.loseFileDecisionReply = true; });
+  await dialog.getByRole('button', { name: '退回修改', exact: true }).click();
+  await dialog.getByLabel('已发送的修改意见', { exact: true }).waitFor();
+  assert.equal(await dialog.getByLabel('已发送的修改意见').innerText(), generated);
+  assert.equal(await page.evaluate(() => window.fixture.fileDecisionArgs.length), 1);
+  assert.deepEqual(await page.evaluate(() => window.fixture.fileDecisionArgs[0]), { conversationId: 1, changeId: 'typed-failure', approved: false, feedback: generated });
+  assert.equal(await dialog.locator('img').count(), 0);
+  await page.keyboard.press('Escape');
+  await page.setViewportSize({ width: 1120, height: 800 });
+  await page.getByRole('button', { name: /会话乙/ }).click();
+  await page.getByLabel('消息内容').fill('乙草稿');
+  assert.equal(await page.getByLabel('修改意见', { exact: true }).count(), 0);
+  assert.equal(await page.getByLabel('消息内容').inputValue(), '乙草稿');
+}, true));
+
 test("TypeScript 文件和提案展示解析结果，区分类型检查并保留审批", async () => fixture(async page => {
   const dialog = page.getByRole('dialog', { name: '审阅文件修改', exact: true });
   for (const [index, path] of ['typed.ts', 'typed.mts', 'typed.cts'].entries()) {

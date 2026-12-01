@@ -247,15 +247,22 @@ fn check(request: Request, cancelled: &AtomicBool) -> Result<Report> {
                 !snapshot_path(&file.path)
                     || file.text.len() > 64 * 1024
                     || file.path.eq_ignore_ascii_case("package.json")
-                    || !["js", "mjs", "cjs", "json"]
+                    || !["js", "mjs", "cjs", "ts", "mts", "cts", "json"]
                         .iter()
                         .any(|ext| file.path.ends_with(&format!(".{ext}")))
                     || !names.insert(file.path.to_lowercase())
             })
             || request.tests.iter().any(|path| {
-                ![".test.mjs", ".test.cjs", ".test.js"]
-                    .iter()
-                    .any(|ext| path.ends_with(ext))
+                ![
+                    ".test.mjs",
+                    ".test.cjs",
+                    ".test.js",
+                    ".test.ts",
+                    ".test.mts",
+                    ".test.cts",
+                ]
+                .iter()
+                .any(|ext| path.ends_with(ext))
                     || !request.files.iter().any(|file| file.path == *path)
             })
         {
@@ -335,8 +342,17 @@ fn check(request: Request, cancelled: &AtomicBool) -> Result<Report> {
     startup.StartupInfo.hStdError = output_write.as_raw_handle();
     startup.lpAttributeList = attributes.pointer();
     let arguments = if testing {
+        let transform = if request.files.iter().any(|file| {
+            [".ts", ".mts", ".cts"]
+                .iter()
+                .any(|ext| file.path.ends_with(ext))
+        }) {
+            "--experimental-transform-types "
+        } else {
+            ""
+        };
         format!(
-            "--permission --allow-fs-read=\"{}\" --no-addons --no-warnings --preserve-symlinks --preserve-symlinks-main --test --experimental-test-isolation=none --test-reporter=tap --test-timeout=2000 {}",
+            "--permission --allow-fs-read=\"{}\" --no-addons --no-warnings --preserve-symlinks --preserve-symlinks-main {transform}--test --experimental-test-isolation=none --test-reporter=tap --test-timeout=2000 {}",
             profile.directory,
             request
                 .tests
@@ -661,6 +677,93 @@ test('snapshot boundaries', async () => {{
             "normal profile deletion removes staged contents"
         );
     }
+    #[test]
+    fn runs_typescript_snapshots_in_module_and_commonjs_without_typechecking() {
+        let output = std::process::Command::new("node")
+            .args(["-p", "process.execPath"])
+            .output()
+            .unwrap();
+        let node = Path::new(String::from_utf8(output.stdout).unwrap().trim()).to_path_buf();
+        for (source_path, test_path, format, commonjs) in [
+            ("value.ts", "value.test.ts", "module", false),
+            ("value.ts", "value.test.ts", "commonjs", true),
+            ("value.mts", "value.test.mjs", "commonjs", false),
+            ("value.cts", "value.test.cts", "module", true),
+        ] {
+            let source = format!(
+                "enum Value {{ Answer=42 }}; const value: string = Value.Answer; {}",
+                if commonjs {
+                    "module.exports={value};"
+                } else {
+                    "export {value};"
+                }
+            );
+            let imports = if commonjs {
+                format!(
+                    "const test=require('node:test'), assert=require('node:assert/strict'), fs=require('node:fs'), {{value}}=require('./{source_path}');"
+                )
+            } else {
+                format!(
+                    "import test from 'node:test'; import assert from 'node:assert/strict'; import fs from 'node:fs'; import {{value}} from './{source_path}';"
+                )
+            };
+            let test_source = format!(
+                "{imports} test('typed snapshot',()=>{{assert.equal(value,42);assert.throws(()=>fs.writeFileSync('./{source_path}','changed'));}});"
+            );
+            let request = Request {
+                node: node.clone(),
+                source: String::new(),
+                format: format.into(),
+                language: "javascript".into(),
+                files: vec![
+                    Snapshot {
+                        path: source_path.into(),
+                        text: source,
+                    },
+                    Snapshot {
+                        path: test_path.into(),
+                        text: test_source,
+                    },
+                    Snapshot {
+                        path: "tsconfig.json".into(),
+                        text: "deliberately invalid config".into(),
+                    },
+                ],
+                tests: vec![test_path.into()],
+            };
+            let report = check(request, &AtomicBool::new(false)).unwrap();
+            assert!(report.valid, "{source_path}: {}", report.diagnostic);
+            assert_eq!(report.exit_code, Some(0));
+            assert!(report.diagnostic.contains("typed snapshot"));
+            assert!(!report.diagnostic.to_lowercase().contains("pistudio.check."));
+        }
+        for (path, text, rejected) in [
+            ("bad.test.ts", "const value: = 1;", false),
+            ("bad.test.tsx", "const value=<div/>;", true),
+            ("../escape.test.cts", "", true),
+        ] {
+            let request = Request {
+                node: node.clone(),
+                source: String::new(),
+                format: "module".into(),
+                language: "javascript".into(),
+                files: vec![Snapshot {
+                    path: path.into(),
+                    text: text.into(),
+                }],
+                tests: vec![path.into()],
+            };
+            let result = check(request, &AtomicBool::new(false));
+            if rejected {
+                assert_eq!(result.unwrap_err(), "INVALID_PARAMS");
+            } else {
+                let report = result.unwrap();
+                assert!(!report.valid);
+                assert_eq!(report.exit_code, Some(1));
+            }
+        }
+    }
+
     #[test]
     fn checks_javascript_in_a_real_appcontainer_without_executing_it() {
         let node = std::process::Command::new("node")
