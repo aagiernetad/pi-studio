@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 
-export type FileChange = { id: string; path: string; operation?: "edit" | "create"; status: "pending" | "applying" | "applied" | "rejected" | "failed"; feedback?: string };
+export type FileChange = { id: string; path: string; operation?: "edit" | "create"; status: "pending" | "applying" | "applied" | "rejected" | "failed"; feedback?: string; editCount?: number };
 type Preview = FileChange & { before: string; after: string; checkAvailable?: boolean };
 type Check = { changeId: string; format: "module" | "commonjs"; language?: "javascript" | "typescript"; valid: boolean; diagnostic: string; truncated: boolean };
 const labels = { pending: "待批准", applying: "写入中", applied: "已写入", rejected: "已拒绝", failed: "未完成，请检查文件与历史" };
@@ -89,7 +89,7 @@ export default function ConversationFileChange({ conversationId, change, locked,
     <span className="file-change-path" title={change.path}>{change.path}</span><span>{statusLabel}</span>
     <button ref={trigger} type="button" onClick={() => { dialog.current?.showModal(); if (!preview) void load(); }}>查看差异</button>
     <dialog ref={dialog} className="context-usage-dialog file-change-dialog" aria-label="审阅文件修改" onClose={() => trigger.current?.focus()}>
-      <header><strong>{change.operation === "create" ? "新建 · " : ""}{change.path}</strong><button type="button" aria-label="关闭文件差异" onClick={() => dialog.current?.close()}>×</button></header>
+      <header><strong>{change.operation === "create" ? "新建 · " : ""}{change.path}{change.editCount && change.editCount > 1 ? ` · ${change.editCount} 处修改` : ""}</strong><button type="button" aria-label="关闭文件差异" onClick={() => dialog.current?.close()}>×</button></header>
       {loading && <p role="status">正在读取差异...</p>}
       {preview && <><Diff before={preview.before} after={preview.after} />
         <details className="chat-notes"><summary>完整文件</summary>{change.operation !== "create" && <><p>原内容</p><pre className="transcript-content">{preview.before}</pre></>}<p>{change.operation === "create" ? "新文件" : "修改后"}</p><pre className="transcript-content">{preview.after}</pre></details></>}

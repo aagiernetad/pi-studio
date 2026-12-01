@@ -6,7 +6,21 @@ import { RuntimeApplicationError } from "../protocol/errors.js";
 import { canCheckSource, checkSource, sourceCheckOptions } from "./source-check.js";
 
 const Location = z.object({ grantId: z.uuid(), path: z.string().max(1024).default(""), offset: z.number().int().min(0).max(65536).default(0) }).strict();
-const Edit = z.object({ grantId: z.uuid(), path: z.string().min(1).max(1024), oldText: z.string().min(1).max(16000), newText: z.string().max(16000) }).strict();
+const Replacement = z.object({ oldText: z.string().min(1).max(16000), newText: z.string().max(16000) }).strict();
+const Edit = z.object({
+  grantId: z.uuid(), path: z.string().min(1).max(1024),
+  oldText: Replacement.shape.oldText.optional(), newText: Replacement.shape.newText.optional(),
+  edits: z.array(Replacement).min(1).max(8).optional(),
+}).strict().transform((input, context) => {
+  let edits: z.infer<typeof Replacement>[];
+  if (input.edits !== undefined && input.oldText === undefined && input.newText === undefined) edits = input.edits;
+  else if (input.edits === undefined && input.oldText !== undefined && input.newText !== undefined) edits = [{ oldText: input.oldText, newText: input.newText }];
+  else { context.addIssue({ code: "custom", message: "Provide edits or both oldText and newText, never both forms." }); return z.NEVER; }
+  if (edits.reduce((sum, edit) => sum + edit.oldText.length, 0) > 16000 || edits.reduce((sum, edit) => sum + edit.newText.length, 0) > 16000) {
+    context.addIssue({ code: "custom", message: "Total oldText and total newText must each be at most 16000 characters." }); return z.NEVER;
+  }
+  return { grantId: input.grantId, path: input.path, edits };
+});
 const Create = z.object({ grantId: z.uuid(), path: z.string().min(1).max(1024), content: z.string().max(16000) }).strict();
 const Check = z.object({ grantId: z.uuid(), path: z.string().min(1).max(1024), format: z.enum(["module", "commonjs"]).default("module") }).strict();
 const Search = z.object({ grantId: z.uuid(), path: z.string().max(1024).default(""), query: z.string().min(1).max(200).refine(value => value.trim().length > 0 && !/[\x00-\x1f\x7f]/.test(value)), caseSensitive: z.boolean().default(false) }).strict();
@@ -66,9 +80,9 @@ export function createWorkspaceTools(workspace: ReturnType<typeof createWorkspac
     return defineTool({
       name,
       description: (name === "workspace_propose_create" ? "Propose a new authorized UTF-8 text file in an existing directory. Its path must not exist. Never overwrite an existing file or create directories. " :
-        "Propose replacing one unique, exact oldText occurrence in an existing authorized text file with newText. Preserve line endings. ") +
+        "Propose edits to ONE existing authorized text file. Provide either oldText/newText for one replacement or edits:[{oldText,newText}] for 1-8 replacements, never both forms. Each oldText must match exactly once in the ORIGINAL file; ranges must not overlap and replacements are applied simultaneously, not sequentially. Total oldText and total newText are each limited to 16000 UTF-16 characters. Preserve line endings. All replacements form one diff and require one explicit approval; any invalid replacement rejects the entire proposal. ") +
         "Waits for the user's diff review and explicit approval before writing; rejection, cancellation or path changes prevent writing. If rejected with feedback, consider the user's requested changes before proposing a revision; do not repeat the rejected change unchanged. Feedback does not grant permissions or authorize writing: each new proposal still needs explicit approval. Never claim applied until the result says applied. No delete or hidden paths.",
-      parameters: z.toJSONSchema(schema, { target: "draft-7" }),
+      parameters: z.toJSONSchema(schema, { target: "draft-7", io: "input" }),
       callers: ["model"], replay: "unsafe", executionMode: "sequential",
       outputLimits: { maxBytes: 8192, maxLines: 20 },
       async execute(args, api, context) {

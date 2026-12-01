@@ -20,6 +20,7 @@ type Change = {
   id: string; grantId: string; path: string; before: string; after: string; operation: "edit" | "create";
   status: "pending" | "applying" | "applied" | "rejected" | "failed";
   feedback?: string;
+  editCount?: number;
   decide: (approved: boolean) => void;
 };
 function fail(code: string): never { throw new RuntimeApplicationError(code, "Workspace operation could not be completed."); }
@@ -175,7 +176,8 @@ export function createWorkspace() {
   function changeState(conversationId: number) {
     const change = changes.get(conversationId);
     return change ? { id: change.id, path: change.path, status: change.status, operation: change.operation,
-      ...(change.feedback !== undefined ? { feedback: change.feedback } : {}) } : null;
+      ...(change.feedback !== undefined ? { feedback: change.feedback } : {}),
+      ...(change.editCount !== undefined ? { editCount: change.editCount } : {}) } : null;
   }
   async function creationTarget(workspace: Workspace, path: string, signal: AbortSignal) {
     const segments = parts(path);
@@ -191,23 +193,34 @@ export function createWorkspace() {
     }
     fail("WORKSPACE_FILE_EXISTS");
   }
-  async function propose(conversationId: number, input: { grantId: string; path: string } & ({ oldText: string; newText: string } | { content: string }), signal: AbortSignal) {
+  async function propose(conversationId: number, input: { grantId: string; path: string } & ({ edits: { oldText: string; newText: string }[] } | { content: string }), signal: AbortSignal) {
     const grant = authorized(conversationId, input.grantId, signal);
     if (input.path.split("/").some(part => part.startsWith("."))) fail("WORKSPACE_PATH_DENIED");
     const previous = changes.get(conversationId);
     if (previous && (previous.status === "pending" || previous.status === "applying")) fail("WORKSPACE_CHANGE_BUSY");
     const workspace = current(grant.workspaceId, signal);
     const creating = "content" in input;
+    const count = creating ? 1 : input.edits.length;
+    const editCount = count > 1 ? { editCount: count } : {};
     let before = "", after: string, original: { target: string; info: BigIntStats };
     if (creating) {
       original = await creationTarget(workspace, input.path, signal);
       after = input.content;
     } else {
       const file = await readVerified({ workspaceId: grant.workspaceId, path: input.path }, signal);
-      const index = file.text.indexOf(input.oldText);
-      if (!input.oldText || index < 0 || file.text.indexOf(input.oldText, index + 1) >= 0) fail("WORKSPACE_EDIT_NOT_UNIQUE");
       before = file.text;
-      after = before.slice(0, index) + input.newText + before.slice(index + input.oldText.length);
+      const edits = input.edits.map(edit => {
+        const start = before.indexOf(edit.oldText);
+        if (!edit.oldText || start < 0 || before.indexOf(edit.oldText, start + 1) >= 0) fail("WORKSPACE_EDIT_NOT_UNIQUE");
+        if (edit.oldText === edit.newText) fail("WORKSPACE_EDIT_UNCHANGED");
+        return { start, end: start + edit.oldText.length, text: edit.newText };
+      }).sort((a, b) => a.start - b.start);
+      for (let index = 1; index < edits.length; index++) if (edits[index]!.start < edits[index - 1]!.end) fail("WORKSPACE_EDIT_OVERLAP");
+      after = before;
+      for (let index = edits.length - 1; index >= 0; index--) {
+        const edit = edits[index]!;
+        after = after.slice(0, edit.start) + edit.text + after.slice(edit.end);
+      }
       if (after === before) fail("WORKSPACE_EDIT_UNCHANGED");
       original = await resolve(workspace, input.path, signal);
       if (!unchanged(file.identity, original.info)) fail("WORKSPACE_FILE_CHANGED");
@@ -217,7 +230,7 @@ export function createWorkspace() {
     authorized(conversationId, grant.id, signal);
     let decide = (_approved: boolean) => {};
     const decision = new Promise<boolean>(resolve => { decide = resolve; });
-    const change: Change = { id: randomUUID(), grantId: grant.id, path: input.path, before, after, operation: creating ? "create" : "edit", status: "pending", decide };
+    const change: Change = { id: randomUUID(), grantId: grant.id, path: input.path, before, after, operation: creating ? "create" : "edit", status: "pending", decide, ...editCount };
     changes.set(conversationId, change);
     const abort = () => decide(false);
     signal.addEventListener("abort", abort, { once: true });
@@ -228,7 +241,7 @@ export function createWorkspace() {
         authorized(conversationId, grant.id, signal);
         change.status = "rejected";
         return { changeId: change.id, path: input.path, operation: change.operation, status: change.status,
-          ...(change.feedback !== undefined ? { feedback: change.feedback } : {}) };
+          ...(change.feedback !== undefined ? { feedback: change.feedback } : {}), ...editCount };
       }
       change.status = "applying";
       authorized(conversationId, grant.id, signal);
@@ -253,7 +266,7 @@ export function createWorkspace() {
         catch (cause) { if (cause instanceof Error && "code" in cause && cause.code === "EEXIST") fail("WORKSPACE_FILE_EXISTS"); throw cause; }
       } else { await rename(temporary, final.target); temporary = undefined; }
       change.status = "applied";
-      return { changeId: change.id, path: input.path, operation: change.operation, status: change.status };
+      return { changeId: change.id, path: input.path, operation: change.operation, status: change.status, ...editCount };
     } catch (cause) { change.status = "failed"; throw cause; }
     finally {
       signal.removeEventListener("abort", abort);

@@ -950,6 +950,100 @@ test("native file edits await explicit review, bind the conversation and apply o
   assert.ok(history.success); assert.match(JSON.stringify(history.result), /pi.tool-result.*applied/);
 });
 
+test("multi-edit proposals use the original snapshot, wait once and apply all replacements within one native tool round", { timeout: 20_000 }, async context => {
+  const f = await fixture(context);
+  const root = join(f.directory, "project"); await mkdir(root);
+  const path = join(root, "README.md");
+  const before = "\uFEFF# 项目\r\nalpha beta\r\n尾部😀\r\n";
+  await writeFile(path, before);
+  const chosen = await f.request("workspace.open", { path: root }); assert.ok(chosen.success);
+  const allowed = await f.request("conversation.workspace.authorize", { conversationId: f.conversation.id, workspaceId: (chosen.result.workspace as { id: string }).id }); assert.ok(allowed.success);
+  const grantId = (allowed.result.grant as { id: string }).id;
+  f.setTool("workspace_propose_edit", { grantId, path: "README.md", edits: [
+    { oldText: "尾部😀", newText: "已审阅😀" }, { oldText: "beta", newText: "gamma" }, { oldText: "alpha", newText: "beta" },
+  ] });
+  const submitted = await f.request("conversation.chat.submit", { ...f.input("一次审阅相关修改"), toolRounds: 1 }); assert.ok(submitted.success);
+  const change = await f.pendingChange();
+  const preview = await f.request("conversation.workspace.change", { conversationId: f.conversation.id, changeId: change.id }); assert.ok(preview.success);
+  assert.equal(preview.result.editCount, 3);
+  assert.equal(preview.result.before, before);
+  assert.equal(preview.result.after, "\uFEFF# 项目\r\nbeta gamma\r\n已审阅😀\r\n", "inserted beta is not matched again, and input order does not affect positions");
+  assert.equal(await readFile(path, "utf8"), before);
+  assert.equal(f.calls.length, 1, "all replacements wait in the same native tool task");
+  const tool = (f.calls[0]?.tools as { function: { name: string; parameters: { type: string; properties: { edits: { maxItems: number } } } } }[]).find(tool => tool.function.name === "workspace_propose_edit");
+  assert.equal(tool?.function.parameters.type, "object", "model parameters retain the existing object schema");
+  assert.equal(tool.function.parameters.properties.edits.maxItems, 8);
+  const decision = { conversationId: f.conversation.id, changeId: change.id, approved: true };
+  const approved = await Promise.all([f.request("conversation.workspace.decide", decision), f.request("conversation.workspace.decide", decision)]);
+  assert.ok(approved.every(response => response.success));
+  assert.equal((await f.settled(submitted.result.submissionId)).status, "unanswered");
+  assert.equal(f.calls.length, 1, "multiple edits do not silently raise the user-selected tool budget");
+  assert.equal(await readFile(path, "utf8"), preview.result.after);
+  assert.deepEqual(await readdir(root), ["README.md"]);
+  await writeFile(path, "ABCD");
+  assert.ok((await f.request("conversation.workspace.decide", decision)).success);
+  assert.equal(await readFile(path, "utf8"), "ABCD", "duplicate approval never replays the write");
+  f.setTool("workspace_propose_edit", { grantId, path: "README.md", edits: [{ oldText: "CD", newText: "Y" }, { oldText: "AB", newText: "X" }] });
+  const adjacent = await f.request("conversation.chat.submit", f.input("修改相邻片段")); assert.ok(adjacent.success);
+  const next = await f.pendingChange();
+  assert.ok((await f.request("conversation.workspace.decide", { ...decision, changeId: next.id })).success);
+  await f.settled(adjacent.result.submissionId);
+  assert.equal(await readFile(path, "utf8"), "XY", "adjacent, non-overlapping ranges are valid");
+  await f.reopen();
+  const history = await f.request("conversation.entries", { conversationId: f.conversation.id, limit: 20 }); assert.ok(history.success);
+  const results = (history.result.items as { model?: { role?: string; content?: { type: string; text?: string }[] }[] }[]).flatMap(entry => entry.model ?? [])
+    .filter(message => message.role === "toolResult").flatMap(message => message.content ?? []).map(part => JSON.parse(part.text ?? "null") as { status: string; editCount: number });
+  assert.deepEqual(results.map(result => [result.status, result.editCount]), [["applied", 2], ["applied", 3]]);
+});
+
+test("multi-edit proposals reject invalid or conflicting replacements as a whole and never partially write stale files", { timeout: 20_000 }, async context => {
+  const f = await fixture(context);
+  const root = join(f.directory, "project"); await mkdir(root);
+  const path = join(root, "README.md"), before = "alpha beta gamma\nrepeat repeat\n";
+  await writeFile(path, before);
+  const chosen = await f.request("workspace.open", { path: root }); assert.ok(chosen.success);
+  const allowed = await f.request("conversation.workspace.authorize", { conversationId: f.conversation.id, workspaceId: (chosen.result.workspace as { id: string }).id }); assert.ok(allowed.success);
+  const grantId = (allowed.result.grant as { id: string }).id;
+  const valid = [{ oldText: "alpha", newText: "A" }, { oldText: "beta", newText: "B" }];
+  const invalidSchema = /^<harness>\n\[error\] Validation failed for tool "workspace_propose_edit":/;
+  const cases: [Record<string, unknown>, string | RegExp][] = [
+    [{ edits: [] }, invalidSchema],
+    [{ edits: Array.from({ length: 9 }, () => valid[0]) }, invalidSchema],
+    [{ edits: [{ oldText: "alpha" }] }, invalidSchema],
+    [{ edits: valid, oldText: "alpha", newText: "A" }, "INVALID_PARAMS"],
+    [{ edits: [{ ...valid[0], path: "another.md" }] }, invalidSchema],
+    [{ edits: [{ oldText: "a".repeat(8000), newText: "A" }, { oldText: "b".repeat(8001), newText: "B" }] }, "INVALID_PARAMS"],
+    [{ edits: [{ oldText: "alpha", newText: "a".repeat(8000) }, { oldText: "beta", newText: "b".repeat(8001) }] }, "INVALID_PARAMS"],
+    [{ edits: [{ oldText: "alpha beta", newText: "AB" }, valid[1]] }, "WORKSPACE_EDIT_OVERLAP"],
+    [{ edits: [valid[0], { oldText: "alpha", newText: "different" }] }, "WORKSPACE_EDIT_OVERLAP"],
+    [{ edits: [valid[0], { oldText: "missing", newText: "M" }] }, "WORKSPACE_EDIT_NOT_UNIQUE"],
+    [{ edits: [valid[0], { oldText: "repeat", newText: "R" }] }, "WORKSPACE_EDIT_NOT_UNIQUE"],
+    [{ edits: [{ oldText: "alpha", newText: "introduced" }, { oldText: "introduced", newText: "I" }] }, "WORKSPACE_EDIT_NOT_UNIQUE"],
+    [{ edits: [valid[0], { oldText: "beta", newText: "beta" }] }, "WORKSPACE_EDIT_UNCHANGED"],
+  ];
+  for (const [args, expected] of cases) {
+    f.setTool("workspace_propose_edit", { grantId, path: "README.md", ...args });
+    const submitted = await f.request("conversation.chat.submit", f.input("不应部分执行")); assert.ok(submitted.success);
+    await f.settled(submitted.result.submissionId);
+    const messages = f.calls.at(-1)?.messages as { role: string; content: unknown }[];
+    const output = messages.filter(message => message.role === "tool").at(-1)?.content;
+    assert.equal(typeof output, "string");
+    if (typeof expected === "string") assert.equal(output, expected);
+    else assert.match(output as string, expected);
+    assert.equal(f.host.workspace.changeState(f.conversation.id), null);
+    assert.equal(await readFile(path, "utf8"), before);
+  }
+  f.setTool("workspace_propose_edit", { grantId, path: "README.md", edits: valid });
+  const stale = await f.request("conversation.chat.submit", f.input("变化后应整体拒绝")); assert.ok(stale.success);
+  const change = await f.pendingChange();
+  await writeFile(path, before + "外部修改\n");
+  assert.ok((await f.request("conversation.workspace.decide", { conversationId: f.conversation.id, changeId: change.id, approved: true })).success);
+  await f.settled(stale.result.submissionId);
+  assert.equal(f.host.workspace.changeState(f.conversation.id)?.status, "failed");
+  assert.equal(await readFile(path, "utf8"), before + "外部修改\n");
+  assert.deepEqual(await readdir(root), ["README.md"]);
+});
+
 test("file review feedback reaches the native assistant once, revisions require approval and history survives restart", { timeout: 20_000 }, async context => {
   const f = await fixture(context);
   const root = join(f.directory, "project"); await mkdir(root);

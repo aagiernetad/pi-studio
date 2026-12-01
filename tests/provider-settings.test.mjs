@@ -848,11 +848,11 @@ test("迟到授权和旧状态不能覆盖当前会话或已撤销权限，目�
   assert.equal(await trigger.evaluate(element => element === document.activeElement), true);
 }, true));
 
-test("文件修改与新建先读取完整差异才可批准，丢失回复核对结果，深浅窄窗支持审阅", async () => fixture(async page => {
+test("文件多处修改与新建先读取完整差异才可批准，丢失回复核对结果，深浅窄窗支持审阅", async () => fixture(async page => {
   await page.getByLabel('消息内容').fill('保留待审阅草稿');
   await page.evaluate(() => {
-    window.fixture.fileChanges[1] = { id: 'edit-one', path: 'docs/README.md', status: 'pending' };
-    window.fixture.filePreviews['edit-one'] = { before: '# 原说明\r\n<img src=x>\r\n', after: '# 新说明\r\n<img src=x>\r\n' };
+    window.fixture.fileChanges[1] = { id: 'edit-one', path: 'docs/README.md', status: 'pending', editCount: 2 };
+    window.fixture.filePreviews['edit-one'] = { before: '# 原说明\r\n<img src=x>\r\n原结尾\r\n', after: '# 新说明\r\n<img src=x>\r\n新结尾\r\n' };
     Object.assign(window.fixture.statuses[1], { running: true, phase: 'approval' });
     window.fixture.holdFilePreview = true;
     window.fixture.loseFileDecisionReply = true;
@@ -869,6 +869,9 @@ test("文件修改与新建先读取完整差异才可批准，丢失回复核�
   await page.waitForFunction(() => ![...document.querySelectorAll('dialog button')].find(button => button.textContent === '批准并写入')?.disabled);
   assert.match(await dialog.getByLabel('文件差异', { exact: true }).innerText(), /− # 原说明/);
   assert.match(await dialog.getByLabel('文件差异', { exact: true }).innerText(), /\+ # 新说明/);
+  assert.equal(await dialog.locator('header strong').innerText(), 'docs/README.md · 2 处修改');
+  assert.match(await dialog.getByLabel('文件差异', { exact: true }).innerText(), /− 原结尾/);
+  assert.match(await dialog.getByLabel('文件差异', { exact: true }).innerText(), /\+ 新结尾/);
   assert.equal(await dialog.locator('img').count(), 0);
   await dialog.getByText('完整文件', { exact: true }).click();
   assert.equal(await dialog.locator('pre.transcript-content').count(), 2);
@@ -904,11 +907,13 @@ test("文件修改与新建先读取完整差异才可批准，丢失回复核�
     window.fixture.entries[1] = [
       { id: 1, kind: 'pi.assistant', data: null, model: [{ role: 'assistant', content: [{ type: 'toolCall', name: 'workspace_propose_create', arguments: { path: 'docs/new.md', content: '# 新建内容\n' } }], stopReason: 'toolUse' }] },
       { id: 2, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'workspace_propose_create', content: [{ type: 'text', text: JSON.stringify({ path: 'docs/new.md', operation: 'create', status: 'applied' }) }] }] },
+      { id: 3, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'workspace_propose_edit', content: [{ type: 'text', text: JSON.stringify({ path: 'docs/README.md', operation: 'edit', status: 'applied', editCount: 2 }) }] }] },
     ];
   });
   await page.getByRole('button', { name: '刷新历史', exact: true }).click();
   await page.getByText('新建提案', { exact: true }).waitFor();
   await page.getByText('docs/new.md：已批准并新建。', { exact: true }).waitFor();
+  await page.getByText('docs/README.md：已批准并写入（2 处修改）。', { exact: true }).waitFor();
 }, true));
 
 test("退回文件提案附带修改意见，丢失回复可核对且不串草稿与新提案", async () => fixture(async page => {
