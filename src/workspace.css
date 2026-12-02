@@ -117,6 +117,11 @@ pre,code,kbd { font-family:var(--mono-font); }
 .conversation-item strong { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:12px; font-weight:400; }
 .conversation-item.active,.conversation-item.active:hover:not(:disabled) { background:var(--raised); border-color:var(--border); box-shadow:inset 2px 0 0 var(--accent); }
 .conversation-item.active strong { color:var(--text); }
+.conversation-item .conversation-activity { display:flex; align-items:center; gap:5px; color:var(--muted); font-size:10px; }
+.conversation-activity::before { content:""; width:5px; height:5px; border-radius:50%; background:currentColor; flex:none; }
+.conversation-item .conversation-activity.running { color:var(--accent); }
+.conversation-item .conversation-activity.attention { color:var(--text); }
+.activity-retry { margin:4px 0; padding:4px 8px; font-size:10px; }
 [data-density="compact"] .conversation-item { padding-block:6px; }
 [data-density="compact"] .conversation-sidebar { gap:9px; }
 .conversation-sidebar > .conversation-more { flex:0 0 auto; margin:0; padding:5px; font-size:11px; background:transparent; border-color:var(--border); }

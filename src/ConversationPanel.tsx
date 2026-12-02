@@ -23,6 +23,16 @@ type ConversationCreateResult = {
   conversation: UserConversation;
 };
 
+type Activity = { conversationId: number; running: boolean; phase: string | null; failureReason: string | null; canResume: boolean };
+function activityLabel(value: Activity | undefined) {
+  if (!value) return null;
+  if (value.running) return { text: ({ approval: "待批准", thinking: "思考中", responding: "回复中", computing: "计算中", reading: "读取文件", searching: "搜索文件", checking: "检查语法", testing: "隔离测试", analyzing: "分析中", compacting: "整理上下文" } as Record<string, string>)[value.phase ?? ""] ?? "生成中", tone: value.phase === "approval" ? "attention" : "running" };
+  if (value.failureReason === "aborted") return { text: "已停止", tone: "attention" };
+  if (value.failureReason === "turn_limit") return { text: "待继续", tone: "attention" };
+  if (value.failureReason) return { text: "请求未完成", tone: "attention" };
+  return null;
+}
+
 const PAGE_SIZE = 20;
 
 export default function ConversationPanel({ catalogRevision = 0, onOpenProviders, onOpenAppearance }: { catalogRevision?: number; onOpenProviders: () => void; onOpenAppearance: () => void }) {
@@ -74,6 +84,38 @@ export default function ConversationPanel({ catalogRevision = 0, onOpenProviders
   const [refreshKey, setRefreshKey] = useState(0);
   const [error, setError] = useState("");
   const [transcriptRevision, setTranscriptRevision] = useState(0);
+  const [activities, setActivities] = useState<Record<number, Activity>>({});
+  const [activityError, setActivityError] = useState(false);
+  const [activityRevision, setActivityRevision] = useState(0);
+  const activityIds = conversations.map(item => item.id).join(",");
+
+  useEffect(() => {
+    let active = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const ids = activityIds ? activityIds.split(",").map(Number) : [];
+    setActivities({}); setActivityError(false);
+    if (!ids.length) return;
+    async function poll() {
+      try {
+        const next: Record<number, Activity> = {};
+        // One bounded IPC per batch, never one full chat snapshot per conversation.
+        for (let offset = 0; offset < ids.length; offset += 100) {
+          const batch = ids.slice(offset, offset + 100);
+          const result = await invoke<{ items: Activity[] }>("conversation_activity", { input: { conversationIds: batch } });
+          if (!active) return;
+          if (result.items.length !== batch.length || new Set(result.items.map(item => item.conversationId)).size !== batch.length || result.items.some(item => !batch.includes(item.conversationId))) throw new Error("Incomplete activity snapshot");
+          for (const item of result.items) next[item.conversationId] = item;
+        }
+        if (active) { setActivities(next); setActivityError(false); }
+      } catch {
+        if (active) { setActivities({}); setActivityError(true); }
+      } finally {
+        if (active) timer = setTimeout(() => void poll(), 2000);
+      }
+    }
+    void poll();
+    return () => { active = false; clearTimeout(timer); };
+  }, [activityIds, activityRevision]);
 
   // 创建请求失败时，保留原来的业务 requestId。
   // 再次点击创建会重试同一个请求，而不是生成新会话。
@@ -276,6 +318,7 @@ export default function ConversationPanel({ catalogRevision = 0, onOpenProviders
 
 
           <div className="conversation-label">会话列表</div>
+          {activityError && <button type="button" className="activity-retry" onClick={() => setActivityRevision(value => value + 1)}>重试运行状态</button>}
 
           {loading ? (
             <p className="muted">正在加载会话...</p>
@@ -283,7 +326,9 @@ export default function ConversationPanel({ catalogRevision = 0, onOpenProviders
             <p className="muted">{query ? "没有匹配标题的会话。" : "还没有会话，可以创建一个。"}</p>
           ) : (
             <div className="conversation-list">
-              {conversations.map((conversation) => (
+              {conversations.map((conversation) => {
+                const activity = activityLabel(activities[conversation.id]);
+                return (
                 <button
                   key={conversation.id}
                   data-conversation-id={conversation.id}
@@ -299,8 +344,9 @@ export default function ConversationPanel({ catalogRevision = 0, onOpenProviders
                   onClick={() => { setSelectedId(conversation.id); setListOpen(false); }}
                 >
                   <strong>{conversation.title}</strong>
+                  {activity && <small className={`conversation-activity ${activity.tone}`} aria-label={`会话状态：${activity.text}`}>{activity.text}</small>}
                 </button>
-              ))}
+              ); })}
             </div>
           )}
 

@@ -6,12 +6,13 @@ import { z } from "zod";
 import { RuntimeApplicationError } from "../protocol/errors.js";
 import { RuntimeHandlerRegistry } from "../handlers/registry.js";
 import { supportsConnectionTest } from "../handlers/provider-test.js";
-import { getUserConversation } from "./conversations.js";
+import { getUserConversation, requireUserConversations } from "./conversations.js";
 import type { DurableHost } from "./host.js";
 import { canCheckSource, checkSource, sourceCheckOptions, testWorkspace } from "./source-check.js";
-import { admitCompaction, clearCompactionNotice, compactionState, priorCompaction, requireIdle } from "./compaction.js";
+import { admitCompaction, clearCompactionNotice, priorCompaction, requireIdle } from "./compaction.js";
 import { PlanDoc, clearPlan, planExtension } from "./plan.js";
 import { captureWorkspaceFiles, workspaceFileSelection } from "../handlers/workspace.js";
+import { readChatState, resumableReasons } from "./chat-state.js";
 
 const ConversationParams = z.object({ conversationId: z.number().int().positive() }).strict();
 const SubmitParams = ConversationParams.extend({
@@ -35,7 +36,8 @@ const DecideParams = ChangeParams.extend({
   approved: z.boolean(),
   feedback: z.string().trim().min(1).max(1000).regex(/^[^\x00-\x08\x0b\x0c\x0e-\x1f\x7f]*$/).optional(),
 }).refine(input => !input.approved || input.feedback === undefined);
-const resumableReasons = new Set(["aborted", "model_error", "interrupted", "restart_limit", "no_model", "turn_limit"]);
+const ActivityParams = z.object({ conversationIds: z.array(z.number().int().positive()).min(1).max(100)
+  .refine(ids => new Set(ids).size === ids.length) }).strict();
 
 export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: DurableHost): void {
   async function visible(id: number) {
@@ -308,30 +310,32 @@ export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: Dur
     return { submissionId, entryId: record.entry };
   });
 
+  registry.register("conversation.activity", async (request, context) => {
+    const { conversationIds } = params(ActivityParams, request.params);
+    return host.harness.commit(async tx => {
+      await requireUserConversations(tx, conversationIds);
+      const items = [];
+      for (const id of conversationIds) {
+        context.signal.throwIfAborted();
+        const state = await readChatState(tx, id as ConversationId, host.workspace.changeState(id));
+        items.push(state.activity);
+      }
+      return { items };
+    }, BACKGROUND_CONTEXT);
+  });
+
   registry.register("conversation.chat.status", async (request) => {
     const { conversationId } = params(ConversationParams, request.params);
     const conversation = await visible(conversationId);
     return host.harness.commit(async (tx) => {
-      const latest = await tx.latestEntryId(conversation.id);
-      const contextReset = Boolean(latest && (await tx.entry(latest))?.kind === ResetEntry.kind);
+      const fileChange = host.workspace.changeState(conversation.id);
+      const { activity, live, content, compaction, latest, contextReset } = await readChatState(tx, conversation.id, fileChange);
       const agent = await tx.doc(AgentDoc, conversation.id);
       const toolsEnabled = Array.isArray(agent.tools) && agent.tools.length > 0;
-      const live = await tx.doc(LiveDoc, conversation.id);
-      const content = live.run ? live.generation?.message?.content ?? [] : [];
-      const compaction = await compactionState(tx, conversation.id);
       const plan = await tx.doc(PlanDoc, conversation.id);
       const thinking = content.flatMap(item => item.type === "thinking" && !item.redacted ? [item.thinking] : []).join("\n");
-      let phase: "waiting" | "thinking" | "responding" | "computing" | "reading" | "searching" | "checking" | "testing" | "analyzing" | "compacting" | "approval" | null = live.run ? "waiting" : compaction?.status === "running" ? "compacting" : null;
-      for (const item of content) {
-        if (item.type === "thinking" && (item.thinking || item.redacted)) phase = "thinking";
-        if (item.type === "text" && item.text) phase = "responding";
-      }
-      const pendingTool = live.tools?.find(tool => tool.status !== "done");
-      if (live.run && pendingTool) phase = pendingTool.name === "update_plan" ? "responding" : pendingTool.name === "agent_analyze" ? "analyzing" : pendingTool.name === "workspace_test" ? "testing" : pendingTool.name === "workspace_check" ? "checking" : pendingTool.name === "workspace_search" ? "searching" : pendingTool.name.startsWith("workspace_") ? "reading" : "computing";
-      const fileChange = host.workspace.changeState(conversation.id);
-      if (live.run && fileChange?.status === "pending") phase = "approval";
       return {
-        conversationId, running: Boolean(live.run || compaction?.status === "running"), latestEntryId: latest ?? null, compaction,
+        ...activity, latestEntryId: latest ?? null, compaction,
         plan: plan.steps.length ? { revision: plan.revision, steps: plan.steps.map(step => ({ text: step.text, status: step.status })) } : null,
         model: agent.model ? { providerId: agent.model.provider, modelId: agent.model.modelId } : null,
         thinkingLevel: agent.thinkingLevel ?? "off",
@@ -344,10 +348,7 @@ export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: Dur
         workspace: host.workspace.state().workspace,
         workspaceGrant: host.workspace.authorization(conversation.id),
         fileChange,
-        failureReason: contextReset ? null : live.runFailure?.reason ?? null,
-        canResume: !contextReset && !live.run && compaction?.status !== "running" && Boolean(live.runFailure && resumableReasons.has(live.runFailure.reason)),
         contextReset,
-        phase,
         partialThinking: thinking.slice(-12000),
         thinkingTruncated: thinking.length > 12000,
         partialText: content.filter((item) => item.type === "text").map((item) => item.text).join("").slice(0, 12000),

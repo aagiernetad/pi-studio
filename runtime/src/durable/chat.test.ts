@@ -122,7 +122,7 @@ async function fixture(context: TestContext) {
         assert.ok(status.success);
         const change = status.result.fileChange as { id: string; path: string; status: string } | null;
         if (change?.status === "pending") { assert.equal(status.result.phase, "approval"); return change; }
-        assert.ok(Date.now() < deadline, "the native edit tool reaches approval");
+        assert.ok(Date.now() < deadline, "the native edit tool reaches approval: " + JSON.stringify(status.result));
         await new Promise(resolve => setTimeout(resolve, 10));
       }
     },
@@ -131,6 +131,59 @@ async function fixture(context: TestContext) {
     async reopen() { await host.close(); host = await DurableHost.open(directory, credentials); },
   };
 }
+
+test("conversation activity batches native runs and approvals without exposing hidden conversations or changing execution", { timeout: 20_000 }, async context => {
+  const f = await fixture(context);
+  const root = join(f.directory, "project"); await mkdir(root); await writeFile(join(root, "file.ts"), "old");
+  const chosen = await f.request("workspace.open", { path: root }); assert.ok(chosen.success);
+  const allowed = await f.request("conversation.workspace.authorize", { conversationId: f.conversation.id, workspaceId: (chosen.result.workspace as { id: string }).id }); assert.ok(allowed.success);
+  f.setTool("workspace_propose_edit", { grantId: (allowed.result.grant as { id: string }).id, path: "file.ts", oldText: "old", newText: "new" });
+  const first = await f.request("conversation.chat.submit", f.input("修改文件")); assert.ok(first.success);
+  const proposal = await f.pendingChange();
+  const other = await createUserConversation(f.host.harness, randomUUID(), "另一个任务");
+  const idle = await createUserConversation(f.host.harness, randomUUID(), "未开始");
+  f.setMode("slow");
+  const second = await f.request("conversation.chat.submit", { ...f.input("另一项分析"), conversationId: other.id }); assert.ok(second.success);
+  const deadline = Date.now() + 5000;
+  while (true) {
+    const status = await f.request("conversation.chat.status", { conversationId: other.id }); assert.ok(status.success);
+    if (status.result.phase === "responding") break;
+    assert.ok(Date.now() < deadline); await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  const ids = [other.id, idle.id, f.conversation.id];
+  const callCount = f.calls.length;
+  const batch = await f.request("conversation.activity", { conversationIds: ids }); assert.ok(batch.success);
+  const items = batch.result.items as { conversationId: number; running: boolean; phase: string | null; failureReason: string | null; canResume: boolean }[];
+  assert.deepEqual(items.map(item => item.conversationId), ids);
+  assert.equal(items[0]?.running, true); assert.equal(items[1]?.running, false); assert.equal(items[1]?.phase, null); assert.equal(items[2]?.phase, "approval");
+  for (const item of items) {
+    const full = await f.request("conversation.chat.status", { conversationId: item.conversationId }); assert.ok(full.success);
+    for (const key of Object.keys(item)) assert.deepEqual(item[key as keyof typeof item], full.result[key]);
+    assert.deepEqual(Object.keys(item).sort(), ["canResume", "conversationId", "failureReason", "phase", "running"]);
+  }
+  assert.equal(f.calls.length, callCount, "activity reads do not call models, stop runs or approve files");
+  assert.equal(await readFile(join(root, "file.ts"), "utf8"), "old");
+  const hidden = await f.host.createConversation();
+  for (const target of [hidden.id, (await f.host.root()).id, 999999]) {
+    const rejected = await f.request("conversation.activity", { conversationIds: [f.conversation.id, target] });
+    assert.ok(!rejected.success && rejected.error.code === "CONVERSATION_NOT_FOUND"); assert.equal("result" in rejected, false);
+  }
+  for (const invalid of [[], [other.id, other.id], [0], [-1], ["1"], Array.from({ length: 101 }, (_, i) => i + 1)]) {
+    const result = await f.request("conversation.activity", { conversationIds: invalid }); assert.ok(!result.success && result.error.code === "INVALID_PARAMS");
+  }
+  const aborted = await f.request("conversation.chat.abort", { conversationId: other.id }); assert.ok(aborted.success); await f.settled(second.result.submissionId);
+  const stopped = await f.request("conversation.activity", { conversationIds: [other.id] }); assert.ok(stopped.success);
+  assert.deepEqual((stopped.result.items as typeof items)[0], { conversationId: other.id, running: false, phase: null, failureReason: "aborted", canResume: true });
+  f.setMode("success");
+  assert.ok((await f.request("conversation.workspace.decide", { conversationId: f.conversation.id, changeId: proposal.id, approved: true })).success); await f.settled(first.result.submissionId);
+  await f.reopen();
+  const restored = await f.request("conversation.activity", { conversationIds: ids }); assert.ok(restored.success);
+  assert.equal((restored.result.items as typeof items).find(item => item.conversationId === f.conversation.id)?.running, false);
+  assert.equal((restored.result.items as typeof items).find(item => item.conversationId === other.id)?.canResume, true);
+  const reset = await f.request("conversation.context.reset", { conversationId: other.id, requestId: randomUUID() }); assert.ok(reset.success);
+  const cleared = await f.request("conversation.activity", { conversationIds: [other.id] }); assert.ok(cleared.success);
+  assert.deepEqual((cleared.result.items as typeof items)[0], { conversationId: other.id, running: false, phase: null, failureReason: null, canResume: false });
+});
 
 test("chat file context captures selected evidence once and survives recovery and idempotent retries without file access", { timeout: 20_000 }, async context => {
   const f = await fixture(context);
@@ -560,6 +613,8 @@ test("manual compaction stops and recovers natively, and model failure preserves
   let deadline = Date.now() + 5000;
   while (f.calls.length < 5) { assert.ok(Date.now() < deadline); await new Promise(resolve => setTimeout(resolve, 10)); }
   const status = await f.request("conversation.chat.status", { conversationId: f.conversation.id }); assert.ok(status.success && status.result.running && status.result.phase === "compacting");
+  const activity = await f.request("conversation.activity", { conversationIds: [f.conversation.id] }); assert.ok(activity.success);
+  assert.equal((activity.result.items as { phase: string }[])[0]?.phase, "compacting");
   for (const method of ["conversation.context.compact", "conversation.context.reset", "conversation.chat.resume"]) {
     const denied = await f.request(method, { conversationId: f.conversation.id, requestId: randomUUID() }); assert.ok(!denied.success && denied.error.code === "CONVERSATION_BUSY");
   }

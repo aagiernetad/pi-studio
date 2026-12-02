@@ -130,6 +130,19 @@ async function fixture(run, withChat = false) {
             if (args.cursor && state.holdOlder) return new Promise(resolve => { state.releaseOlder = () => resolve({ items: [{ id: 99, kind: "probe", data: "不应混入的旧页", model: null }], nextCursor: null }); });
             return { items: [...(state.entries[args.conversationId] ?? [])], nextCursor: state.paginated ? { before: 1 } : null };
           }
+          if (command === "conversation_activity") {
+            const ids = args.input.conversationIds;
+            state.activityArgs ??= []; state.activityArgs.push([...ids]);
+            const result = { items: ids.map(id => {
+              const status = chatStatus(id);
+              return structuredClone({ conversationId: id, running: status.running,
+                phase: status.running && state.fileChanges[id]?.status === 'pending' ? 'approval' : status.running ? status.phase ?? 'waiting' : null,
+                failureReason: status.failureReason, canResume: status.canResume });
+            }) };
+            if (state.failActivity) throw 'IPC_TIMEOUT: synthetic-activity-private';
+            if (state.holdActivity) return new Promise(resolve => { state.heldActivities ??= []; state.heldActivities.push({ ids: [...ids], release: () => resolve(result) }); });
+            return result;
+          }
           if (command === "conversation_chat_status") {
             const result = structuredClone({ ...chatStatus(args.conversationId), workspace: state.workspace ?? null,
               workspaceGrant: state.directoryGrants?.[args.conversationId] ?? null, fileChange: state.fileChanges[args.conversationId] ?? null });
@@ -776,6 +789,87 @@ test("沙箱和工具轮次按会话恢复，未知提交重试保留原参数�
   await chat.getByRole('button', { name: '继续上次生成', exact: true }).click();
   assert.equal(await page.evaluate(() => window.fixture.resumeArgs.length), 1);
   assert.equal(await page.evaluate(() => window.fixture.submitArgs.length), sent);
+}, true));
+
+test("会话运行状态跨会话更新，可返回审批或继续任务且保留独立草稿", async () => fixture(async page => {
+  const first = page.getByRole('button', { name: '会话甲 #1', exact: true });
+  const second = page.getByRole('button', { name: '会话乙 #2', exact: true });
+  await page.evaluate(() => { window.fixture.slowChat = true; });
+  await page.getByLabel('消息内容').fill('处理任务甲');
+  await page.getByRole('button', { name: '发送消息', exact: true }).click();
+  await first.getByLabel('会话状态：生成中', { exact: true }).waitFor();
+  await second.click();
+  await page.getByLabel('消息内容').fill('保留乙的下一项任务');
+  await page.evaluate(() => { window.fixture.statuses[1].phase = 'testing'; });
+  await first.getByLabel('会话状态：隔离测试', { exact: true }).waitFor();
+  assert.equal(await second.locator('.conversation-activity').count(), 0);
+  await page.evaluate(() => {
+    window.fixture.fileChanges[1] = { id: 'activity-proposal', path: 'src/main.ts', status: 'pending', operation: 'edit' };
+    window.fixture.filePreviews['activity-proposal'] = { before: 'old', after: 'new' };
+  });
+  await first.getByLabel('会话状态：待批准', { exact: true }).waitFor();
+  assert.equal(await page.evaluate(() => window.fixture.fileDecisionArgs?.length ?? 0), 0);
+  for (const theme of ['dark', 'light']) {
+    await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, theme);
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.getByRole('button', { name: '☰ 会话列表', exact: true }).click();
+    assert.equal(await first.getByLabel('会话状态：待批准', { exact: true }).isVisible(), true);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    await first.click();
+    await page.getByRole('button', { name: '查看差异', exact: true }).waitFor();
+    await page.getByRole('button', { name: '☰ 会话列表', exact: true }).click();
+    await second.click();
+    assert.equal(await page.getByLabel('消息内容').inputValue(), '保留乙的下一项任务');
+  }
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await first.click();
+  await page.getByRole('button', { name: '查看差异', exact: true }).click();
+  await page.getByRole('button', { name: '批准并写入', exact: true }).click();
+  await page.waitForFunction(() => window.fixture.fileDecisionArgs?.length === 1);
+  await page.getByRole('button', { name: '关闭文件差异', exact: true }).click();
+  await page.waitForFunction(() => !document.querySelector('[data-conversation-id="1"] .conversation-activity'));
+  await page.evaluate(() => { Object.assign(window.fixture.statuses[2], { running: false, failureReason: 'turn_limit', canResume: true }); });
+  await second.getByLabel('会话状态：待继续', { exact: true }).waitFor();
+  await second.click();
+  assert.equal(await page.getByLabel('消息内容').inputValue(), '保留乙的下一项任务');
+  await page.getByRole('button', { name: '继续上次生成', exact: true }).click();
+  await page.waitForFunction(() => !document.querySelector('[data-conversation-id="2"] .conversation-activity'));
+  assert.equal(await page.getByLabel('消息内容').inputValue(), '保留乙的下一项任务');
+  assert.equal(await page.evaluate(() => window.fixture.resumeArgs.length), 1);
+  assert.equal(await page.evaluate(() => window.fixture.submitArgs.length), 1, 'monitoring and navigation never submit a new prompt');
+}, true));
+
+test("会话运行状态覆盖已加载分页，旧查询迟到和读取失败不会留下错误徽标", async () => fixture(async page => {
+  await page.evaluate(() => {
+    window.fixture.conversations = Array.from({ length: 24 }, (_, index) => ({ id: 24 - index, title: `任务 ${24 - index}`, createdAt: index }));
+    window.fixture.statuses[1] = { running: true, phase: 'analyzing', failureReason: null, canResume: false };
+    window.fixture.holdActivity = true;
+  });
+  await page.getByRole('button', { name: '刷新列表', exact: true }).click();
+  await page.waitForFunction(() => window.fixture.heldActivities?.some(item => item.ids.length === 20));
+  await page.getByLabel('搜索会话标题', { exact: true }).fill('任务 1');
+  await page.getByRole('button', { name: '搜索', exact: true }).click();
+  await page.waitForFunction(() => window.fixture.heldActivities?.some(item => item.ids.length === 11));
+  await page.evaluate(() => {
+    window.fixture.holdActivity = false;
+    const pending = window.fixture.heldActivities;
+    pending.find(item => item.ids.length === 11).release();
+    pending.find(item => item.ids.length === 20).release();
+  });
+  await page.getByRole('button', { name: '任务 1 #1', exact: true }).getByLabel('会话状态：分析中', { exact: true }).waitFor();
+  assert.equal(await page.getByRole('button', { name: '任务 24 #24', exact: true }).count(), 0);
+  await page.getByRole('button', { name: '清除搜索', exact: true }).click();
+  await page.getByRole('button', { name: '加载更多', exact: true }).click();
+  await page.getByRole('button', { name: '任务 1 #1', exact: true }).getByLabel('会话状态：分析中', { exact: true }).waitFor();
+  assert.equal(await page.evaluate(() => window.fixture.activityArgs.some(ids => ids.length === 24 && ids.includes(1))), true);
+  await page.evaluate(() => { window.fixture.failActivity = true; });
+  await page.getByRole('button', { name: '重试运行状态', exact: true }).waitFor();
+  assert.equal(await page.locator('.conversation-activity').count(), 0);
+  assert.equal((await page.locator('body').innerText()).includes('synthetic-activity-private'), false);
+  await page.evaluate(() => { window.fixture.failActivity = false; window.fixture.statuses[1].running = false; });
+  await page.getByRole('button', { name: '重试运行状态', exact: true }).click();
+  await page.waitForFunction(() => !Array.from(document.querySelectorAll('button')).some(button => button.textContent === '重试运行状态'));
+  assert.equal(await page.locator('.conversation-activity').count(), 0);
 }, true));
 
 test("聊天引用文件按会话保留选择，未知回复重试原请求，历史显示快照校验值", async () => fixture(async page => {

@@ -216,6 +216,14 @@ async fn conversation_rename(
 }
 
 #[tauri::command]
+async fn conversation_activity(
+    state: State<'_, RuntimeState>,
+    input: Value,
+) -> Result<Value, String> {
+    call_runtime(state.client.clone(), "conversation.activity", input).await
+}
+
+#[tauri::command]
 async fn conversation_usage(
     state: State<'_, RuntimeState>,
     conversation_id: i64,
@@ -573,6 +581,7 @@ pub fn run() {
             workspace_close,
             conversation_create,
             conversation_list,
+            conversation_activity,
             conversation_rename,
             conversation_fork,
             conversation_usage,

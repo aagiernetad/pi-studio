@@ -5,6 +5,7 @@ import {
   type Harness,
   type ConversationId,
   type EntryId,
+  type Tx,
 } from "@earendil-works/pi-durable";
 import { RuntimeApplicationError } from "../protocol/errors.js";
 
@@ -148,6 +149,14 @@ export async function getUserConversation(
   );
 
   return index?.items[String(id)] ?? null;
+}
+
+/** Validate a whole batch against one user index before reading native state. */
+export async function requireUserConversations(tx: Tx, ids: number[]): Promise<void> {
+  const index = await tx.doc(UserConversations);
+  if (ids.some(id => !index.items[String(id)])) {
+    throw new RuntimeApplicationError("CONVERSATION_NOT_FOUND", "Conversation does not exist or is not visible.");
+  }
 }
 
 /** 仅修改 Studio 标题；不改变 Durable Conversation、Entries 或创建幂等键。 */
