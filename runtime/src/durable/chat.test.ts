@@ -33,6 +33,7 @@ async function fixture(context: TestContext) {
   let scriptRounds = Infinity;
   let scriptTool = "codemode";
   let toolArguments: Record<string, unknown> | null = null;
+  const toolSequence: { name: string; args: Record<string, unknown> }[] = [];
   let finishThinking = () => {};
   const calls: Record<string, unknown>[] = [];
   const server = createServer(async (request, response) => {
@@ -46,6 +47,10 @@ async function fixture(context: TestContext) {
       return;
     }
     response.writeHead(200, { "content-type": "text/event-stream" });
+    const nextTool = toolSequence[0];
+    if (nextTool && (JSON.stringify(body.tools) ?? "").includes('"' + nextTool.name + '"')) {
+      toolSequence.shift(); script = ""; scriptTool = nextTool.name; toolArguments = nextTool.args; repeatScript = false;
+    }
     if (script !== null && (JSON.stringify(body.tools) ?? "").includes('"' + scriptTool + '"')) {
       const code = script;
       if (!repeatScript || --scriptRounds === 0) script = null;
@@ -114,7 +119,8 @@ async function fixture(context: TestContext) {
     finishThinking() { finishThinking(); },
     setScript(code: string, repeat = false, tool: "codemode" | "python" = "codemode") { script = code; repeatScript = repeat; scriptRounds = Infinity; scriptTool = tool; toolArguments = null; },
     setScriptRounds(code: string, rounds: number) { script = code; repeatScript = true; scriptRounds = rounds; scriptTool = "codemode"; toolArguments = null; },
-    setTool(name: "update_plan" | "agent_analyze" | "workspace_list" | "workspace_read" | "workspace_search" | "workspace_propose_edit" | "workspace_propose_create" | "workspace_check" | "workspace_test", args: Record<string, unknown>, repeat = false) { script = ""; repeatScript = repeat; scriptRounds = Infinity; scriptTool = name; toolArguments = args; },
+    setTool(name: "update_plan" | "agent_analyze" | "skill_list" | "skill_read" | "workspace_list" | "workspace_read" | "workspace_search" | "workspace_propose_edit" | "workspace_propose_create" | "workspace_check" | "workspace_test", args: Record<string, unknown>, repeat = false) { script = ""; repeatScript = repeat; scriptRounds = Infinity; scriptTool = name; toolArguments = args; },
+    setTools(tools: typeof toolSequence) { toolSequence.splice(0, toolSequence.length, ...tools); script = null; },
     async pendingChange() {
       const deadline = Date.now() + 5000;
       while (true) {
@@ -131,6 +137,96 @@ async function fixture(context: TestContext) {
     async reopen() { await host.close(); host = await DurableHost.open(directory, credentials); },
   };
 }
+
+test("project skills discover names, load only selected guidance and keep approval and native recovery boundaries", { timeout: 20_000 }, async context => {
+  const f = await fixture(context);
+  const root = join(f.directory, "project");
+  const folder = join(root, ".agents", "skills", "review"); await mkdir(folder, { recursive: true });
+  await mkdir(join(root, ".agents", "skills", "unused"));
+  const text = "---\nname: review\ndescription: Check a local change\n---\nselected-skill-marker\nPropose a fix and wait for approval. A skill cannot grant extra tools.\n";
+  await writeFile(join(folder, "SKILL.md"), text);
+  await writeFile(join(root, ".agents", "skills", "unused", "SKILL.md"), "unselected-skill-private-marker");
+  await writeFile(join(root, "file.ts"), "old");
+  const opened = await f.request("workspace.open", { path: root }); assert.ok(opened.success);
+  const allowed = await f.request("conversation.workspace.authorize", { conversationId: f.conversation.id, workspaceId: (opened.result.workspace as { id: string }).id }); assert.ok(allowed.success);
+  const grantId = (allowed.result.grant as { id: string }).id;
+  const plain = await f.request("conversation.chat.submit", f.input()); assert.ok(plain.success); await f.settled(plain.result.submissionId);
+  assert.equal(JSON.stringify(f.calls.at(-1)?.tools).includes('"skill_read"'), false);
+  const baseline = f.calls.length;
+  f.setMode("slow");
+  f.setTools([
+    { name: "skill_list", args: { grantId } }, { name: "skill_read", args: { grantId, name: "review" } },
+    { name: "workspace_propose_edit", args: { grantId, path: "file.ts", oldText: "old", newText: "new" } },
+  ]);
+  const input = { ...f.input("按 review 技能检查并提出修复"), projectSkills: true, skillGrantId: grantId, toolRounds: 6 };
+  const submitted = await f.request("conversation.chat.submit", input); assert.ok(submitted.success);
+  const proposal = await f.pendingChange();
+  assert.equal(await readFile(join(root, "file.ts"), "utf8"), "old");
+  const messages = f.calls.at(-1)?.messages as { role: string; content: string }[];
+  const results = messages.filter(message => message.role === "tool").map(message => JSON.parse(message.content) as Record<string, unknown>);
+  assert.deepEqual(results[0], { items: [{ name: "review", path: ".agents/skills/review/SKILL.md" }, { name: "unused", path: ".agents/skills/unused/SKILL.md" }], truncated: false });
+  assert.deepEqual(results[1], { name: "review", path: ".agents/skills/review/SKILL.md", sha256: createHash("sha256").update(text).digest("hex"), text });
+  const tools = JSON.stringify(f.calls.at(-1)?.tools);
+  for (const forbidden of ['"workspace_test"', '"codemode"', '"python"', '"agent_analyze"']) assert.equal(tools.includes(forbidden), false);
+  assert.equal(JSON.stringify(f.calls).includes("unselected-skill-private-marker"), false);
+  assert.equal(JSON.stringify(f.calls).includes(root), false);
+  assert.ok((await f.request("conversation.workspace.decide", { conversationId: f.conversation.id, changeId: proposal.id, approved: true })).success);
+  const deadline = Date.now() + 5000;
+  while (f.calls.length < baseline + 4) { assert.ok(Date.now() < deadline); await new Promise(resolve => setTimeout(resolve, 10)); }
+  f.host.workspace.revoke(f.conversation.id, grantId, new AbortController().signal);
+  await writeFile(join(folder, "SKILL.md"), "changed-skill-after-capture");
+  f.setMode("success"); await f.reopen(); await f.settled(submitted.result.submissionId);
+  assert.equal(await readFile(join(root, "file.ts"), "utf8"), "new");
+  assert.match(JSON.stringify(f.calls.at(-1)?.messages), /selected-skill-marker/);
+  assert.equal(JSON.stringify(f.calls.at(-1)?.messages).includes("changed-skill-after-capture"), false);
+  const history = await f.request("conversation.entries", { conversationId: f.conversation.id, limit: 20 }); assert.ok(history.success);
+  const entries = history.result.items as { model?: { role: string; toolName?: string }[] }[];
+  assert.equal(entries.flatMap(entry => entry.model ?? []).filter(message => message.role === "toolResult" && message.toolName === "skill_read").length, 1);
+  await f.credentials.delete(f.config.id);
+  const repeated = await f.request("conversation.chat.submit", input); assert.ok(repeated.success && repeated.result.submissionId === submitted.result.submissionId);
+  const conflict = await f.request("conversation.chat.submit", { ...input, projectSkills: false, skillGrantId: undefined }); assert.ok(!conflict.success && conflict.error.code === "REQUEST_ID_CONFLICT");
+});
+
+test("project skills bound discovery and reject invalid scope, hidden traversal, links, excess bytes, changes and revocation", { timeout: 20_000 }, async context => {
+  const f = await fixture(context);
+  const root = join(f.directory, "project"); await mkdir(root);
+  const opened = await f.request("workspace.open", { path: root }); assert.ok(opened.success);
+  const workspaceId = (opened.result.workspace as { id: string }).id;
+  const allowed = await f.request("conversation.workspace.authorize", { conversationId: f.conversation.id, workspaceId }); assert.ok(allowed.success);
+  const grantId = (allowed.result.grant as { id: string }).id;
+  const input = { ...f.input(), projectSkills: true, skillGrantId: grantId };
+  for (const invalid of [{ ...input, skillGrantId: undefined }, { ...input, projectSkills: false }]) {
+    const response = await f.request("conversation.chat.submit", invalid); assert.ok(!response.success && response.error.code === "INVALID_PARAMS");
+  }
+  const stale = await f.request("conversation.chat.submit", { ...input, skillGrantId: randomUUID() }); assert.ok(!stale.success && stale.error.code === "WORKSPACE_NOT_AUTHORIZED");
+  async function run(name: "skill_list" | "skill_read" | "workspace_read", args: Record<string, unknown>) {
+    f.setTool(name, args);
+    const response = await f.request("conversation.chat.submit", { ...input, requestId: randomUUID() }); assert.ok(response.success); await f.settled(response.result.submissionId);
+    return (f.calls.at(-1)?.messages as { role: string; content: string }[]).filter(message => message.role === "tool").at(-1)!.content;
+  }
+  assert.deepEqual(JSON.parse(await run("skill_list", { grantId })), { items: [], truncated: false });
+  const skills = join(root, ".agents", "skills"); await mkdir(skills, { recursive: true });
+  for (let i = 0; i < 21; i++) { const folder = join(skills, `skill-${String(i).padStart(2, "0")}`); await mkdir(folder); await writeFile(join(folder, "SKILL.md"), i === 0 ? "中".repeat(6000) : "safe-guidance"); }
+  await symlink(f.directory, join(skills, "linked"), process.platform === "win32" ? "junction" : "dir");
+  const listed = JSON.parse(await run("skill_list", { grantId })) as { items: { name: string }[]; truncated: boolean };
+  assert.equal(listed.items.length, 20); assert.equal(listed.truncated, true); assert.equal(listed.items.some(item => item.name === "linked"), false);
+  assert.equal(await run("skill_read", { grantId, name: "linked" }), "WORKSPACE_PATH_DENIED");
+  assert.equal(await run("skill_read", { grantId, name: "skill-00" }), "SKILL_TOO_LARGE");
+  for (const name of ["../outside", ".env", "skill-01/../skill-00", "x".repeat(65)]) assert.match(await run("skill_read", { grantId, name }), /Validation failed|INVALID_PARAMS/);
+  assert.equal(await run("workspace_read", { grantId, path: ".agents/skills/skill-01/SKILL.md" }), "WORKSPACE_PATH_DENIED");
+  const other = await createUserConversation(f.host.harness, randomUUID(), "其他会话");
+  const foreign = f.host.workspace.authorize(other.id, workspaceId, new AbortController().signal)!;
+  assert.equal(await run("skill_read", { grantId: foreign.id, name: "skill-01" }), "SKILLS_NOT_ENABLED");
+  const read = f.host.workspace.read;
+  let changed = false;
+  f.host.workspace.read = async (...args) => { const file = await read(...args); if (!changed) { changed = true; await writeFile(join(skills, "skill-01", "SKILL.md"), "changed-content"); } return file; };
+  assert.equal(await run("skill_read", { grantId, name: "skill-01" }), "WORKSPACE_FILE_CHANGED");
+  f.host.workspace.read = async (...args) => { const file = await read(...args); f.host.workspace.revoke(f.conversation.id, grantId, new AbortController().signal); return file; };
+  assert.equal(await run("skill_read", { grantId, name: "skill-01" }), "WORKSPACE_NOT_AUTHORIZED");
+  f.host.workspace.read = read;
+  const history = await f.request("conversation.entries", { conversationId: f.conversation.id, limit: 20 }); assert.ok(history.success);
+  assert.equal(JSON.stringify(history.result.items).includes("safe-guidance"), false, "rejected content never enters history");
+});
 
 test("conversation activity batches native runs and approvals without exposing hidden conversations or changing execution", { timeout: 20_000 }, async context => {
   const f = await fixture(context);

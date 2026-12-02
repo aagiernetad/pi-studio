@@ -17,7 +17,7 @@ export async function readChatState(tx: Tx, conversationId: ConversationId, file
     if (item.type === "text" && item.text) phase = "responding";
   }
   const pendingTool = live.tools?.find(tool => tool.status !== "done");
-  if (live.run && pendingTool) phase = pendingTool.name === "update_plan" ? "responding" : pendingTool.name === "agent_analyze" ? "analyzing" : pendingTool.name === "workspace_test" ? "testing" : pendingTool.name === "workspace_check" ? "checking" : pendingTool.name === "workspace_search" ? "searching" : pendingTool.name.startsWith("workspace_") ? "reading" : "computing";
+  if (live.run && pendingTool) phase = pendingTool.name === "update_plan" ? "responding" : pendingTool.name === "agent_analyze" ? "analyzing" : pendingTool.name === "workspace_test" ? "testing" : pendingTool.name === "workspace_check" ? "checking" : pendingTool.name === "workspace_search" ? "searching" : pendingTool.name.startsWith("workspace_") || pendingTool.name.startsWith("skill_") ? "reading" : "computing";
   if (live.run && fileChange?.status === "pending") phase = "approval";
   const activity = {
     conversationId, running: Boolean(live.run || compaction?.status === "running"), phase,

@@ -57,7 +57,7 @@ function modelText(value: unknown): string | null {
     const record: Record<string, unknown> = item;
     if (record.role !== "user" && record.role !== "assistant" && record.role !== "toolResult") continue;
     if (record.stopReason === "error") { text.push("模型请求失败，请检查凭据、模型权限或网络。"); continue; }
-    if (record.role === "toolResult" && ["update_plan", "agent_analyze", "workspace_list", "workspace_read", "workspace_search", "workspace_propose_edit", "workspace_propose_create", "workspace_check", "workspace_test"].includes(String(record.toolName)) && Array.isArray(record.content)) {
+    if (record.role === "toolResult" && ["update_plan", "agent_analyze", "skill_list", "skill_read", "workspace_list", "workspace_read", "workspace_search", "workspace_propose_edit", "workspace_propose_create", "workspace_check", "workspace_test"].includes(String(record.toolName)) && Array.isArray(record.content)) {
       const raw = record.content.filter(part => part?.type === "text").map(part => part.text).join("\n");
       if (record.toolName === "update_plan" && ["PLAN_STALE", "PLAN_UNAVAILABLE", "PLAN_FAILED", "INVALID_PARAMS"].includes(raw)) {
         text.push(raw === "PLAN_STALE" ? "计划已变化，旧更新未覆盖当前步骤。" : "计划未更新，请检查任务步骤或稍后重试。"); continue;
@@ -69,10 +69,22 @@ function modelText(value: unknown): string | null {
           WORKSPACE_FILE_UNSUPPORTED: "分析只支持受限的 UTF-8 文本文件。", WORKSPACE_FILE_TOO_LARGE: "分析文件过大，请提供相关片段。", WORKSPACE_CHANGED: "工作目录已变化，请重新授权并发送消息。", INVALID_PARAMS: "分析任务或文件选择无效。" };
         if (errors[raw]) { text.push(errors[raw]); continue; }
       }
+      if (record.toolName === "skill_list" || record.toolName === "skill_read") {
+        const errors: Record<string, string> = { SKILLS_NOT_ENABLED: "本条消息未启用项目技能，请启用后重新发送。", WORKSPACE_NOT_AUTHORIZED: "项目技能目录授权已失效，请重新授权并发送。", WORKSPACE_CHANGED: "工作目录已变化，请重新授权项目技能。",
+          SKILL_TOO_LARGE: "技能说明超过 16 KiB，请缩小内容后重新载入。", WORKSPACE_FILE_TOO_LARGE: "技能说明超过 16 KiB，请缩小内容后重新载入。", WORKSPACE_FILE_CHANGED: "技能读取期间发生变化，请重新载入。",
+          WORKSPACE_PATH_DENIED: "技能路径不可访问，不支持链接或范围外路径。", WORKSPACE_FILE_UNSUPPORTED: "技能说明须为 UTF-8 文本。", SKILL_READ_FAILED: "技能读取未完成，请检查目录及 SKILL.md 是否存在。", INVALID_PARAMS: "技能名称或参数无效。" };
+        if (errors[raw]) { text.push(errors[raw]); continue; }
+      }
       try {
         const result: unknown = JSON.parse(raw);
         if (result && typeof result === "object") {
           const value = result as Record<string, unknown>;
+          if (record.toolName === "skill_list" && Array.isArray(value.items)) {
+            text.push((value.items.flatMap(item => item && typeof item.name === "string" ? [item.name] : []).join("\n") || "未发现可用的项目技能。") + (value.truncated ? "\n（技能目录扫描不完整，可指定已知名称载入）" : "")); continue;
+          }
+          if (record.toolName === "skill_read" && typeof value.path === "string" && typeof value.text === "string" && typeof value.sha256 === "string") {
+            text.push(value.path + " · " + value.sha256 + "\n\n" + value.text); continue;
+          }
           if (record.toolName === "workspace_test" && typeof value.exitCode === "number") {
             text.push(`隔离测试进程已退出（退出码 ${value.exitCode}）。` +
               (typeof value.diagnostic === "string" && value.diagnostic ? "\n" + value.diagnostic : "") + (value.truncated ? "\n（输出已截断）" : "") +
@@ -132,8 +144,10 @@ function toolCalls(value: unknown): { code: string; language: string }[] {
   return value.flatMap(message => message?.role === "assistant" && Array.isArray(message.content)
     ? message.content.flatMap((part: unknown) => {
       if (!part || typeof part !== "object" || !("type" in part) || part.type !== "toolCall" ||
-        !("name" in part) || !["codemode", "python", "update_plan", "agent_analyze", "workspace_list", "workspace_read", "workspace_search", "workspace_propose_edit", "workspace_propose_create", "workspace_check", "workspace_test"].includes(String(part.name)) || !("arguments" in part)) return [];
+        !("name" in part) || !["codemode", "python", "update_plan", "agent_analyze", "skill_list", "skill_read", "workspace_list", "workspace_read", "workspace_search", "workspace_propose_edit", "workspace_propose_create", "workspace_check", "workspace_test"].includes(String(part.name)) || !("arguments" in part)) return [];
       const args = part.arguments;
+      if (part.name === "skill_list") return [{ code: ".agents/skills", language: "发现项目技能" }];
+      if (part.name === "skill_read") return args && typeof args === "object" && "name" in args && typeof args.name === "string" ? [{ code: args.name, language: "载入项目技能" }] : [];
       if (part.name === "workspace_test") {
         return args && typeof args === "object" && "tests" in args && Array.isArray(args.tests) ? [{ code: args.tests.filter(path => typeof path === "string").join("\n"), language: "隔离项目测试" }] : [];
       }
@@ -400,7 +414,7 @@ export default function ConversationTranscript({
               tabIndex={-1}
             >
               <div className="transcript-entry-header">
-                <strong>{entry.kind === "studio.chat-input" || entry.kind === "pi.user" ? "你" : entry.kind === "pi.assistant" ? "助手" : entry.kind === "pi.compaction" ? "上下文摘要" : entry.kind === "pi.reset" ? "新上下文" : entry.kind === "pi.tool-result" && Array.isArray(entry.model) && entry.model.some(message => message?.toolName === "update_plan") ? "计划记录" : entry.kind === "pi.tool-result" && Array.isArray(entry.model) && entry.model.some(message => message?.toolName === "agent_analyze") ? "分析结果" : entry.kind === "pi.tool-result" ?
+                <strong>{entry.kind === "studio.chat-input" || entry.kind === "pi.user" ? "你" : entry.kind === "pi.assistant" ? "助手" : entry.kind === "pi.compaction" ? "上下文摘要" : entry.kind === "pi.reset" ? "新上下文" : entry.kind === "pi.tool-result" && Array.isArray(entry.model) && entry.model.some(message => message?.toolName === "update_plan") ? "计划记录" : entry.kind === "pi.tool-result" && Array.isArray(entry.model) && entry.model.some(message => message?.toolName === "agent_analyze") ? "分析结果" : entry.kind === "pi.tool-result" && Array.isArray(entry.model) && entry.model.some(message => message?.toolName === "skill_list" || message?.toolName === "skill_read") ? "技能结果" : entry.kind === "pi.tool-result" ?
                   Array.isArray(entry.model) && entry.model.some(message => typeof message?.toolName === "string" && message.toolName.startsWith("workspace_")) ? "文件结果" : "计算结果" : entry.kind}</strong>
 
               </div>

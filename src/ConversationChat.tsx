@@ -33,7 +33,7 @@ type Status = {
   thinkingTruncated?: boolean;
 };
 export type FileContext = { grantId: string; files: string[] };
-type Input = { conversationId: number; requestId: string; providerId: string; modelId: string; content: string; thinkingLevel?: ThinkingLevel; sandbox?: boolean; analysis?: boolean; projectTests?: boolean; testGrantId?: string; toolRounds?: number; fileContext?: FileContext };
+type Input = { conversationId: number; requestId: string; providerId: string; modelId: string; content: string; thinkingLevel?: ThinkingLevel; sandbox?: boolean; analysis?: boolean; projectTests?: boolean; testGrantId?: string; projectSkills?: boolean; skillGrantId?: string; toolRounds?: number; fileContext?: FileContext };
 type CompactInput = { conversationId: number; requestId: string };
 export type ConversationDraft = { content: string; input: Input | null; compact?: CompactInput | null; fileContext?: FileContext | null };
 export type DraftUpdate =
@@ -57,7 +57,7 @@ function message(cause: unknown): string {
     CHAT_NOT_RESUMABLE: "当前会话已无待继续的回复，请检查最新历史。",
     CONTEXT_EMPTY: "当前是新上下文，暂时无需整理。",
     CREDENTIAL_STORE_UNAVAILABLE: "无法读取系统凭据，请稍后重试。",
-    WORKSPACE_NOT_AUTHORIZED: "目录授权已变化，请重新授权并选择文件或隔离测试。",
+    WORKSPACE_NOT_AUTHORIZED: "目录授权已变化，请重新授权并勾选所需能力。",
     WORKSPACE_CONTEXT_TOO_LARGE: "引用文件合计超过 16 KiB，请减少文件后重试。",
     WORKSPACE_FILE_TOO_LARGE: "引用文件超过 64 KiB，请移除后重试。",
     WORKSPACE_FILE_UNSUPPORTED: "引用文件须为支持的 UTF-8 文本。",
@@ -83,6 +83,7 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
   const [sandbox, setSandbox] = useState(draft?.input?.sandbox ?? false);
   const [analysis, setAnalysis] = useState(draft?.input?.analysis ?? false);
   const [testGrantId, setTestGrantId] = useState<string | null>(draft?.input?.testGrantId ?? null);
+  const [skillGrantId, setSkillGrantId] = useState<string | null>(draft?.input?.skillGrantId ?? null);
   const [toolRounds, setToolRounds] = useState(draft?.input?.toolRounds ?? 3);
   const [modelsLoading, setModelsLoading] = useState(true);
   const [status, setStatus] = useState<Status | null>(null);
@@ -187,6 +188,7 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
       ...(analysis ? { analysis: true } : {}),
       ...(fileContext ? { fileContext } : {}),
       ...(testGrantId && testGrantId === status.workspaceGrant?.id ? { projectTests: true, testGrantId } : {}),
+      ...(skillGrantId && skillGrantId === status.workspaceGrant?.id ? { projectSkills: true, skillGrantId } : {}),
       ...(toolRounds !== 3 ? { toolRounds } : {}) };
     const input = pending.current;
     if (!input.content) return;
@@ -343,6 +345,10 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
         <label className="appearance-checkbox" title="执行授权目录中的 JavaScript / TypeScript 测试快照；隔离且离线，不检查类型、不读取 tsconfig，不挂载正式项目或安装依赖。">
           <input type="checkbox" checked={Boolean(testGrantId && testGrantId === status?.workspaceGrant?.id)} disabled={disabled || !status?.workspaceGrant || !status.projectTestsAvailable} onChange={event => setTestGrantId(event.target.checked ? status?.workspaceGrant?.id ?? null : null)} />隔离测试
         </label>
+        <label className="appearance-checkbox" title="允许发现并按需读取已授权目录下 .agents/skills/<名称>/SKILL.md；内容会发送给模型，不授予工具权限或执行脚本。">
+          <input type="checkbox" checked={Boolean(skillGrantId && skillGrantId === status?.workspaceGrant?.id)} disabled={disabled || !status?.workspaceGrant}
+            onChange={event => setSkillGrantId(event.target.checked ? status?.workspaceGrant?.id ?? null : null)} />项目技能
+        </label>
         <ConversationDirectory conversationId={conversationId} state={{ workspace: status?.workspace ?? null, workspaceGrant: status?.workspaceGrant ?? null }}
           fileContext={fileContext} onFiles={selectFiles}
           disabled={disabled} locked={action !== null} onBusy={busy => { working.current = busy; setAction(busy ? "workspace" : null); }}
@@ -384,6 +390,7 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
       <p className="muted">工具轮次默认 3 轮，可调整为 1～12 轮；同一轮可包含多个调用，到达上限后暂停，可点击“继续上次生成”沿用上次轮次上限继续。提高上限或继续生成可能增加模型费用。通过“目录”单独授权文件访问，修改和新建仍需逐次批准。撤销只阻止后续读取，已进入对话的文件内容仍会随上下文发送。</p>
       <p className="muted">在目录中点击“引用文件”，最多选择 4 个文件，内容合计不超过 16 KiB。发送时读取快照，正文与 SHA-256 随消息保存并发送给所选模型；文件之后的修改或权限撤销不会删除已有快照。草稿只保留路径，尚未发送时不会读取文件正文。</p>
       <p className="muted">分析助手使用当前模型，只接收显式任务文本及选定的文件快照；最多 4 个文件，附带文件时任务与文件内容合计限 16 KiB。它不继承历史或文件、计算、修改工具。已交付的快照会进入历史并用于恢复，撤销目录权限不会删除这些内容。每条用户消息最多一次，手动继续不会重置次数，全局最多同时两个；开启会增加模型调用，用量见对应分析结果。</p>
+      <p className="muted">开启“项目技能”后，助手可发现 .agents/skills 下的技能名称，再按需读取对应 SKILL.md（名称限 64 个英文字母、数字、连字符或下划线，首字符为字母或数字，正文限 16 KiB）。一次最多检查 20 个候选目录，达到上限会提示。不会自动载入引用文件、安装依赖或执行脚本。载入的技能进入对话并发送给模型，撤销权限不删除已有内容；重进会话或重新授权后需重新勾选。</p>
       <p className="muted">生成期间退出后，未完成请求会在重启时恢复，可能再次调用模型；需要结束时请先停止生成。</p>
 </div></details>
       {status?.running && <div className="chat-live">

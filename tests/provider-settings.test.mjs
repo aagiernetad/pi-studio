@@ -203,6 +203,7 @@ async function fixture(run, withChat = false) {
             current.sandbox = input.sandbox ?? false;
             current.analysis = input.analysis ?? false;
             current.projectTests = input.projectTests ?? false;
+            current.projectSkills = input.projectSkills ?? false;
             current.toolRounds = current.sandbox || current.analysis || state.directoryGrants?.[input.conversationId] ? input.toolRounds ?? 3 : 3;
             if (state.nextContextUsage) { state.contextUsages ??= {}; state.contextUsages[input.conversationId] = { ...structuredClone(state.nextContextUsage), conversationId: input.conversationId, latestEntryId: id * 2 }; }
             current.running = !!state.slowChat;
@@ -789,6 +790,69 @@ test("沙箱和工具轮次按会话恢复，未知提交重试保留原参数�
   await chat.getByRole('button', { name: '继续上次生成', exact: true }).click();
   assert.equal(await page.evaluate(() => window.fixture.resumeArgs.length), 1);
   assert.equal(await page.evaluate(() => window.fixture.submitArgs.length), sent);
+}, true));
+
+test("项目技能默认关闭并绑定目录，未知提交保留原授权，结果和错误按纯文本显示", async () => fixture(async page => {
+  const skills = page.getByRole('checkbox', { name: '项目技能', exact: true });
+  assert.equal(await skills.isChecked(), false); assert.equal(await skills.isDisabled(), true);
+  await page.getByLabel('消息内容').fill('按 review 技能检查这段实现');
+  await page.getByRole('button', { name: '会话目录权限', exact: true }).click();
+  const directory = page.getByRole('dialog', { name: '会话目录权限', exact: true });
+  await directory.getByRole('button', { name: '选择目录', exact: true }).click();
+  await directory.getByRole('button', { name: '授权只读访问', exact: true }).click();
+  await directory.getByRole('button', { name: '关闭目录权限', exact: true }).click();
+  assert.equal(await skills.isChecked(), false);
+  await skills.check();
+  await page.evaluate(() => { window.fixture.failSubmitOnce = true; });
+  await page.getByRole('button', { name: '发送消息', exact: true }).click();
+  await page.getByRole('button', { name: '重试同一请求', exact: true }).waitFor();
+  assert.equal(await skills.isDisabled(), true);
+  await page.getByRole('button', { name: '会话乙 #2', exact: true }).click();
+  await page.getByLabel('消息内容').fill('乙的独立草稿');
+  assert.equal(await skills.isChecked(), false);
+  await page.getByRole('button', { name: '会话甲 #1', exact: true }).click();
+  assert.equal(await skills.isChecked(), true);
+  await page.evaluate(() => { window.fixture.directoryGrants[1].id = 'new-skill-grant'; });
+  await page.waitForFunction(() => !Array.from(document.querySelectorAll('label')).find(label => label.textContent.trim() === '项目技能')?.querySelector('input').checked);
+  await page.getByRole('button', { name: '重试同一请求', exact: true }).click();
+  await page.getByRole('button', { name: '发送消息', exact: true }).waitFor();
+  const sent = await page.evaluate(() => window.fixture.submitArgs);
+  assert.deepEqual(sent[0], sent[1]); assert.equal(sent[0].projectSkills, true); assert.equal(sent[0].skillGrantId, 'grant-1');
+  assert.equal(await skills.isChecked(), false);
+  await page.evaluate(() => {
+    window.fixture.entries[1] = [
+      { id: 1, kind: 'pi.assistant', data: null, model: [{ role: 'assistant', content: [{ type: 'toolCall', name: 'skill_list', arguments: {} }], stopReason: 'toolUse' }] },
+      { id: 2, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'skill_list', content: [{ type: 'text', text: JSON.stringify({ items: [{ name: 'review', path: '.agents/skills/review/SKILL.md' }], truncated: true }) }] }] },
+      { id: 3, kind: 'pi.assistant', data: null, model: [{ role: 'assistant', content: [{ type: 'toolCall', name: 'skill_read', arguments: { name: 'review' } }], stopReason: 'toolUse' }] },
+      { id: 4, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'skill_read', content: [{ type: 'text', text: JSON.stringify({ name: 'review', path: '.agents/skills/review/SKILL.md', sha256: 'c'.repeat(64), text: '---\nname: review\n---\n<img src=x>先检查边界，再提出修改。' }) }] }] },
+      { id: 5, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'skill_read', isError: true, content: [{ type: 'text', text: 'SKILL_TOO_LARGE' }] }] },
+      { id: 6, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'skill_read', isError: true, content: [{ type: 'text', text: 'WORKSPACE_NOT_AUTHORIZED' }] }] },
+    ];
+  });
+  await page.getByRole('button', { name: '刷新历史', exact: true }).click();
+  const transcript = page.locator('.transcript-list');
+  await transcript.getByText('技能说明超过 16 KiB，请缩小内容后重新载入。', { exact: true }).waitFor();
+  assert.match(await transcript.innerText(), /技能目录扫描不完整/);
+  assert.match(await transcript.innerText(), /\.agents\/skills\/review\/SKILL.md · c{64}/);
+  assert.match(await transcript.innerText(), /<img src=x>先检查边界/);
+  assert.match(await transcript.innerText(), /项目技能目录授权已失效/);
+  assert.equal(await transcript.locator('img').count(), 0);
+  assert.equal(await transcript.getByText('计算结果', { exact: true }).count(), 0);
+  await transcript.getByText('发现项目技能', { exact: true }).click();
+  assert.equal(await transcript.locator('.chat-notes pre').first().innerText(), '.agents/skills');
+  await transcript.getByText('载入项目技能', { exact: true }).click();
+  assert.equal(await transcript.locator('.chat-notes pre').last().innerText(), 'review');
+  for (const theme of ['dark', 'light']) {
+    await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, theme);
+    await page.setViewportSize({ width: 390, height: 844 });
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    assert.equal(await skills.isVisible(), true);
+  }
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.getByRole('button', { name: '会话乙 #2', exact: true }).click();
+  assert.equal(await page.getByLabel('消息内容').inputValue(), '乙的独立草稿');
+  await page.getByRole('button', { name: '会话甲 #1', exact: true }).click();
+  assert.equal(await skills.isChecked(), false, 'prior enabled status never opts a fresh visit into project skills');
 }, true));
 
 test("会话运行状态跨会话更新，可返回审批或继续任务且保留独立草稿", async () => fixture(async page => {

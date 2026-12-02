@@ -20,6 +20,7 @@ import { createWorkspace } from "../handlers/workspace.js";
 import { createWorkspaceTools } from "./workspace-tools.js";
 import { createAnalysisExtension } from "./analysis.js";
 import { planExtension } from "./plan.js";
+import { createProjectSkills } from "./skills.js";
 
 /**
  * Pi Durable 应用级宿主。
@@ -35,6 +36,7 @@ export class DurableHost {
     readonly workspace: ReturnType<typeof createWorkspace>,
     readonly workspaceTools: ReturnType<typeof createWorkspaceTools>,
     readonly analysisTools: ReturnType<typeof createAnalysisExtension>,
+    readonly projectSkills: ReturnType<typeof createProjectSkills>,
   ) {}
 
   static async open(dataDir: string, credentials?: CredentialStore): Promise<DurableHost> {
@@ -61,10 +63,12 @@ export class DurableHost {
     const workspace = createWorkspace();
     const workspaceTools = createWorkspaceTools(workspace);
     const analysisTools = createAnalysisExtension(workspace);
+    const projectSkills = createProjectSkills(workspace);
     const registry = createRegistry();
     registry.install(sandbox.extension);
     registry.install(workspaceTools);
     registry.install(analysisTools);
+    registry.install(projectSkills);
     registry.install(planExtension);
 
     const harness = await Harness.open(
@@ -96,7 +100,7 @@ export class DurableHost {
     // 恢复持久化任务
     harness.resume();
 
-    return new DurableHost(harness, models, sandbox, workspace, workspaceTools, analysisTools);
+    return new DurableHost(harness, models, sandbox, workspace, workspaceTools, analysisTools, projectSkills);
   }
 
   // 获取内部 Root Conversation
