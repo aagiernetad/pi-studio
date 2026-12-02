@@ -32,12 +32,15 @@ export default function ConversationPanel({ catalogRevision = 0, onOpenProviders
     const current = drafts.current.get(id);
     if (update.type === "edit") {
       if (current?.input) return;
-      if (update.content || current?.compact) drafts.current.set(id, { ...current, content: update.content, input: null });
+      if (update.content || current?.compact || current?.fileContext) drafts.current.set(id, { ...current, content: update.content, input: null });
       else drafts.current.delete(id);
+    } else if (update.type === "files") {
+      if (current?.input) return;
+      drafts.current.set(id, { ...current, content: current?.content ?? "", input: null, fileContext: update.fileContext });
     } else if (update.type === "pending") {
-      drafts.current.set(id, { content: update.content, input: update.input });
+      drafts.current.set(id, { content: update.content, input: update.input, fileContext: update.input.fileContext });
     } else if (update.type === "compact-pending") {
-      drafts.current.set(id, { content: current?.content ?? "", input: current?.input ?? null, compact: update.input });
+      drafts.current.set(id, { ...current, content: current?.content ?? "", input: current?.input ?? null, compact: update.input });
     } else if (update.type === "compact-settled") {
       if (current?.compact?.requestId === update.requestId) drafts.current.set(id, { ...current, compact: null });
     } else if (current?.input?.requestId === update.requestId) {

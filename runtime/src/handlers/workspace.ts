@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { constants, type BigIntStats } from "node:fs";
 import { link, lstat, open, opendir, realpath, rename, stat, unlink } from "node:fs/promises";
 import { basename, dirname, extname, isAbsolute, join, relative, sep } from "node:path";
@@ -7,6 +7,8 @@ import { RuntimeApplicationError } from "../protocol/errors.js";
 import type { RuntimeHandlerRegistry } from "./registry.js";
 
 export const WORKSPACE_FILE_LIMIT = 64 * 1024;
+export const workspaceFileSelection = z.array(z.string().min(1).max(240)).min(1).max(4)
+  .refine(files => new Set(files.map(path => path.toLowerCase())).size === files.length);
 const ENTRY_LIMIT = 200;
 const textExtensions = new Set([".txt", ".md", ".json", ".ts", ".mts", ".cts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".css", ".html", ".rs", ".toml", ".yaml", ".yml", ".py", ".sql", ".csv", ".xml", ".svg", ".sh"]);
 const textNames = new Set(["Dockerfile", "Makefile", "LICENSE", ".gitignore"]);
@@ -340,4 +342,26 @@ export function registerWorkspaceHandlers(registry: RuntimeHandlerRegistry, work
   });
   registry.register("workspace.list", (request, context) => workspace.list(request.params, context.signal));
   registry.register("workspace.read", (request, context) => workspace.read(request.params, context.signal));
+}
+
+/** Capture bounded evidence without giving its recipient a directory grant. */
+export async function captureWorkspaceFiles(workspace: ReturnType<typeof createWorkspace>, conversationId: number, grantId: string, paths: string[], signal: AbortSignal, maxBytes = 16 * 1024) {
+  const grant = workspace.authorized(conversationId, grantId, signal);
+  const files: { path: string; sha256: string; text: string }[] = [];
+  let bytes = 0;
+  for (const path of paths) {
+    workspace.authorized(conversationId, grantId, signal);
+    if (path.split("/").some(part => part.startsWith("."))) fail("WORKSPACE_PATH_DENIED");
+    const file = await workspace.read({ workspaceId: grant.workspaceId, path }, signal);
+    bytes += file.bytes;
+    if (bytes > maxBytes) fail("WORKSPACE_CONTEXT_TOO_LARGE");
+    files.push({ path, sha256: createHash("sha256").update(file.text).digest("hex"), text: file.text });
+  }
+  for (const file of files) {
+    workspace.authorized(conversationId, grantId, signal);
+    const current = await workspace.read({ workspaceId: grant.workspaceId, path: file.path }, signal);
+    if (current.text !== file.text) fail("WORKSPACE_FILE_CHANGED");
+  }
+  workspace.authorized(conversationId, grantId, signal);
+  return files;
 }

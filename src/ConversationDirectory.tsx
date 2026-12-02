@@ -1,14 +1,16 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import StudioIcon from "./StudioIcon";
+import type { FileContext } from "./ConversationChat";
 
 export type DirectoryState = {
   workspace: { id: string; name: string } | null;
   workspaceGrant: { id: string; workspaceId: string; name: string } | null;
 };
 
-export default function ConversationDirectory({ conversationId, state, disabled, locked, onBusy, onChange }: {
+export default function ConversationDirectory({ conversationId, state, disabled, locked, onBusy, onChange, fileContext, onFiles }: {
   conversationId: number; state: DirectoryState; disabled: boolean; locked: boolean;
+  fileContext: FileContext | null; onFiles: (value: FileContext | null) => void;
   onBusy: (busy: boolean) => void; onChange: (state: DirectoryState) => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
@@ -17,6 +19,7 @@ export default function ConversationDirectory({ conversationId, state, disabled,
   const working = useRef(false);
   const [action, setAction] = useState("");
   const [error, setError] = useState("");
+  const [browsing, setBrowsing] = useState(false);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; dialog.current?.close(); }; }, []);
   async function change(next: "choose" | "authorize" | "revoke") {
     if (working.current || locked || (disabled && next !== "revoke")) return;
@@ -71,8 +74,50 @@ export default function ConversationDirectory({ conversationId, state, disabled,
         {state.workspaceGrant ? <button type="button" disabled={locked || action !== ""} onClick={() => void change("revoke")}>{action === "revoke" ? "撤销中..." : "撤销授权"}</button> :
           <button type="button" className="primary" disabled={disabled || action !== "" || !state.workspace} onClick={() => void change("authorize")}>{action === "authorize" ? "授权中..." : "授权只读访问"}</button>}
       </div>
+      {state.workspaceGrant && state.workspaceGrant.workspaceId === state.workspace?.id && <>
+        <button type="button" className="directory-file-toggle" disabled={disabled} onClick={() => setBrowsing(value => !value)}>{browsing ? "收起文件" : "引用文件"}</button>
+        {browsing && <DirectoryFiles key={state.workspaceGrant.id} grant={state.workspaceGrant} disabled={disabled}
+          selected={fileContext?.grantId === state.workspaceGrant.id ? fileContext.files : []}
+          onSelect={files => onFiles(files.length ? { grantId: state.workspaceGrant!.id, files } : null)} />}
+      </>}
       <p className="context-basis muted">切换或关闭工作目录会撤销所有会话授权；重启和分支会话需要重新授权。</p>
       {error && <p className="error" role="alert">{error}</p>}
     </dialog>
   </div>;
+}
+
+type Listing = { workspaceId: string; path: string; items: { name: string; path: string; kind: string; previewable: boolean }[]; truncated: boolean };
+function DirectoryFiles({ grant, disabled, selected, onSelect }: {
+  grant: NonNullable<DirectoryState["workspaceGrant"]>; disabled: boolean; selected: string[]; onSelect: (files: string[]) => void;
+}) {
+  const [path, setPath] = useState("");
+  const [listing, setListing] = useState<Listing | null>(null);
+  const [error, setError] = useState("");
+  const [revision, setRevision] = useState(0);
+  useEffect(() => {
+    let active = true;
+    setListing(null); setError("");
+    void invoke<Listing>("workspace_list", { input: { workspaceId: grant.workspaceId, path } }).then(result => {
+      if (active && result.workspaceId === grant.workspaceId && result.path === path) setListing(result);
+    }).catch(() => { if (active) setError("文件列表读取失败，请重试或重新授权目录。"); });
+    return () => { active = false; };
+  }, [grant.workspaceId, path, revision]);
+  const current = listing?.path === path && listing.workspaceId === grant.workspaceId ? listing : null;
+  return <section className="directory-files" aria-label="选择引用文件">
+    <nav className="file-breadcrumb" aria-label="引用文件目录">
+      <button type="button" disabled={disabled} onClick={() => setPath("")}>{grant.name}</button>
+      {path.split("/").filter(Boolean).map((part, index, all) => <button type="button" disabled={disabled} key={index} onClick={() => setPath(all.slice(0, index + 1).join("/"))}>/ {part}</button>)}
+    </nav>
+    {!current && !error && <p role="status">正在读取文件列表...</p>}
+    {error && <p role="alert" className="error">{error}<button type="button" disabled={disabled} onClick={() => setRevision(value => value + 1)}>重试文件列表</button></p>}
+    <div className="directory-file-list">
+      {current?.items.filter(item => !item.path.split("/").some(part => part.startsWith(".")) && item.kind !== "blocked").map(item => item.kind === "directory" ?
+        <button type="button" key={item.path} disabled={disabled} onClick={() => setPath(item.path)}>▸ {item.name}</button> :
+        <label key={item.path}><input type="checkbox" aria-label={`引用 ${item.path}`} checked={selected.includes(item.path)}
+          disabled={disabled || !item.previewable || item.path.length > 240 || (!selected.includes(item.path) && selected.length >= 4)}
+          onChange={event => onSelect(event.target.checked ? [...selected, item.path] : selected.filter(path => path !== item.path))} /><span>{item.name}</span></label>)}
+    </div>
+    {current?.truncated && <p className="muted">目录仅显示部分文件（最多 200 项）。</p>}
+    <p className="context-basis muted">{selected.length} / 4 · 文件合计限 16 KiB，发送时读取。</p>
+  </section>;
 }

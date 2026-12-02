@@ -1,15 +1,14 @@
 import { configure, defineDoc, defineExtension, defineTool, LiveDoc, UsageDoc, type TaskId, type Tx } from "@earendil-works/pi-durable";
-import { createHash } from "node:crypto";
 import { z } from "zod";
-import type { createWorkspace } from "../handlers/workspace.js";
+import { captureWorkspaceFiles, workspaceFileSelection, type createWorkspace } from "../handlers/workspace.js";
 import { RuntimeApplicationError } from "../protocol/errors.js";
 
 // Product quotas only. Ownership, execution, result storage and recovery stay in Durable.
 const Budget = defineDoc<{ first: number | null }>({ kind: "studio.analysis-budget", version: 1, scope: "conversation", history: "latest", fork: "initial", initial: () => ({ first: null }), checkpointWhen: () => true });
 const Slots = defineDoc<{ tasks: number[] }>({ kind: "studio.analysis-slots", version: 1, scope: "session", initial: () => ({ tasks: [] }), checkpointWhen: () => true });
 const Input = z.object({ task: z.string().trim().min(1).max(8000), grantId: z.uuid().optional(),
-  files: z.array(z.string().min(1).max(240)).min(1).max(4).optional() }).strict()
-  .refine(input => (input.files !== undefined) === (input.grantId !== undefined) && (!input.files || new Set(input.files.map(path => path.toLowerCase())).size === input.files.length));
+  files: workspaceFileSelection.optional() }).strict()
+  .refine(input => (input.files !== undefined) === (input.grantId !== undefined));
 const Manifest = z.array(z.object({ path: z.string().min(1).max(240), sha256: z.string().regex(/^[a-f0-9]{64}$/) }).strict()).min(1).max(4);
 
 export function createAnalysisExtension(workspace: ReturnType<typeof createWorkspace>) {
@@ -25,7 +24,7 @@ export function createAnalysisExtension(workspace: ReturnType<typeof createWorks
       try {
         const input = Input.parse(args);
         const signal = context.abortSignal ?? new AbortController().signal;
-        const sources: { path: string; sha256: string; text: string }[] = [];
+        let sources: { path: string; sha256: string; text: string }[] = [];
         async function checkScope(tx: Tx) {
           const live = await tx.doc(LiveDoc, api.conversationId);
           const entry = live.run?.first ? await tx.entry(live.run.first) : undefined;
@@ -40,22 +39,7 @@ export function createAnalysisExtension(workspace: ReturnType<typeof createWorks
             await checkScope(tx); return false;
           }, context);
           if (!reused) {
-            const grant = workspace.authorized(api.conversationId, input.grantId!, signal);
-            let bytes = Buffer.byteLength(input.task);
-            for (const path of input.files) {
-              workspace.authorized(api.conversationId, input.grantId!, signal);
-              if (path.split("/").some(part => part.startsWith("."))) throw new RuntimeApplicationError("WORKSPACE_PATH_DENIED", "Hidden paths are unavailable.");
-              const file = await workspace.read({ workspaceId: grant.workspaceId, path }, signal);
-              bytes += file.bytes;
-              if (bytes > 16 * 1024) throw new RuntimeApplicationError("ANALYSIS_INPUT_TOO_LARGE", "Task and file evidence exceed 16 KiB.");
-              sources.push({ path, sha256: createHash("sha256").update(file.text).digest("hex"), text: file.text });
-            }
-            for (const file of sources) {
-              workspace.authorized(api.conversationId, input.grantId!, signal);
-              const current = await workspace.read({ workspaceId: grant.workspaceId, path: file.path }, signal);
-              if (current.text !== file.text) throw new RuntimeApplicationError("WORKSPACE_FILE_CHANGED", "File evidence changed before delegation.");
-            }
-            workspace.authorized(api.conversationId, input.grantId!, signal);
+            sources = await captureWorkspaceFiles(workspace, api.conversationId, input.grantId!, input.files, signal, 16 * 1024 - Buffer.byteLength(input.task));
           }
         }
         const child = await api.commit(async tx => {
@@ -110,7 +94,7 @@ export function createAnalysisExtension(workspace: ReturnType<typeof createWorks
         }) }] };
       } catch (cause) {
         context.abortSignal?.throwIfAborted();
-        const code = cause instanceof RuntimeApplicationError ? cause.code : cause instanceof z.ZodError ? "INVALID_PARAMS" : "ANALYSIS_FAILED";
+        const code = cause instanceof RuntimeApplicationError ? cause.code === "WORKSPACE_CONTEXT_TOO_LARGE" ? "ANALYSIS_INPUT_TOO_LARGE" : cause.code : cause instanceof z.ZodError ? "INVALID_PARAMS" : "ANALYSIS_FAILED";
         return { isError: true, output: [{ type: "text", text: code }] };
       }
     },

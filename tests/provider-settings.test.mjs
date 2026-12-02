@@ -181,7 +181,7 @@ async function fixture(run, withChat = false) {
             const input = args.input;
             state.submitArgs.push(structuredClone(input));
             if (state.submissions[input.requestId]) return { submissionId: state.submissions[input.requestId] };
-            if (state.rejectSubmitOnce) { state.rejectSubmitOnce = false; throw 'PROVIDER_NOT_CONFIGURED: synthetic-no-credential'; }
+            if (state.rejectSubmitOnce) { state.rejectSubmitOnce = false; throw (state.rejectSubmitCode ?? 'PROVIDER_NOT_CONFIGURED') + ': synthetic-no-credential'; }
             const id = Object.keys(state.submissions).length + 1;
             state.submissions[input.requestId] = id;
             const current = chatStatus(input.conversationId);
@@ -776,6 +776,111 @@ test("沙箱和工具轮次按会话恢复，未知提交重试保留原参数�
   await chat.getByRole('button', { name: '继续上次生成', exact: true }).click();
   assert.equal(await page.evaluate(() => window.fixture.resumeArgs.length), 1);
   assert.equal(await page.evaluate(() => window.fixture.submitArgs.length), sent);
+}, true));
+
+test("聊天引用文件按会话保留选择，未知回复重试原请求，历史显示快照校验值", async () => fixture(async page => {
+  await page.getByLabel('消息内容').fill('解释这些文件');
+  await page.getByRole('button', { name: '会话目录权限', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: '会话目录权限', exact: true });
+  await dialog.getByRole('button', { name: '选择目录', exact: true }).click();
+  await dialog.getByRole('button', { name: '授权只读访问', exact: true }).click();
+  await page.evaluate(() => {
+    window.fixture.failWorkspaceList = true;
+    window.fixture.workspaceItems = {
+      '': [{ name: 'docs', path: 'docs', kind: 'directory', previewable: false }, ...['README.md', 'a.md', 'b.md', 'c.md', 'd.md', '.env'].map(name => ({ name, path: name, kind: 'file', previewable: true })), { name: 'link.md', path: 'link.md', kind: 'blocked', previewable: false }],
+      docs: [{ name: 'note.md', path: 'docs/note.md', kind: 'file', previewable: true }],
+    };
+  });
+  await dialog.getByRole('button', { name: '引用文件', exact: true }).click();
+  await dialog.getByRole('button', { name: '重试文件列表', exact: true }).waitFor();
+  await page.evaluate(() => { window.fixture.failWorkspaceList = false; });
+  await dialog.getByRole('button', { name: '重试文件列表', exact: true }).click();
+  for (const file of ['README.md', 'a.md', 'b.md', 'c.md']) await dialog.getByLabel(`引用 ${file}`, { exact: true }).check();
+  assert.equal(await dialog.getByLabel('引用 d.md', { exact: true }).isDisabled(), true);
+  assert.equal(await dialog.getByLabel('引用 .env', { exact: true }).count(), 0);
+  assert.equal(await dialog.getByLabel('引用 link.md', { exact: true }).count(), 0);
+  for (const file of ['a.md', 'b.md', 'c.md']) await dialog.getByLabel(`引用 ${file}`, { exact: true }).uncheck();
+  await dialog.getByRole('button', { name: '▸ docs', exact: true }).click();
+  await dialog.getByLabel('引用 docs/note.md', { exact: true }).check();
+  assert.equal(await page.evaluate(() => window.fixture.calls.filter(call => call === 'workspace_read').length), 0, 'selecting paths does not read file bodies');
+  for (const theme of ['dark', 'light']) {
+    await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, theme);
+    await page.setViewportSize({ width: 390, height: 844 });
+    const box = await dialog.boundingBox(); assert.ok(box.x >= 0 && box.x + box.width <= 390);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  }
+  await dialog.getByRole('button', { name: '关闭目录权限', exact: true }).click();
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.getByRole('button', { name: /会话乙/ }).click();
+  assert.equal(await page.getByLabel('待发送的文件', { exact: true }).count(), 0);
+  await page.getByLabel('消息内容').fill('乙草稿');
+  await page.getByRole('button', { name: /会话甲/ }).click();
+  assert.equal(await page.getByLabel('消息内容').inputValue(), '解释这些文件');
+  await page.getByRole('button', { name: '移除引用 docs/note.md', exact: true }).waitFor();
+  await page.evaluate(() => { window.fixture.failSubmitOnce = true; });
+  await page.getByRole('button', { name: '发送消息', exact: true }).click();
+  await page.getByRole('button', { name: '重试同一请求', exact: true }).waitFor();
+  assert.equal(await page.getByRole('button', { name: '移除引用 README.md', exact: true }).isDisabled(), true);
+  await page.getByRole('button', { name: /会话乙/ }).click();
+  await page.evaluate(() => { window.fixture.directoryGrants = {}; window.fixture.workspace = null; });
+  await page.getByRole('button', { name: /会话甲/ }).click();
+  await page.getByRole('button', { name: '重试同一请求', exact: true }).click();
+  await page.getByRole('button', { name: '发送消息', exact: true }).waitFor();
+  assert.equal(await page.getByLabel('消息内容').inputValue(), '');
+  assert.equal(await page.getByLabel('待发送的文件', { exact: true }).count(), 0);
+  const sent = await page.evaluate(() => window.fixture.submitArgs);
+  assert.equal(sent.length, 2); assert.deepEqual(sent[0], sent[1]);
+  assert.deepEqual(sent[0].fileContext, { grantId: 'grant-1', files: ['README.md', 'docs/note.md'] });
+  await page.evaluate(() => {
+    window.fixture.entries[1] = [{ id: 1, kind: 'studio.chat-input', data: { fileSnapshots: [{ path: 'README.md', sha256: 'a'.repeat(64) }] }, model: [{ role: 'user', content: [{ type: 'text', text: '解释这些文件' }, { type: 'text', text: 'snapshot <img src=x> file-body-marker' }] }] }];
+  });
+  await page.getByRole('button', { name: '刷新历史', exact: true }).click();
+  const transcript = page.locator('.transcript-list');
+  await transcript.getByText('引用文件 · 1', { exact: true }).click();
+  assert.match(await transcript.innerText(), /README.md\n[a]{64}/);
+  assert.equal((await transcript.innerText()).includes('file-body-marker'), false, 'raw snapshot stays in the existing model-details disclosure');
+  assert.equal(await transcript.locator('img').count(), 0);
+  await page.getByText('大纲', { exact: true }).click();
+  const outline = page.getByLabel('已加载对话大纲', { exact: true });
+  assert.equal((await outline.innerText()).includes('file-body-marker'), false);
+  assert.equal(await outline.getByRole('button').last().getAttribute('title'), '解释这些文件');
+  await page.getByText('大纲', { exact: true }).click();
+  await page.getByRole('button', { name: /会话乙/ }).click();
+  assert.equal(await page.getByLabel('消息内容').inputValue(), '乙草稿');
+}, true));
+
+test("聊天引用文件明确失败保留可编辑选择，授权变化阻止误发并丢弃旧目录列表", async () => fixture(async page => {
+  await page.getByLabel('消息内容').fill('审阅文件');
+  const trigger = page.getByRole('button', { name: '会话目录权限', exact: true });
+  const dialog = page.getByRole('dialog', { name: '会话目录权限', exact: true });
+  await trigger.click();
+  await dialog.getByRole('button', { name: '选择目录', exact: true }).click();
+  await dialog.getByRole('button', { name: '授权只读访问', exact: true }).click();
+  await dialog.getByRole('button', { name: '引用文件', exact: true }).click();
+  await dialog.getByLabel('引用 README.md', { exact: true }).check();
+  await dialog.getByRole('button', { name: '关闭目录权限', exact: true }).click();
+  await page.evaluate(() => { window.fixture.rejectSubmitOnce = true; window.fixture.rejectSubmitCode = 'WORKSPACE_CONTEXT_TOO_LARGE'; });
+  await page.getByRole('button', { name: '发送消息', exact: true }).click();
+  await page.getByRole('alert').filter({ hasText: '引用文件合计超过 16 KiB' }).waitFor();
+  assert.equal(await page.getByLabel('消息内容').inputValue(), '审阅文件');
+  assert.equal(await page.getByRole('button', { name: '移除引用 README.md', exact: true }).isEnabled(), true);
+  await trigger.click();
+  await page.evaluate(() => { window.fixture.holdWorkspaceList = 'docs'; });
+  await dialog.getByRole('button', { name: '▸ docs', exact: true }).click();
+  await page.waitForFunction(() => typeof window.fixture.releaseWorkspaceList === 'function');
+  await dialog.getByRole('button', { name: '撤销授权', exact: true }).click();
+  await page.evaluate(() => { window.fixture.holdWorkspaceList = null; window.fixture.releaseWorkspaceList(); });
+  assert.equal(await dialog.getByLabel('选择引用文件', { exact: true }).count(), 0);
+  await dialog.getByRole('button', { name: '关闭目录权限', exact: true }).click();
+  await page.getByText('目录授权已变化，请移除引用或重新选择文件。', { exact: true }).waitFor();
+  assert.equal(await page.getByRole('button', { name: '发送消息', exact: true }).isDisabled(), true);
+  await page.getByLabel('消息内容').press('Control+Enter');
+  assert.equal(await page.evaluate(() => window.fixture.submitArgs.length), 1);
+  await page.getByRole('button', { name: '移除引用 README.md', exact: true }).click();
+  await page.getByRole('button', { name: '发送消息', exact: true }).click();
+  await page.waitForFunction(() => window.fixture.submitArgs.length === 2);
+  const sent = await page.evaluate(() => window.fixture.submitArgs);
+  assert.notEqual(sent[0].requestId, sent[1].requestId); assert.equal(sent[1].fileContext, undefined);
 }, true));
 
 test("目录授权只影响当前会话，生成期间可以撤销，文件结果只显示文本", async () => fixture(async page => {

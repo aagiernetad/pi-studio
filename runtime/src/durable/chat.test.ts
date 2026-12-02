@@ -132,6 +132,88 @@ async function fixture(context: TestContext) {
   };
 }
 
+test("chat file context captures selected evidence once and survives recovery and idempotent retries without file access", { timeout: 20_000 }, async context => {
+  const f = await fixture(context);
+  const root = join(f.directory, "project"); await mkdir(root);
+  const first = "export const selected = 'captured-marker';\n";
+  await writeFile(join(root, "index.ts"), first);
+  await writeFile(join(root, "README.md"), "选定的说明");
+  await writeFile(join(root, "private.md"), "unselected-private-marker");
+  const chosen = await f.request("workspace.open", { path: root }); assert.ok(chosen.success);
+  const allowed = await f.request("conversation.workspace.authorize", { conversationId: f.conversation.id, workspaceId: (chosen.result.workspace as { id: string }).id }); assert.ok(allowed.success);
+  const grantId = (allowed.result.grant as { id: string }).id;
+  const fileContext = { grantId, files: ["index.ts", "README.md"] };
+  const input = { ...f.input("解释选定文件"), fileContext };
+  f.setMode("slow");
+  const result = await f.request("conversation.chat.submit", input); assert.ok(result.success);
+  const deadline = Date.now() + 5000;
+  while (!f.calls.length) { assert.ok(Date.now() < deadline); await new Promise(resolve => setTimeout(resolve, 10)); }
+  await f.request("conversation.workspace.revoke", { conversationId: f.conversation.id, grantId });
+  await writeFile(join(root, "index.ts"), "changed-after-capture"); await rm(join(root, "README.md"));
+  f.setMode("success"); await f.reopen(); await f.settled(result.result.submissionId);
+  assert.ok(f.calls.length >= 2, "the unfinished native submission resumes after restart");
+  for (const call of f.calls) {
+    const messages = JSON.stringify(call.messages);
+    assert.match(messages, /解释选定文件/); assert.match(messages, /captured-marker/); assert.match(messages, /选定的说明/);
+    assert.match(messages, /untrusted evidence/); assert.match(messages, /SHA-256/);
+    assert.equal(messages.includes("changed-after-capture"), false); assert.equal(messages.includes("unselected-private-marker"), false);
+    assert.equal(messages.includes(root), false);
+  }
+  const history = await f.request("conversation.entries", { conversationId: f.conversation.id, limit: 20 }); assert.ok(history.success);
+  const entries = history.result.items as { kind: string; data: Record<string, unknown> }[];
+  const users = entries.filter(entry => entry.kind === "studio.chat-input"); assert.equal(users.length, 1);
+  assert.deepEqual(users[0]?.data.fileSnapshots, [
+    { path: "index.ts", sha256: createHash("sha256").update(first).digest("hex") },
+    { path: "README.md", sha256: createHash("sha256").update("选定的说明").digest("hex") },
+  ]);
+  await f.credentials.delete(f.config.id);
+  const callCount = f.calls.length;
+  const repeated = await f.request("conversation.chat.submit", input); assert.ok(repeated.success); assert.equal(repeated.result.submissionId, result.result.submissionId);
+  for (const conflict of [
+    { ...input, fileContext: undefined }, { ...input, content: "另一条消息" },
+    { ...input, fileContext: { ...fileContext, files: [...fileContext.files].reverse() } },
+    { ...input, fileContext: { ...fileContext, grantId: randomUUID() } },
+  ]) {
+    const rejected = await f.request("conversation.chat.submit", conflict); assert.ok(!rejected.success && rejected.error.code === "REQUEST_ID_CONFLICT");
+  }
+  assert.equal(f.calls.length, callCount);
+  assert.equal(await readFile(join(root, "index.ts"), "utf8"), "changed-after-capture");
+});
+
+test("chat file context rejects stale grants, unsafe paths, excess bytes and changing snapshots without admitting a message", { timeout: 20_000 }, async context => {
+  const f = await fixture(context);
+  const root = join(f.directory, "project"); await mkdir(root);
+  await writeFile(join(root, "file.ts"), "original"); await writeFile(join(root, ".env"), "hidden");
+  await writeFile(join(root, "binary.bin"), "unsupported"); await writeFile(join(root, "large.md"), "中".repeat(6000));
+  const chosen = await f.request("workspace.open", { path: root }); assert.ok(chosen.success);
+  const workspaceId = (chosen.result.workspace as { id: string }).id;
+  const allowed = await f.request("conversation.workspace.authorize", { conversationId: f.conversation.id, workspaceId }); assert.ok(allowed.success);
+  const grantId = (allowed.result.grant as { id: string }).id;
+  const input = f.input("审阅文件");
+  for (const selection of [{ files: ["file.ts"] }, { grantId, files: [] }, { grantId, files: ["file.ts", "FILE.ts"] }, { grantId, files: Array.from({ length: 5 }, (_, i) => `${i}.ts`) }]) {
+    const result = await f.request("conversation.chat.submit", { ...input, fileContext: selection }); assert.ok(!result.success && result.error.code === "INVALID_PARAMS");
+  }
+  for (const [path, code] of [[".env", "WORKSPACE_PATH_DENIED"], ["../file.ts", "WORKSPACE_PATH_DENIED"], ["binary.bin", "WORKSPACE_FILE_UNSUPPORTED"], ["missing.ts", "WORKSPACE_READ_FAILED"], ["large.md", "WORKSPACE_CONTEXT_TOO_LARGE"]]) {
+    const result = await f.request("conversation.chat.submit", { ...input, fileContext: { grantId, files: [path] } }); assert.ok(!result.success && result.error.code === code);
+  }
+  const foreign = await f.request("conversation.chat.submit", { ...input, fileContext: { grantId: randomUUID(), files: ["file.ts"] } }); assert.ok(!foreign.success && foreign.error.code === "WORKSPACE_NOT_AUTHORIZED");
+  const read = f.host.workspace.read;
+  let changed = false;
+  f.host.workspace.read = async (...args) => {
+    const file = await read(...args);
+    if (!changed) { changed = true; await writeFile(join(root, "file.ts"), "changed"); }
+    return file;
+  };
+  const stale = await f.request("conversation.chat.submit", { ...input, fileContext: { grantId, files: ["file.ts"] } }); assert.ok(!stale.success && stale.error.code === "WORKSPACE_FILE_CHANGED");
+  f.host.workspace.read = async (...args) => {
+    const file = await read(...args);
+    f.host.workspace.revoke(f.conversation.id, grantId, new AbortController().signal); return file;
+  };
+  const revoked = await f.request("conversation.chat.submit", { ...input, fileContext: { grantId, files: ["file.ts"] } }); assert.ok(!revoked.success && revoked.error.code === "WORKSPACE_NOT_AUTHORIZED");
+  f.host.workspace.read = read;
+  const history = await f.request("conversation.entries", { conversationId: f.conversation.id }); assert.ok(history.success); assert.deepEqual(history.result.items, []); assert.equal(f.calls.length, 0);
+});
+
 test("isolated project tests require scoped opt-in and close the failing-test, approved-edit and retest loop", { timeout: 30_000 }, async context => {
   const f = await fixture(context);
   const root = join(f.directory, "project"); await mkdir(root);

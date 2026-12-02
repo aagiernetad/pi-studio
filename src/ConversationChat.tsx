@@ -32,11 +32,13 @@ type Status = {
   partialThinking?: string;
   thinkingTruncated?: boolean;
 };
-type Input = { conversationId: number; requestId: string; providerId: string; modelId: string; content: string; thinkingLevel?: ThinkingLevel; sandbox?: boolean; analysis?: boolean; projectTests?: boolean; testGrantId?: string; toolRounds?: number };
+export type FileContext = { grantId: string; files: string[] };
+type Input = { conversationId: number; requestId: string; providerId: string; modelId: string; content: string; thinkingLevel?: ThinkingLevel; sandbox?: boolean; analysis?: boolean; projectTests?: boolean; testGrantId?: string; toolRounds?: number; fileContext?: FileContext };
 type CompactInput = { conversationId: number; requestId: string };
-export type ConversationDraft = { content: string; input: Input | null; compact?: CompactInput | null };
+export type ConversationDraft = { content: string; input: Input | null; compact?: CompactInput | null; fileContext?: FileContext | null };
 export type DraftUpdate =
   | { type: "edit"; content: string }
+  | { type: "files"; fileContext: FileContext | null }
   | { type: "pending"; content: string; input: Input }
   | { type: "settled"; requestId: string; clear: boolean }
   | { type: "compact-pending"; input: CompactInput }
@@ -55,12 +57,19 @@ function message(cause: unknown): string {
     CHAT_NOT_RESUMABLE: "当前会话已无待继续的回复，请检查最新历史。",
     CONTEXT_EMPTY: "当前是新上下文，暂时无需整理。",
     CREDENTIAL_STORE_UNAVAILABLE: "无法读取系统凭据，请稍后重试。",
-    WORKSPACE_NOT_AUTHORIZED: "隔离测试需要重新授权当前会话的目录。",
+    WORKSPACE_NOT_AUTHORIZED: "目录授权已变化，请重新授权并选择文件或隔离测试。",
+    WORKSPACE_CONTEXT_TOO_LARGE: "引用文件合计超过 16 KiB，请减少文件后重试。",
+    WORKSPACE_FILE_TOO_LARGE: "引用文件超过 64 KiB，请移除后重试。",
+    WORKSPACE_FILE_UNSUPPORTED: "引用文件须为支持的 UTF-8 文本。",
+    WORKSPACE_FILE_CHANGED: "文件读取期间发生变化，请检查后重新发送。",
+    WORKSPACE_PATH_DENIED: "引用路径不可访问，请重新选择文件。",
+    WORKSPACE_CHANGED: "工作目录已变化，请重新授权并选择文件。",
+    WORKSPACE_READ_FAILED: "引用文件读取失败，请检查文件是否仍然存在。",
     CHECK_UNAVAILABLE: "隔离测试需要可用的 Windows 桌面运行环境。",
   };
   return (code && messages[code]) || "提交结果尚未确认，可重试同一请求，不会重复发送。";
 }
-const rejected = (cause: unknown) => typeof cause === "string" && /^(INVALID_PARAMS|MODEL_NOT_FOUND|PROVIDER_NOT_CONFIGURED|CHAT_UNSUPPORTED|THINKING_LEVEL_UNSUPPORTED|CONVERSATION_BUSY|CONVERSATION_NOT_FOUND|REQUEST_ID_CONFLICT|CHAT_NOT_RESUMABLE|CONTEXT_EMPTY|CREDENTIAL_STORE_UNAVAILABLE|WORKSPACE_NOT_AUTHORIZED|CHECK_UNAVAILABLE):/.test(cause);
+const rejected = (cause: unknown) => typeof cause === "string" && /^(INVALID_PARAMS|MODEL_NOT_FOUND|PROVIDER_NOT_CONFIGURED|CHAT_UNSUPPORTED|THINKING_LEVEL_UNSUPPORTED|CONVERSATION_BUSY|CONVERSATION_NOT_FOUND|REQUEST_ID_CONFLICT|CHAT_NOT_RESUMABLE|CONTEXT_EMPTY|CREDENTIAL_STORE_UNAVAILABLE|WORKSPACE_NOT_AUTHORIZED|WORKSPACE_CONTEXT_TOO_LARGE|WORKSPACE_FILE_TOO_LARGE|WORKSPACE_FILE_UNSUPPORTED|WORKSPACE_FILE_CHANGED|WORKSPACE_PATH_DENIED|WORKSPACE_CHANGED|WORKSPACE_READ_FAILED|CHECK_UNAVAILABLE):/.test(cause);
 
 export default function ConversationChat({ conversationId, onEntriesChanged, catalogRevision = 0, draft, onDraftUpdate }: {
   conversationId: number; onEntriesChanged: () => void; catalogRevision?: number;
@@ -82,6 +91,7 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
   const [modelError, setModelError] = useState("");
   const [error, setError] = useState(draft?.input ? "上次发送结果尚未确认，可重试同一请求核对，不会重复发送。" : "");
   const [content, setContent] = useState(draft?.content ?? "");
+  const [fileContext, setFileContext] = useState<FileContext | null>(draft?.input?.fileContext ?? draft?.fileContext ?? null);
   const [action, setAction] = useState<"send" | "stop" | "resume" | "reset" | "compact" | "workspace" | null>(null);
   const [confirmCompact, setConfirmCompact] = useState(Boolean(draft?.compact));
   const [hasPendingCompact, setHasPendingCompact] = useState(Boolean(draft?.compact));
@@ -171,9 +181,11 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
 
   async function send() {
     if (working.current || !status || status.running || modelsLoading || confirmReset || hasPendingReset || confirmCompact || hasPendingCompact) return;
+    if (!pending.current && fileContext && fileContext.grantId !== status.workspaceGrant?.id) return;
     if (!pending.current) pending.current = { conversationId, requestId: crypto.randomUUID(), providerId, modelId, content: content.trim(),
       ...(thinkingLevel !== "off" ? { thinkingLevel } : {}), ...(sandbox ? { sandbox: true } : {}),
       ...(analysis ? { analysis: true } : {}),
+      ...(fileContext ? { fileContext } : {}),
       ...(testGrantId && testGrantId === status.workspaceGrant?.id ? { projectTests: true, testGrantId } : {}),
       ...(toolRounds !== 3 ? { toolRounds } : {}) };
     const input = pending.current;
@@ -189,6 +201,7 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
         pending.current = null;
         setHasPending(false);
         setContent("");
+        setFileContext(null);
         setStatus((previous) => previous ? { ...previous, running: true, failureReason: null, phase: "waiting", partialThinking: "", partialText: "" } : previous);
         onEntries.current();
       }
@@ -291,12 +304,21 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
   const thinkingLevel = thinkingChoice?.providerId === providerId && thinkingChoice.modelId === modelId && thinkingLevels.includes(thinkingChoice.level)
     ? thinkingChoice.level : thinkingLevels[0];
   const disabled = !status || status.running || action !== null || hasPending || hasPendingResume || confirmReset || hasPendingReset || confirmCompact || hasPendingCompact;
+  function selectFiles(next: FileContext | null) {
+    setFileContext(next);
+    onDraftUpdate({ type: "files", fileContext: next });
+  }
   return (
     <div className="chat-panel" aria-label="模型对话">
       {status?.plan && <ConversationPlan plan={status.plan} />}
       {status?.fileChange && <ConversationFileChange key={status.fileChange.id} conversationId={conversationId} change={status.fileChange}
         locked={action !== null} onBusy={busy => { working.current = busy; setAction(busy ? "workspace" : null); }}
         onChange={next => { directoryVersion.current++; setStatus(previous => previous ? { ...previous, fileChange: next } : previous); }} />}
+      {fileContext && <div className="chat-file-references" aria-label="待发送的文件">
+        {fileContext.files.map(path => <button type="button" key={path} disabled={disabled} aria-label={`移除引用 ${path}`} title="发送时读取文件快照；点击移除"
+          onClick={() => { const files = fileContext.files.filter(item => item !== path); selectFiles(files.length ? { ...fileContext, files } : null); }}>{path}<span aria-hidden="true">×</span></button>)}
+        {status && !hasPending && fileContext.grantId !== status.workspaceGrant?.id && <span role="status" className="error">目录授权已变化，请移除引用或重新选择文件。</span>}
+      </div>}
       <textarea aria-label="消息内容" value={content} maxLength={8000} rows={3} disabled={disabled}
         placeholder="输入消息..." title="Ctrl / ⌘ + Enter 发送，Enter 换行" aria-describedby="chat-shortcut" onKeyDown={(event) => {
           if (event.key !== "Enter" || (!event.ctrlKey && !event.metaKey) || event.nativeEvent.isComposing) return;
@@ -322,13 +344,14 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
           <input type="checkbox" checked={Boolean(testGrantId && testGrantId === status?.workspaceGrant?.id)} disabled={disabled || !status?.workspaceGrant || !status.projectTestsAvailable} onChange={event => setTestGrantId(event.target.checked ? status?.workspaceGrant?.id ?? null : null)} />隔离测试
         </label>
         <ConversationDirectory conversationId={conversationId} state={{ workspace: status?.workspace ?? null, workspaceGrant: status?.workspaceGrant ?? null }}
+          fileContext={fileContext} onFiles={selectFiles}
           disabled={disabled} locked={action !== null} onBusy={busy => { working.current = busy; setAction(busy ? "workspace" : null); }}
           onChange={next => { directoryVersion.current++; setStatus(previous => previous ? { ...previous, ...next } : previous); }} />
         {(sandbox || analysis || status?.workspaceGrant) && <label className="tool-rounds" title="每次发送允许的工具轮次上限；同一轮可含多个调用。增加上限可能增加模型费用，到达上限后可手动继续。">工具轮次
           <select aria-label="工具轮次" value={toolRounds} disabled={disabled} onChange={event => setToolRounds(Number(event.target.value))}>
             {Array.from({ length: 12 }, (_, index) => <option key={index + 1} value={index + 1}>{index + 1}</option>)}
           </select></label>}
-        <button type="button" className="primary" disabled={!status || status.running || action !== null || hasPendingResume || confirmReset || hasPendingReset || confirmCompact || hasPendingCompact || modelsLoading || !content.trim() || (!hasPending && (!selected || !supported(selected.api)))} onClick={() => void send()}>
+        <button type="button" className="primary" disabled={!status || status.running || action !== null || hasPendingResume || confirmReset || hasPendingReset || confirmCompact || hasPendingCompact || modelsLoading || !content.trim() || (!hasPending && (!selected || !supported(selected.api) || Boolean(fileContext && fileContext.grantId !== status.workspaceGrant?.id)))} onClick={() => void send()}>
           {action === "send" ? "提交中..." : hasPending ? "重试同一请求" : "发送消息"}<StudioIcon name="send" />
         </button>
         <button type="button" disabled={!status?.running || action !== null} onClick={() => void stop()}>{action === "stop" ? "正在停止..." : "停止生成"}</button>
@@ -359,6 +382,7 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
       {(status?.canResume || hasPendingResume) && <p className="muted">继续使用上次发送时的模型{status?.model ? `（${status.model.providerId} / ${status.model.modelId}）` : ""}{status?.thinkingLevel && status.thinkingLevel !== "off" ? `及推理强度“${thinkingLabels[status.thinkingLevel]}”` : ""}，不新增用户消息；会再次调用模型，可能产生费用。</p>}
       <details className="chat-notes"><summary>对话说明</summary><div><p className="muted">草稿在本次打开期间按会话保留。</p>      <p className="muted">发送会调用所选服务商，可能产生费用。开启沙箱计算后，助手可运行 Python 或 JavaScript；每次执行限时 3 秒，Python 内存 256 MiB、JavaScript 内存 32 MiB。Python 支持标准库，每次执行状态独立；沙箱无法访问本机文件、终端或网络。</p>
       <p className="muted">工具轮次默认 3 轮，可调整为 1～12 轮；同一轮可包含多个调用，到达上限后暂停，可点击“继续上次生成”沿用上次轮次上限继续。提高上限或继续生成可能增加模型费用。通过“目录”单独授权文件访问，修改和新建仍需逐次批准。撤销只阻止后续读取，已进入对话的文件内容仍会随上下文发送。</p>
+      <p className="muted">在目录中点击“引用文件”，最多选择 4 个文件，内容合计不超过 16 KiB。发送时读取快照，正文与 SHA-256 随消息保存并发送给所选模型；文件之后的修改或权限撤销不会删除已有快照。草稿只保留路径，尚未发送时不会读取文件正文。</p>
       <p className="muted">分析助手使用当前模型，只接收显式任务文本及选定的文件快照；最多 4 个文件，附带文件时任务与文件内容合计限 16 KiB。它不继承历史或文件、计算、修改工具。已交付的快照会进入历史并用于恢复，撤销目录权限不会删除这些内容。每条用户消息最多一次，手动继续不会重置次数，全局最多同时两个；开启会增加模型调用，用量见对应分析结果。</p>
       <p className="muted">生成期间退出后，未完成请求会在重启时恢复，可能再次调用模型；需要结束时请先停止生成。</p>
 </div></details>

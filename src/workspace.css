@@ -447,6 +447,19 @@ pre,code,kbd { font-family:var(--mono-font); }
 .task-plan [data-state="completed"] { color:var(--muted); }
 .directory-access { min-width:0; }
 .directory-dialog { inset:0; margin:auto; max-height:calc(100vh - 24px); }
+.directory-files { margin-top:12px; min-width:0; }
+.directory-file-toggle { margin-top:8px; }
+.directory-file-list { display:flex; flex-direction:column; gap:4px; max-height:230px; overflow:auto; }
+.directory-file-list > button, .directory-file-list > label { display:flex; align-items:center; gap:8px; text-align:left; padding:7px 8px; overflow-wrap:anywhere; }
+.directory-file-list > label:has(input:disabled) { color:var(--muted); }
+.directory-file-list input { flex:none; }
+.directory-file-list span { min-width:0; }
+.chat-file-references { display:flex; flex-wrap:wrap; gap:6px; margin-bottom:8px; min-width:0; }
+.chat-file-references button { display:flex; align-items:center; gap:10px; padding:4px 9px; max-width:100%; font-size:11px; overflow-wrap:anywhere; }
+.chat-file-references button span { flex:none; }
+.chat-file-references > .error { width:100%; font-size:12px; }
+.chat-file-manifest > div { display:flex; flex-direction:column; gap:3px; margin-top:8px; overflow-wrap:anywhere; }
+.chat-file-manifest code { color:var(--muted); font-size:10px; }
 .file-change { display:flex; flex-wrap:wrap; align-items:center; gap:8px; padding:6px 0 10px; font-size:12px; }
 .file-change-path { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:50%; color:var(--accent); }
 .file-change-dialog { inset:0; margin:auto; width:800px; max-height:calc(100vh - 24px); }

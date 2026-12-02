@@ -29,6 +29,14 @@ type Props = {
 
 const PAGE_SIZE = 10;
 
+function inputFiles(entry: TranscriptEntry): { text: string; files: { path: string; sha256: string }[] } | null {
+  if (entry.kind !== "studio.chat-input" || !entry.data || typeof entry.data !== "object" || !("fileSnapshots" in entry.data)) return null;
+  const files = entry.data.fileSnapshots;
+  if (!Array.isArray(files) || !files.length || files.length > 4 || !files.every(file => file && typeof file.path === "string" && typeof file.sha256 === "string" && /^[a-f0-9]{64}$/.test(file.sha256))) return null;
+  const content = Array.isArray(entry.model) && entry.model[0]?.role === "user" ? entry.model[0].content : null;
+  return Array.isArray(content) && content[0]?.type === "text" && typeof content[0].text === "string" ? { text: content[0].text, files } : null;
+}
+
 function formatContent(value: unknown): string {
   if (value === null || value === undefined) {
     return "无内容";
@@ -297,7 +305,7 @@ export default function ConversationTranscript({
 
   const questions = [...entries].sort((a, b) => a.id - b.id)
     .filter(entry => entry.kind === "studio.chat-input" || entry.kind === "pi.user")
-    .map((entry, index) => ({ id: entry.id, number: index + 1, text: modelText(entry.model) ?? formatContent(entry.data) }));
+    .map((entry, index) => ({ id: entry.id, number: index + 1, text: inputFiles(entry)?.text ?? modelText(entry.model) ?? formatContent(entry.data) }));
   function jumpTo(id: number) {
     const element = list.current?.querySelector<HTMLElement>('[data-entry-id="' + id + '"]');
     if (!element || !list.current) return;
@@ -402,8 +410,12 @@ export default function ConversationTranscript({
                 <summary>{script.language}</summary><pre className="transcript-content">{script.code}</pre>
               </details>)}
               {entry.kind === "pi.reset" ? <p className="muted">此前消息保留在历史中，后续模型请求从这里开始。</p> : modelText(entry.model) !== null && ["studio.chat-input", "pi.user", "pi.assistant"].includes(entry.kind) ?
-                <ChatMessage text={modelText(entry.model) ?? ""} markdown={entry.kind === "pi.assistant"} /> :
-                entry.kind === "pi.assistant" && (modelThinking(entry.model) || toolCalls(entry.model).length) ? null : <pre className="transcript-content">{modelText(entry.model) ?? formatContent(entry.data)}</pre>}
+                <ChatMessage text={inputFiles(entry)?.text ?? modelText(entry.model) ?? ""} markdown={entry.kind === "pi.assistant"} /> :
+                 entry.kind === "pi.assistant" && (modelThinking(entry.model) || toolCalls(entry.model).length) ? null : <pre className="transcript-content">{modelText(entry.model) ?? formatContent(entry.data)}</pre>}
+
+              {inputFiles(entry) && <details className="chat-notes chat-file-manifest"><summary>引用文件 · {inputFiles(entry)!.files.length}</summary>
+                {inputFiles(entry)!.files.map(file => <div key={file.path}><span>{file.path}</span><code>{file.sha256}</code></div>)}
+              </details>}
 
               {entry.kind === "pi.assistant" && <ResponseMetrics messages={entry.model} />}
 
