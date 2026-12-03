@@ -72,7 +72,7 @@ function modelText(value: unknown): string | null {
       if (record.toolName === "skill_list" || record.toolName === "skill_read") {
         const errors: Record<string, string> = { SKILLS_NOT_ENABLED: "本条消息未启用项目技能，请启用后重新发送。", WORKSPACE_NOT_AUTHORIZED: "项目技能目录授权已失效，请重新授权并发送。", WORKSPACE_CHANGED: "工作目录已变化，请重新授权项目技能。",
           SKILL_TOO_LARGE: "技能说明超过 16 KiB，请缩小内容后重新载入。", WORKSPACE_FILE_TOO_LARGE: "技能说明超过 16 KiB，请缩小内容后重新载入。", WORKSPACE_FILE_CHANGED: "技能读取期间发生变化，请重新载入。",
-          WORKSPACE_PATH_DENIED: "技能路径不可访问，不支持链接或范围外路径。", WORKSPACE_FILE_UNSUPPORTED: "技能说明须为 UTF-8 文本。", SKILL_READ_FAILED: "技能读取未完成，请检查目录及 SKILL.md 是否存在。", INVALID_PARAMS: "技能名称或参数无效。" };
+          WORKSPACE_PATH_DENIED: "技能路径不可访问，不支持链接或范围外路径。", WORKSPACE_FILE_UNSUPPORTED: "技能说明须为 UTF-8 文本。", SKILL_READ_FAILED: "技能读取未完成，请检查所选文档是否存在。", INVALID_PARAMS: "技能名称或文档路径无效，仅支持 SKILL.md 和 references 下的非隐藏文本说明。" };
         if (errors[raw]) { text.push(errors[raw]); continue; }
       }
       try {
@@ -147,7 +147,11 @@ function toolCalls(value: unknown): { code: string; language: string }[] {
         !("name" in part) || !["codemode", "python", "update_plan", "agent_analyze", "skill_list", "skill_read", "workspace_list", "workspace_read", "workspace_search", "workspace_propose_edit", "workspace_propose_create", "workspace_check", "workspace_test"].includes(String(part.name)) || !("arguments" in part)) return [];
       const args = part.arguments;
       if (part.name === "skill_list") return [{ code: ".agents/skills", language: "发现项目技能" }];
-      if (part.name === "skill_read") return args && typeof args === "object" && "name" in args && typeof args.name === "string" ? [{ code: args.name, language: "载入项目技能" }] : [];
+      if (part.name === "skill_read") {
+        if (!args || typeof args !== "object" || !("name" in args) || typeof args.name !== "string") return [];
+        const reference = "path" in args && typeof args.path === "string" && args.path !== "SKILL.md" ? args.path : null;
+        return [{ code: args.name + (reference ? "/" + reference : ""), language: reference ? "载入技能参考" : "载入项目技能" }];
+      }
       if (part.name === "workspace_test") {
         return args && typeof args === "object" && "tests" in args && Array.isArray(args.tests) ? [{ code: args.tests.filter(path => typeof path === "string").join("\n"), language: "隔离项目测试" }] : [];
       }

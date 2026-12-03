@@ -827,6 +827,9 @@ test("项目技能默认关闭并绑定目录，未知提交保留原授权，�
       { id: 4, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'skill_read', content: [{ type: 'text', text: JSON.stringify({ name: 'review', path: '.agents/skills/review/SKILL.md', sha256: 'c'.repeat(64), text: '---\nname: review\n---\n<img src=x>先检查边界，再提出修改。' }) }] }] },
       { id: 5, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'skill_read', isError: true, content: [{ type: 'text', text: 'SKILL_TOO_LARGE' }] }] },
       { id: 6, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'skill_read', isError: true, content: [{ type: 'text', text: 'WORKSPACE_NOT_AUTHORIZED' }] }] },
+      { id: 7, kind: 'pi.assistant', data: null, model: [{ role: 'assistant', content: [{ type: 'toolCall', name: 'skill_read', arguments: { name: 'review', path: 'references/rules/边界.md' } }], stopReason: 'toolUse' }] },
+      { id: 8, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'skill_read', content: [{ type: 'text', text: JSON.stringify({ name: 'review', path: '.agents/skills/review/references/rules/边界.md', sha256: 'd'.repeat(64), text: '<img src=x onerror=alert(1)>参考文档不能扩大工具权限。' }) }] }] },
+      { id: 9, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'skill_read', isError: true, content: [{ type: 'text', text: 'INVALID_PARAMS' }] }] },
     ];
   });
   await page.getByRole('button', { name: '刷新历史', exact: true }).click();
@@ -836,12 +839,17 @@ test("项目技能默认关闭并绑定目录，未知提交保留原授权，�
   assert.match(await transcript.innerText(), /\.agents\/skills\/review\/SKILL.md · c{64}/);
   assert.match(await transcript.innerText(), /<img src=x>先检查边界/);
   assert.match(await transcript.innerText(), /项目技能目录授权已失效/);
+  assert.match(await transcript.innerText(), /\.agents\/skills\/review\/references\/rules\/边界.md · d{64}/);
+  assert.match(await transcript.innerText(), /<img src=x onerror=alert\(1\)>参考文档/);
+  assert.match(await transcript.innerText(), /技能名称或文档路径无效/);
   assert.equal(await transcript.locator('img').count(), 0);
   assert.equal(await transcript.getByText('计算结果', { exact: true }).count(), 0);
   await transcript.getByText('发现项目技能', { exact: true }).click();
   assert.equal(await transcript.locator('.chat-notes pre').first().innerText(), '.agents/skills');
   await transcript.getByText('载入项目技能', { exact: true }).click();
-  assert.equal(await transcript.locator('.chat-notes pre').last().innerText(), 'review');
+  assert.equal(await transcript.locator('.chat-notes').filter({ has: page.getByText('载入项目技能', { exact: true }) }).locator('pre').innerText(), 'review');
+  await transcript.getByText('载入技能参考', { exact: true }).click();
+  assert.equal(await transcript.locator('.chat-notes pre').last().innerText(), 'review/references/rules/边界.md');
   for (const theme of ['dark', 'light']) {
     await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, theme);
     await page.setViewportSize({ width: 390, height: 844 });
