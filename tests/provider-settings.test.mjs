@@ -202,6 +202,7 @@ async function fixture(run, withChat = false) {
             current.thinkingLevel = input.thinkingLevel ?? "off";
             current.sandbox = input.sandbox ?? false;
             current.analysis = input.analysis ?? false;
+            current.analysisCompute = input.analysisCompute ?? false;
             current.projectTests = input.projectTests ?? false;
             current.projectSkills = input.projectSkills ?? false;
             current.toolRounds = current.sandbox || current.analysis || state.directoryGrants?.[input.conversationId] ? input.toolRounds ?? 3 : 3;
@@ -682,19 +683,23 @@ test("分析助手默认关闭，未知提交保留开关，独立结果与用�
   const checkbox = chat.getByRole('checkbox', { name: '分析助手', exact: true });
   assert.equal(await checkbox.isChecked(), false);
   await checkbox.check();
+  const compute = chat.getByRole('checkbox', { name: '允许助手计算', exact: true });
+  assert.equal(await compute.isChecked(), false); await compute.check();
   await chat.getByRole('combobox', { name: '工具轮次', exact: true }).selectOption('6');
   await page.evaluate(() => { window.fixture.failSubmitOnce = true; });
   await chat.getByLabel('消息内容').fill('请独立分析这段方案');
   await chat.getByRole('button', { name: '发送消息', exact: true }).click();
   await chat.getByRole('button', { name: '重试同一请求', exact: true }).waitFor();
   assert.equal(await checkbox.isDisabled(), true);
+  assert.equal(await compute.isDisabled(), true);
   await page.getByRole('button', { name: /会话乙/ }).click();
   assert.equal(await checkbox.isChecked(), false);
   await page.getByRole('button', { name: /会话甲/ }).click();
   assert.equal(await checkbox.isChecked(), true);
+  assert.equal(await compute.isChecked(), true);
   await chat.getByRole('button', { name: '重试同一请求', exact: true }).click();
   const inputs = await page.evaluate(() => window.fixture.submitArgs);
-  assert.deepEqual(inputs[0], inputs[1]); assert.equal(inputs[0].analysis, true); assert.equal(inputs[0].toolRounds, 6);
+  assert.deepEqual(inputs[0], inputs[1]); assert.equal(inputs[0].analysis, true); assert.equal(inputs[0].analysisCompute, true); assert.equal(inputs[0].toolRounds, 6);
   await page.evaluate(() => {
     window.fixture.entries[1] = [
       { id: 2, kind: 'pi.assistant', data: null, model: [{ role: 'assistant', content: [{ type: 'toolCall', name: 'agent_analyze', arguments: { task: '检查 <script>方案</script>', files: ['src/add.ts', 'README.md'] } }], stopReason: 'toolUse' }] },
@@ -703,13 +708,14 @@ test("分析助手默认关闭，未知提交保留开关，独立结果与用�
       { id: 5, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'agent_analyze', content: [{ type: 'text', text: 'ANALYSIS_LIMIT' }], isError: true }] },
       { id: 6, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'agent_analyze', content: [{ type: 'text', text: 'ANALYSIS_INPUT_TOO_LARGE' }], isError: true }] },
       { id: 7, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'agent_analyze', content: [{ type: 'text', text: 'WORKSPACE_NOT_AUTHORIZED' }], isError: true }] },
+      { id: 8, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'agent_analyze', content: [{ type: 'text', text: JSON.stringify({ status: 'incomplete', answer: '', computation: { results: [{ tool: 'python', isError: false, text: '42\n', truncated: false }, { tool: 'codemode', isError: true, text: '<img src=x>执行错误', truncated: true }], truncated: true, failureReason: 'turn_limit' }, usage: null }) }], isError: true }] },
     ];
     Object.assign(window.fixture.statuses[1], { running: true, phase: 'analyzing' });
   });
   await page.getByRole('button', { name: '刷新历史', exact: true }).click();
   await chat.getByText('分析助手正在处理...', { exact: true }).waitFor();
   const transcript = page.locator('.transcript-list');
-  await transcript.getByText('分析助手未完成。', { exact: true }).waitFor();
+  await transcript.getByText('分析助手未完成。', { exact: true }).first().waitFor();
   await transcript.getByText('本条消息已使用分析助手，可由主助手继续处理。', { exact: true }).waitFor();
   await transcript.getByText('分析任务与文件内容超过 16 KiB，请缩小范围或提供相关片段。', { exact: true }).waitFor();
   await transcript.getByText('文件分析需要重新授权目录并重新发送消息。', { exact: true }).waitFor();
@@ -720,6 +726,11 @@ test("分析助手默认关闭，未知提交保留开关，独立结果与用�
   assert.match(await transcript.innerText(), /输入 12 · 输出 5 token · 参考费用 \$0.000200/);
   assert.match(await transcript.innerText(), /文件快照：\nsrc\/add.ts\nREADME.md/);
   assert.match(await transcript.innerText(), /src\/add.ts · a{64}/);
+  assert.match(await transcript.innerText(), /python · 已返回\n42/);
+  assert.match(await transcript.innerText(), /codemode · 执行失败\n<img src=x>执行错误/);
+  assert.match(await transcript.innerText(), /计算输出已截断/);
+  assert.match(await transcript.innerText(), /仅展示部分计算记录/);
+  assert.match(await transcript.innerText(), /助手已达到三轮模型请求上限，未自动继续/);
   assert.equal(await transcript.locator('img, script').count(), 0);
   for (const theme of ['dark', 'light']) {
     await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, theme);
@@ -727,6 +738,15 @@ test("分析助手默认关闭，未知提交保留开关，独立结果与用�
     const box = await checkbox.boundingBox(); assert.ok(box.x >= 0 && box.x + box.width <= 390);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   }
+  await page.evaluate(() => Object.assign(window.fixture.statuses[1], { running: false }));
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.getByRole('button', { name: /会话乙/ }).click();
+  await page.getByRole('button', { name: /会话甲/ }).click();
+  await checkbox.waitFor();
+  await compute.waitFor();
+  assert.equal(await compute.isChecked(), false, 'prior status does not opt a fresh visit into helper computation');
+  await compute.check(); await checkbox.uncheck(); await checkbox.check();
+  assert.equal(await compute.isChecked(), false, 'turning delegation off revokes the extra computation choice');
 }, true));
 
 test("沙箱和工具轮次按会话恢复，未知提交重试保留原参数，代码与结果按纯文本显示", async () => fixture(async page => {

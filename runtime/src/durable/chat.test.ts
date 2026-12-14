@@ -33,7 +33,7 @@ async function fixture(context: TestContext) {
   let scriptRounds = Infinity;
   let scriptTool = "codemode";
   let toolArguments: Record<string, unknown> | null = null;
-  const toolSequence: { name: string; args: Record<string, unknown> }[] = [];
+  const toolSequence: { name: string; args: Record<string, unknown>; repeat?: boolean }[] = [];
   let finishThinking = () => {};
   const calls: Record<string, unknown>[] = [];
   const server = createServer(async (request, response) => {
@@ -49,7 +49,7 @@ async function fixture(context: TestContext) {
     response.writeHead(200, { "content-type": "text/event-stream" });
     const nextTool = toolSequence[0];
     if (nextTool && (JSON.stringify(body.tools) ?? "").includes('"' + nextTool.name + '"')) {
-      toolSequence.shift(); script = ""; scriptTool = nextTool.name; toolArguments = nextTool.args; repeatScript = false;
+      toolSequence.shift(); script = ""; scriptTool = nextTool.name; toolArguments = nextTool.args; repeatScript = nextTool.repeat ?? false;
     }
     if (script !== null && (JSON.stringify(body.tools) ?? "").includes('"' + scriptTool + '"')) {
       const code = script;
@@ -794,6 +794,70 @@ test("analysis worker is opt-in, gets only explicit input and no tools, returns 
   assert.equal(f.calls.length, 4);
 });
 
+test("computation worker requires explicit opt-in and returns native isolated tool records without inheriting parent capabilities", { timeout: 20_000 }, async context => {
+  const f = await fixture(context);
+  const invalid = await f.request("conversation.chat.submit", { ...f.input(), analysisCompute: true }); assert.ok(!invalid.success && invalid.error.code === "INVALID_PARAMS");
+  f.setScript('store("parent-private", "parent-secret-marker"); return "ready";');
+  const prior = await f.request("conversation.chat.submit", { ...f.input("parent-private-history"), sandbox: true }); assert.ok(prior.success); await f.settled(prior.result.submissionId);
+  const root = join(f.directory, "worker-files"); await mkdir(root); await writeFile(join(root, "data.txt"), "selected-worker-data");
+  await writeFile(join(root, "private.txt"), "unselected-worker-file");
+  const opened = await f.request("workspace.open", { path: root }); assert.ok(opened.success);
+  const allowed = await f.request("conversation.workspace.authorize", { conversationId: f.conversation.id, workspaceId: (opened.result.workspace as { id: string }).id }); assert.ok(allowed.success);
+  const grantId = (allowed.result.grant as { id: string }).id;
+  const baseline = f.calls.length;
+  f.setTools([{ name: "agent_analyze", args: { task: "计算给定数据，区分实际计算与分析。", grantId, files: ["data.txt"] } },
+    { name: "python", args: { code: "print(6 * 7)" } },
+    { name: "codemode", args: { code: 'return { private: load("parent-private") ?? null, process: typeof process, fetch: typeof fetch, tools: ALL_TOOLS.length, long: "😀".repeat(300) };' } }]);
+  const input = { ...f.input("委派计算"), analysis: true, analysisCompute: true };
+  const submitted = await f.request("conversation.chat.submit", input); assert.ok(submitted.success); assert.equal((await f.settled(submitted.result.submissionId)).status, "done");
+  const [child] = await f.children(); assert.ok(child);
+  const agent = await f.host.harness.snapshot(AgentDoc, child.id, BACKGROUND_CONTEXT);
+  assert.deepEqual(agent?.tools, ["codemode", "python"]); assert.deepEqual(agent?.extensions, ["codemode"]); assert.equal(agent?.maxTurns, 3);
+  assert.equal(f.host.workspace.authorization(child.id), null);
+  for (const worker of f.calls.slice(baseline + 1, -1)) {
+    assert.deepEqual((worker.tools as { function: { name: string } }[]).map(tool => tool.function.name), ["codemode", "python"]);
+    assert.match(JSON.stringify(worker.messages), /selected-worker-data/);
+    for (const excluded of ["parent-private-history", "parent-secret-marker", "unselected-worker-file", root]) assert.equal(JSON.stringify(worker.messages).includes(excluded), false);
+  }
+  const messages = f.calls.at(-1)?.messages as { role: string; content: string }[];
+  const report = JSON.parse(messages.filter(message => message.role === "tool").at(-1)!.content) as { computation: { results: { tool: string; text: string; isError: boolean; truncated: boolean }[]; truncated: boolean; failureReason: string | null } };
+  assert.deepEqual(report.computation.results.map(result => result.tool), ["python", "codemode"]);
+  assert.equal(report.computation.results[0]!.text.trim(), "42"); assert.equal(report.computation.results[0]!.isError, false);
+  const js = report.computation.results[1]!; assert.match(js.text, /private.*null/); assert.match(js.text, /process.*undefined/); assert.match(js.text, /fetch.*undefined/); assert.match(js.text, /tools.*0/);
+  assert.equal(js.truncated, true); assert.ok(js.text.length <= 500); assert.equal(/[\uD800-\uDBFF]$/.test(js.text), false);
+  assert.equal(report.computation.truncated, false); assert.equal(report.computation.failureReason, null);
+  assert.equal(await readFile(join(root, "data.txt"), "utf8"), "selected-worker-data");
+  const parent = await f.host.harness.snapshot(AgentDoc, f.conversation.id as ConversationId, BACKGROUND_CONTEXT); assert.ok(Array.isArray(parent?.tools)); assert.equal(parent.tools.includes("python"), false);
+  const conflict = await f.request("conversation.chat.submit", { ...input, analysisCompute: false }); assert.ok(!conflict.success && conflict.error.code === "REQUEST_ID_CONFLICT");
+  const duplicate = await f.request("conversation.chat.submit", input); assert.ok(duplicate.success && duplicate.result.submissionId === submitted.result.submissionId);
+});
+
+test("computation worker stops at its native turn limit, cascades cancellation and releases shared sandbox capacity", { timeout: 20_000 }, async context => {
+  const f = await fixture(context);
+  f.setTools([{ name: "agent_analyze", args: { task: "有界计算" } }, { name: "codemode", args: { code: "return 21 * 2;" }, repeat: true }]);
+  const submitted = await f.request("conversation.chat.submit", { ...f.input(), analysis: true, analysisCompute: true }); assert.ok(submitted.success); await f.settled(submitted.result.submissionId);
+  const messages = f.calls.at(-1)?.messages as { role: string; content: string }[];
+  const report = JSON.parse(messages.filter(message => message.role === "tool").at(-1)!.content);
+  assert.equal(report.status, "incomplete"); assert.equal(report.computation.failureReason, "turn_limit"); assert.equal(report.computation.results.length, 3);
+  const childCalls = f.calls.filter(call => JSON.stringify(call.tools ?? []).includes('"python"')); assert.equal(childCalls.length, 3, "native child budget cannot loop or continue automatically");
+  f.setTools([{ name: "agent_analyze", args: { task: "取消计算" } }, { name: "codemode", args: { code: "while (true) {}" } }]);
+  const running = await f.request("conversation.chat.submit", { ...f.input(), analysis: true, analysisCompute: true }); assert.ok(running.success);
+  const deadline = Date.now() + 5000;
+  let child;
+  while (true) {
+    child = (await f.children()).find(item => item.id !== report.conversationId);
+    const live = child ? await f.host.harness.snapshot(LiveDoc, child.id, BACKGROUND_CONTEXT) : undefined;
+    if (live?.tools?.some(tool => tool.name === "codemode" && tool.status !== "done")) break;
+    assert.ok(Date.now() < deadline, "child enters a native sandbox tool task"); await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.ok((await f.request("conversation.chat.abort", { conversationId: f.conversation.id })).success);
+  assert.equal((await f.settled(running.result.submissionId)).status, "unanswered");
+  assert.equal((await f.host.harness.snapshot(LiveDoc, child!.id, BACKGROUND_CONTEXT))?.run, undefined);
+  f.setTools([{ name: "agent_analyze", args: { task: "取消后重新计算" } }, { name: "python", args: { code: "print(42)" } }]);
+  const next = await f.request("conversation.chat.submit", { ...f.input(), analysis: true, analysisCompute: true }); assert.ok(next.success); assert.equal((await f.settled(next.result.submissionId)).status, "done");
+  assert.match(JSON.stringify(f.calls.at(-1)?.messages), /42/);
+});
+
 test("analysis worker receives only selected authorized snapshots and returns their immutable manifest", { timeout: 20_000 }, async context => {
   const f = await fixture(context);
   const prior = await f.request("conversation.chat.submit", f.input("parent-private-history")); assert.ok(prior.success); await f.settled(prior.result.submissionId);
@@ -922,10 +986,10 @@ test("analysis worker recovery reuses its owned conversation and request after h
   const opened = await f.request("workspace.open", { path: root }); assert.ok(opened.success);
   const allowed = await f.request("conversation.workspace.authorize", { conversationId: f.conversation.id, workspaceId: (opened.result.workspace as { id: string }).id }); assert.ok(allowed.success);
   const grantId = (allowed.result.grant as { id: string }).id;
-  f.setMode("slow"); f.setTool("agent_analyze", { task: "重启恢复的独立分析", grantId, files: ["file.ts"] });
-  const submitted = await f.request("conversation.chat.submit", { ...f.input(), analysis: true }); assert.ok(submitted.success);
+  f.setMode("slow"); f.setTools([{ name: "agent_analyze", args: { task: "重启恢复的独立分析", grantId, files: ["file.ts"] } }, { name: "python", args: { code: "print(42)" } }]);
+  const submitted = await f.request("conversation.chat.submit", { ...f.input(), analysis: true, analysisCompute: true }); assert.ok(submitted.success);
   const deadline = Date.now() + 5000;
-  while (f.calls.length < 2) { assert.ok(Date.now() < deadline); await new Promise(resolve => setTimeout(resolve, 10)); }
+  while (f.calls.length < 3) { assert.ok(Date.now() < deadline); await new Promise(resolve => setTimeout(resolve, 10)); }
   const child = (await f.children())[0]!;
   await f.request("conversation.workspace.revoke", { conversationId: f.conversation.id, grantId });
   await writeFile(join(root, "file.ts"), "changed-after-transfer");
@@ -936,7 +1000,8 @@ test("analysis worker recovery reuses its owned conversation and request after h
   const entries = await restored.entries({}, 20, undefined, BACKGROUND_CONTEXT);
   assert.equal(entries.items.filter(entry => entry.kind === "pi.user").length, 1);
   assert.equal(entries.items.filter(entry => entry.kind === "studio.analysis-sources").length, 1);
-  for (const worker of f.calls.filter(call => !call.tools)) {
+  assert.equal(entries.items.filter(entry => entry.kind === "pi.tool-result").length, 1, "saved computation is not executed again on recovery");
+  for (const worker of f.calls.filter(call => JSON.stringify(call.tools ?? []).includes('"python"'))) {
     assert.ok(JSON.stringify(worker.messages).includes("captured-before-restart"));
     assert.equal(JSON.stringify(worker.messages).includes("changed-after-transfer"), false);
   }

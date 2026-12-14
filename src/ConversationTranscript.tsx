@@ -93,7 +93,12 @@ function modelText(value: unknown): string | null {
           if (record.toolName === "update_plan" && Array.isArray(value.steps)) { text.push("任务计划已更新。"); continue; }
           if (record.toolName === "agent_analyze" && typeof value.answer === "string") {
             const usage = value.usage && typeof value.usage === "object" ? value.usage as Record<string, unknown> : null;
+            const computation = value.computation && typeof value.computation === "object" ? value.computation as Record<string, unknown> : null;
+            const results = computation && Array.isArray(computation.results) ? computation.results.flatMap(result => result && typeof result.tool === "string" && typeof result.text === "string" ?
+              [`${result.tool} · ${result.isError ? "执行失败" : "已返回"}\n${result.text}${result.truncated ? "\n（计算输出已截断）" : ""}`] : []) : [];
             text.push((value.status === "completed" ? value.answer || "分析助手未返回文本。" : "分析助手未完成。") + (value.truncated ? "\n（分析结果已截断）" : "") +
+              (computation ? "\n助手计算记录：\n" + (results.join("\n\n") || "未返回计算结果。") + (computation.truncated ? "\n（仅展示部分计算记录）" : "") +
+                (computation.failureReason === "turn_limit" ? "\n助手已达到三轮模型请求上限，未自动继续。" : "") : "") +
               (typeof usage?.inputTokens === "number" && typeof usage.outputTokens === "number" ? `\n输入 ${usage.inputTokens} · 输出 ${usage.outputTokens} token` : "") +
               (typeof usage?.costUsd === "number" && usage.costUsd > 0 ? ` · 参考费用 $${usage.costUsd.toFixed(6)}` : "") +
               (Array.isArray(value.files) ? "\n文件快照：\n" + value.files.flatMap(file => file && typeof file.path === "string" && typeof file.sha256 === "string" ? [file.path + " · " + file.sha256] : []).join("\n") : "")); continue;

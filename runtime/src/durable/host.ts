@@ -62,7 +62,7 @@ export class DurableHost {
     const sandbox = createSandbox();
     const workspace = createWorkspace();
     const workspaceTools = createWorkspaceTools(workspace);
-    const analysisTools = createAnalysisExtension(workspace);
+    const analysisTools = createAnalysisExtension(workspace, sandbox.extension);
     const projectSkills = createProjectSkills(workspace);
     const registry = createRegistry();
     registry.install(sandbox.extension);
