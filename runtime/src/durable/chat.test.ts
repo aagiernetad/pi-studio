@@ -858,6 +858,96 @@ test("computation worker stops at its native turn limit, cascades cancellation a
   assert.match(JSON.stringify(f.calls.at(-1)?.messages), /42/);
 });
 
+test("delegated tests worker runs only captured snapshots, reports real exits and recovers saved results after source changes", { timeout: 30_000 }, async context => {
+  const f = await fixture(context);
+  const root = join(f.directory, "worker-tests"); await mkdir(root);
+  const source = "export const add=(a,b)=>a-b; // source-body-not-in-context";
+  const testText = "import test from 'node:test'; import assert from 'node:assert/strict'; import {add} from './add.mjs'; test('worker addition',()=>assert.equal(add(2,3),5)); // test-body-not-in-context";
+  await writeFile(join(root, "add.mjs"), source); await writeFile(join(root, "add.test.mjs"), testText);
+  const opened = await f.request("workspace.open", { path: root }); assert.ok(opened.success);
+  const allowed = await f.request("conversation.workspace.authorize", { conversationId: f.conversation.id, workspaceId: (opened.result.workspace as { id: string }).id }); assert.ok(allowed.success);
+  const grantId = (allowed.result.grant as { id: string }).id;
+  const input = { ...f.input("委派固定快照测试"), analysis: true, analysisTests: true, analysisTestGrantId: grantId };
+  if (!canCheckSource()) { const unavailable = await f.request("conversation.chat.submit", input); assert.ok(!unavailable.success && unavailable.error.code === "CHECK_UNAVAILABLE"); return; }
+  const test = { files: ["add.mjs", "add.test.mjs"], tests: ["add.test.mjs"], format: "module" };
+  f.setMode("slow"); f.setTools([{ name: "agent_analyze", args: { task: "运行选定测试并报告实际结果。", grantId, test } }, { name: "snapshot_test", args: {} }]);
+  const submitted = await f.request("conversation.chat.submit", input); assert.ok(submitted.success);
+  const deadline = Date.now() + 5000;
+  while (f.calls.length < 3) { assert.ok(Date.now() < deadline); await new Promise(resolve => setTimeout(resolve, 10)); }
+  const [child] = await f.children(); assert.ok(child);
+  const agent = await f.host.harness.snapshot(AgentDoc, child.id, BACKGROUND_CONTEXT);
+  assert.deepEqual(agent?.tools, ["snapshot_test"]); assert.deepEqual(agent?.extensions, ["analysis-tests"]); assert.equal(agent?.maxTurns, 3);
+  assert.equal(f.host.workspace.authorization(child.id), null);
+  assert.equal(JSON.stringify(f.calls[0]?.tools).includes('"snapshot_test"'), false); assert.equal(JSON.stringify(f.calls[0]?.tools).includes('"workspace_test"'), false);
+  for (const marker of ["source-body-not-in-context", "test-body-not-in-context", root]) assert.equal(JSON.stringify(f.calls[1]?.messages).includes(marker), false, "only a manifest is automatically offered to the child model");
+  await f.request("conversation.workspace.revoke", { conversationId: f.conversation.id, grantId });
+  await writeFile(join(root, "add.mjs"), source.replace("a-b", "a+b")); await rm(join(root, "add.test.mjs"));
+  f.setMode("success"); await f.reopen(); assert.equal((await f.settled(submitted.result.submissionId)).status, "done");
+  assert.deepEqual((await f.children()).map(item => item.id), [child.id]);
+  const restored = await f.host.conversation(child.id); assert.ok(restored);
+  const entries = await restored.entries({}, 20, undefined, BACKGROUND_CONTEXT);
+  assert.equal(entries.items.filter(entry => entry.kind === "pi.tool-result").length, 1, "saved test output is not executed again");
+  assert.equal(entries.items.filter(entry => entry.kind === "studio.analysis-tests").length, 1);
+  function lastReport() { return JSON.parse((f.calls.at(-1)?.messages as { role: string; content: string }[]).filter(message => message.role === "tool").at(-1)!.content); }
+  const failed = lastReport(); assert.equal(failed.execution.results[0].exitCode, 1); assert.equal(failed.execution.results[0].isError, true); assert.match(failed.execution.results[0].text, /not ok/);
+  assert.equal(failed.testing.files[0].sha256, createHash("sha256").update(source).digest("hex")); assert.deepEqual(failed.testing.tests, test.tests);
+  const duplicate = await f.request("conversation.chat.submit", input); assert.ok(duplicate.success && duplicate.result.submissionId === submitted.result.submissionId);
+  const conflict = await f.request("conversation.chat.submit", { ...input, analysisTests: false, analysisTestGrantId: undefined }); assert.ok(!conflict.success && conflict.error.code === "REQUEST_ID_CONFLICT");
+  await writeFile(join(root, "add.test.mjs"), testText);
+  const selected = await f.request("workspace.open", { path: root }); assert.ok(selected.success);
+  const nextGrant = await f.request("conversation.workspace.authorize", { conversationId: f.conversation.id, workspaceId: (selected.result.workspace as { id: string }).id }); assert.ok(nextGrant.success);
+  const nextId = (nextGrant.result.grant as { id: string }).id;
+  const baseline = f.calls.length;
+  f.setMode("slow"); f.setTool("agent_analyze", { task: "对新授权的当前快照重新测试。", grantId: nextId, test });
+  const passed = await f.request("conversation.chat.submit", { ...f.input(), analysis: true, analysisTests: true, analysisTestGrantId: nextId }); assert.ok(passed.success);
+  const captured = Date.now() + 5000;
+  while (f.calls.length < baseline + 2) { assert.ok(Date.now() < captured); await new Promise(resolve => setTimeout(resolve, 10)); }
+  await f.request("conversation.workspace.revoke", { conversationId: f.conversation.id, grantId: nextId });
+  await writeFile(join(root, "add.mjs"), source); await rm(join(root, "add.test.mjs"));
+  f.setMode("success"); f.setTools([{ name: "snapshot_test", args: { files: ["outside.test.mjs"] } }, { name: "snapshot_test", args: {} }]);
+  await f.reopen(); await f.settled(passed.result.submissionId);
+  assert.equal(lastReport().execution.results[0].isError, true); assert.match(lastReport().execution.results[0].text, /Validation failed/);
+  assert.equal(lastReport().execution.results[1].exitCode, 0); assert.equal(lastReport().execution.results[1].isError, false, "uncached execution still uses the delivered good snapshot after grant loss and disk changes");
+  assert.notEqual(lastReport().testing.files[0].sha256, failed.testing.files[0].sha256);
+});
+
+test("delegated tests worker rejects implicit consent, scope changes and parameters that could widen captured execution", { timeout: 30_000 }, async context => {
+  const f = await fixture(context);
+  const root = join(f.directory, "test-boundaries"); await mkdir(root);
+  await writeFile(join(root, "check.test.mjs"), "import test from 'node:test'; test('bounded',()=>{}); // test-private-marker");
+  const opened = await f.request("workspace.open", { path: root }); assert.ok(opened.success);
+  const workspaceId = (opened.result.workspace as { id: string }).id;
+  const allowed = await f.request("conversation.workspace.authorize", { conversationId: f.conversation.id, workspaceId }); assert.ok(allowed.success);
+  const grantId = (allowed.result.grant as { id: string }).id;
+  const consent = { analysis: true, analysisTests: true, analysisTestGrantId: grantId };
+  for (const invalid of [{ ...consent, analysis: false }, { ...consent, analysisTestGrantId: undefined }, { ...consent, analysisTests: false }]) {
+    const response = await f.request("conversation.chat.submit", { ...f.input(), ...invalid }); assert.ok(!response.success && response.error.code === "INVALID_PARAMS");
+  }
+  const stale = await f.request("conversation.chat.submit", { ...f.input(), ...consent, analysisTestGrantId: randomUUID() }); assert.ok(!stale.success && stale.error.code === "WORKSPACE_NOT_AUTHORIZED");
+  if (!canCheckSource()) { const unavailable = await f.request("conversation.chat.submit", { ...f.input(), ...consent }); assert.ok(!unavailable.success && unavailable.error.code === "CHECK_UNAVAILABLE"); return; }
+  const test = { files: ["check.test.mjs"], tests: ["check.test.mjs"], format: "module" };
+  async function run(args: Record<string, unknown>, enabled = true) {
+    f.setTool("agent_analyze", { task: "运行固定测试。", ...args });
+    const response = await f.request("conversation.chat.submit", { ...f.input(), ...(enabled ? consent : { analysis: true, projectTests: true, testGrantId: grantId }) }); assert.ok(response.success); await f.settled(response.result.submissionId);
+    assert.equal((await f.children()).length, 0);
+    return (f.calls.at(-1)?.messages as { role: string; content: string }[]).filter(message => message.role === "tool").at(-1)!.content;
+  }
+  assert.equal(await run({ grantId, test }, false), "WORKSPACE_TEST_NOT_ENABLED");
+  for (const args of [{ test }, { grantId, test, files: ["check.test.mjs"] }, { grantId, test: { ...test, files: [] } }, { grantId, test: { ...test, tests: ["other.test.mjs"] } }]) assert.match(await run(args), /Validation failed|INVALID_PARAMS/);
+  const other = await createUserConversation(f.host.harness, randomUUID(), "其他测试");
+  const foreign = f.host.workspace.authorize(other.id, workspaceId, new AbortController().signal)!;
+  assert.equal(await run({ grantId: foreign.id, test }), "WORKSPACE_NOT_AUTHORIZED");
+  assert.equal(await run({ grantId, test: { ...test, files: [".hidden.test.mjs"], tests: [".hidden.test.mjs"] } }), "WORKSPACE_PATH_DENIED");
+  assert.equal(await run({ grantId, test: { ...test, files: ["package.json", "check.test.mjs"] } }), "WORKSPACE_FILE_UNSUPPORTED");
+  const read = f.host.workspace.read;
+  let changed = false;
+  f.host.workspace.read = async (...args) => { const file = await read(...args); if (!changed) { changed = true; await writeFile(join(root, "check.test.mjs"), "changed-private-marker"); } return file; };
+  assert.equal(await run({ grantId, test }), "WORKSPACE_FILE_CHANGED");
+  f.host.workspace.read = async (...args) => { const file = await read(...args); f.host.workspace.revoke(f.conversation.id, grantId, new AbortController().signal); return file; };
+  assert.equal(await run({ grantId, test }), "WORKSPACE_NOT_AUTHORIZED"); f.host.workspace.read = read;
+  assert.equal(JSON.stringify(f.calls).includes("test-private-marker"), false); assert.equal(JSON.stringify(f.calls).includes("changed-private-marker"), false);
+});
+
 test("analysis worker receives only selected authorized snapshots and returns their immutable manifest", { timeout: 20_000 }, async context => {
   const f = await fixture(context);
   const prior = await f.request("conversation.chat.submit", f.input("parent-private-history")); assert.ok(prior.success); await f.settled(prior.result.submissionId);

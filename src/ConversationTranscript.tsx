@@ -66,7 +66,8 @@ function modelText(value: unknown): string | null {
         const errors: Record<string, string> = { ANALYSIS_LIMIT: "本条消息已使用分析助手，可由主助手继续处理。", ANALYSIS_BUSY: "分析助手正在处理其他任务，请稍后再试。", ANALYSIS_FAILED: "分析助手调用未完成。", ANALYSIS_UNAVAILABLE: "分析助手当前不可用。",
           ANALYSIS_INPUT_TOO_LARGE: "分析任务与文件内容超过 16 KiB，请缩小范围或提供相关片段。", WORKSPACE_NOT_AUTHORIZED: "文件分析需要重新授权目录并重新发送消息。",
           WORKSPACE_PATH_DENIED: "分析文件路径不可用，请选择授权目录中的非隐藏文件。", WORKSPACE_FILE_CHANGED: "文件在交付分析前已变化，请重新读取后再试。",
-          WORKSPACE_FILE_UNSUPPORTED: "分析只支持受限的 UTF-8 文本文件。", WORKSPACE_FILE_TOO_LARGE: "分析文件过大，请提供相关片段。", WORKSPACE_CHANGED: "工作目录已变化，请重新授权并发送消息。", INVALID_PARAMS: "分析任务或文件选择无效。" };
+          WORKSPACE_FILE_UNSUPPORTED: "分析只支持受限的 UTF-8 文本文件。", WORKSPACE_FILE_TOO_LARGE: "分析文件过大，请提供相关片段。", WORKSPACE_CHANGED: "工作目录已变化，请重新授权并发送消息。", INVALID_PARAMS: "分析任务或文件选择无效。",
+          WORKSPACE_TEST_NOT_ENABLED: "本条消息未授权助手测试，请勾选后重新发送。", CHECK_UNAVAILABLE: "助手测试需要可用的 Windows 隔离环境。" };
         if (errors[raw]) { text.push(errors[raw]); continue; }
       }
       if (record.toolName === "skill_list" || record.toolName === "skill_read") {
@@ -93,15 +94,18 @@ function modelText(value: unknown): string | null {
           if (record.toolName === "update_plan" && Array.isArray(value.steps)) { text.push("任务计划已更新。"); continue; }
           if (record.toolName === "agent_analyze" && typeof value.answer === "string") {
             const usage = value.usage && typeof value.usage === "object" ? value.usage as Record<string, unknown> : null;
-            const computation = value.computation && typeof value.computation === "object" ? value.computation as Record<string, unknown> : null;
+            const execution = value.execution && typeof value.execution === "object" ? value.execution as Record<string, unknown> : null;
+            const computation = execution ?? (value.computation && typeof value.computation === "object" ? value.computation as Record<string, unknown> : null);
+            const testing = value.testing && typeof value.testing === "object" ? value.testing as Record<string, unknown> : null;
             const results = computation && Array.isArray(computation.results) ? computation.results.flatMap(result => result && typeof result.tool === "string" && typeof result.text === "string" ?
-              [`${result.tool} · ${result.isError ? "执行失败" : "已返回"}\n${result.text}${result.truncated ? "\n（计算输出已截断）" : ""}`] : []) : [];
+              [`${result.tool === "snapshot_test" ? "快照测试" : result.tool} · ${result.isError ? "执行失败" : "已返回"}${typeof result.exitCode === "number" ? `（退出码 ${result.exitCode}）` : ""}\n${result.text}${result.truncated ? execution ? "\n（执行输出已截断）" : "\n（计算输出已截断）" : ""}`] : []) : [];
             text.push((value.status === "completed" ? value.answer || "分析助手未返回文本。" : "分析助手未完成。") + (value.truncated ? "\n（分析结果已截断）" : "") +
-              (computation ? "\n助手计算记录：\n" + (results.join("\n\n") || "未返回计算结果。") + (computation.truncated ? "\n（仅展示部分计算记录）" : "") +
+              (computation ? (execution ? "\n助手执行记录：\n" : "\n助手计算记录：\n") + (results.join("\n\n") || (execution ? "未返回执行结果。" : "未返回计算结果。")) + (computation.truncated ? execution ? "\n（仅展示部分执行记录）" : "\n（仅展示部分计算记录）" : "") +
                 (computation.failureReason === "turn_limit" ? "\n助手已达到三轮模型请求上限，未自动继续。" : "") : "") +
               (typeof usage?.inputTokens === "number" && typeof usage.outputTokens === "number" ? `\n输入 ${usage.inputTokens} · 输出 ${usage.outputTokens} token` : "") +
               (typeof usage?.costUsd === "number" && usage.costUsd > 0 ? ` · 参考费用 $${usage.costUsd.toFixed(6)}` : "") +
-              (Array.isArray(value.files) ? "\n文件快照：\n" + value.files.flatMap(file => file && typeof file.path === "string" && typeof file.sha256 === "string" ? [file.path + " · " + file.sha256] : []).join("\n") : "")); continue;
+              (Array.isArray(value.files) ? "\n文件快照：\n" + value.files.flatMap(file => file && typeof file.path === "string" && typeof file.sha256 === "string" ? [file.path + " · " + file.sha256] : []).join("\n") : "") +
+              (testing && Array.isArray(testing.files) ? "\n测试快照（捕获版本）：\n" + testing.files.flatMap(file => file && typeof file.path === "string" && typeof file.sha256 === "string" ? [file.path + " · " + file.sha256] : []).join("\n") : "")); continue;
           }
           if (record.toolName === "workspace_search" && Array.isArray(value.matches)) {
             const matches = value.matches.flatMap(match => match && typeof match.path === "string" && Number.isInteger(match.line) && match.line > 0 && typeof match.text === "string"
@@ -168,8 +172,10 @@ function toolCalls(value: unknown): { code: string; language: string }[] {
         return [{ code: lines.join("\n"), language: "更新计划" }];
       }
       if (part.name === "agent_analyze") {
+        const testing = args && typeof args === "object" && "test" in args && args.test && typeof args.test === "object" ? args.test : null;
         return args && typeof args === "object" && "task" in args && typeof args.task === "string" ? [{ code: args.task +
-          ("files" in args && Array.isArray(args.files) ? "\n\n文件快照：\n" + args.files.filter((path: unknown) => typeof path === "string").join("\n") : ""), language: "委派分析" }] : [];
+          ("files" in args && Array.isArray(args.files) ? "\n\n文件快照：\n" + args.files.filter((path: unknown) => typeof path === "string").join("\n") : "") +
+          (testing && "files" in testing && Array.isArray(testing.files) ? "\n\n测试快照：\n" + testing.files.filter((path: unknown) => typeof path === "string").join("\n") : ""), language: testing ? "委派测试" : "委派分析" }] : [];
       }
       if (part.name === "workspace_search") {
         return args && typeof args === "object" && "query" in args && typeof args.query === "string" && (!("path" in args) || typeof args.path === "string")

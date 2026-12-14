@@ -812,6 +812,61 @@ test("沙箱和工具轮次按会话恢复，未知提交重试保留原参数�
   assert.equal(await page.evaluate(() => window.fixture.submitArgs.length), sent);
 }, true));
 
+test("助手测试独立授权且绑定目录，未知发送重试保留原范围，执行记录展示退出码和捕获哈希", async () => fixture(async page => {
+  await page.evaluate(() => { window.fixture.statuses[1].projectTestsAvailable = true; });
+  const analysis = page.getByRole('checkbox', { name: '分析助手', exact: true }); await analysis.check();
+  const delegated = page.getByRole('checkbox', { name: '允许助手测试', exact: true });
+  assert.equal(await delegated.isChecked(), false); assert.equal(await delegated.isDisabled(), true);
+  await page.getByRole('button', { name: '会话目录权限', exact: true }).click();
+  const directory = page.getByRole('dialog', { name: '会话目录权限', exact: true });
+  await directory.getByRole('button', { name: '选择目录', exact: true }).click();
+  await directory.getByRole('button', { name: '授权只读访问', exact: true }).click();
+  await directory.getByRole('button', { name: '关闭目录权限', exact: true }).click();
+  assert.equal(await delegated.isChecked(), false); await delegated.check();
+  assert.equal(await page.getByRole('checkbox', { name: '隔离测试', exact: true }).isChecked(), false);
+  await page.getByLabel('消息内容').fill('把 add 的测试委派给独立助手');
+  await page.evaluate(() => { window.fixture.failSubmitOnce = true; });
+  await page.getByRole('button', { name: '发送消息', exact: true }).click();
+  await page.getByRole('button', { name: '重试同一请求', exact: true }).waitFor();
+  assert.equal(await delegated.isDisabled(), true);
+  await page.getByRole('button', { name: '会话乙 #2', exact: true }).click();
+  await page.getByLabel('消息内容').fill('乙的草稿'); await analysis.check();
+  assert.equal(await delegated.isChecked(), false);
+  await page.getByRole('button', { name: '会话甲 #1', exact: true }).click();
+  assert.equal(await delegated.isChecked(), true);
+  await page.evaluate(() => { window.fixture.directoryGrants[1].id = 'new-helper-test-grant'; });
+  await page.waitForFunction(() => !Array.from(document.querySelectorAll('label')).find(label => label.textContent.trim() === '允许助手测试')?.querySelector('input').checked);
+  await page.getByRole('button', { name: '重试同一请求', exact: true }).click();
+  await page.getByRole('button', { name: '发送消息', exact: true }).waitFor();
+  const sent = await page.evaluate(() => window.fixture.submitArgs);
+  assert.deepEqual(sent[0], sent[1]); assert.equal(sent[0].analysisTests, true); assert.equal(sent[0].analysisTestGrantId, 'grant-1'); assert.equal(sent[0].projectTests, undefined);
+  await page.evaluate(() => { window.fixture.entries[1] = [
+    { id: 1, kind: 'pi.assistant', data: null, model: [{ role: 'assistant', content: [{ type: 'toolCall', name: 'agent_analyze', arguments: { task: '检查 add', test: { files: ['add.ts', 'add.test.ts'], tests: ['add.test.ts'], format: 'module' } } }], stopReason: 'toolUse' }] },
+    { id: 2, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'agent_analyze', content: [{ type: 'text', text: JSON.stringify({ status: 'completed', answer: '选定快照测试未通过。', execution: { results: [{ tool: 'snapshot_test', isError: true, exitCode: 1, text: 'not ok 1 - add\n<img src=x>诊断节选', truncated: true }], truncated: false, failureReason: null }, testing: { tests: ['add.test.ts'], format: 'module', files: [{ path: 'add.ts', sha256: 'a'.repeat(64) }, { path: 'add.test.ts', sha256: 'b'.repeat(64) }] }, usage: null }) }] }] },
+    { id: 3, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'agent_analyze', isError: true, content: [{ type: 'text', text: 'WORKSPACE_TEST_NOT_ENABLED' }] }] },
+    { id: 4, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'agent_analyze', content: [{ type: 'text', text: JSON.stringify({ status: 'completed', answer: '仅作说明，未运行测试。', execution: { results: [], truncated: false, failureReason: null }, usage: null }) }] }] }
+  ]; });
+  await page.getByRole('button', { name: '刷新历史', exact: true }).click();
+  const transcript = page.locator('.transcript-list');
+  await transcript.getByText('本条消息未授权助手测试，请勾选后重新发送。', { exact: true }).waitFor();
+  assert.match(await transcript.innerText(), /快照测试 · 执行失败（退出码 1）/); assert.match(await transcript.innerText(), /not ok 1 - add/);
+  assert.match(await transcript.innerText(), /测试快照（捕获版本）：/); assert.match(await transcript.innerText(), /add.ts · a{64}/);
+  assert.match(await transcript.innerText(), /执行输出已截断/); assert.match(await transcript.innerText(), /<img src=x>诊断节选/);
+  assert.match(await transcript.innerText(), /未返回执行结果/);
+  assert.equal(await transcript.locator('img').count(), 0);
+  await transcript.getByText('委派测试', { exact: true }).click();
+  assert.match(await transcript.locator('.chat-notes pre').innerText(), /测试快照：\nadd.ts\nadd.test.ts/);
+  for (const theme of ['dark', 'light']) {
+    await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, theme); await page.setViewportSize({ width: 390, height: 844 });
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true); assert.equal(await delegated.isVisible(), true);
+  }
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.getByRole('button', { name: '会话乙 #2', exact: true }).click(); assert.equal(await page.getByLabel('消息内容').inputValue(), '乙的草稿');
+  await page.getByRole('button', { name: '会话甲 #1', exact: true }).click();
+  await delegated.waitFor(); assert.equal(await delegated.isChecked(), false);
+  await delegated.check(); await analysis.uncheck(); await analysis.check(); assert.equal(await delegated.isChecked(), false);
+}, true));
+
 test("项目技能默认关闭并绑定目录，未知提交保留原授权，结果和错误按纯文本显示", async () => fixture(async page => {
   const skills = page.getByRole('checkbox', { name: '项目技能', exact: true });
   assert.equal(await skills.isChecked(), false); assert.equal(await skills.isDisabled(), true);

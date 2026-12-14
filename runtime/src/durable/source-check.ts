@@ -32,8 +32,8 @@ export async function testSources(files: { path: string; text: string }[], tests
   if (report.exitCode === undefined) throw new RuntimeApplicationError("CHECK_FAILED", "Test runner did not report an exit code.");
   return { ...report, exitCode: report.exitCode };
 }
-/** Read and revalidate the same bounded snapshots for model tests and proposal review. */
-export async function testWorkspace(workspace: ReturnType<typeof createWorkspace>, conversationId: number,
+/** Capture the existing bounded test selection; callers revalidate after capture or execution. */
+export async function captureTestSources(workspace: ReturnType<typeof createWorkspace>, conversationId: number,
   input: z.infer<typeof testSelection> & { grantId: string }, signal: AbortSignal, overlay?: { path: string; text: string }) {
   const grant = workspace.authorized(conversationId, input.grantId, signal);
   const files: { path: string; text: string }[] = [];
@@ -49,6 +49,12 @@ export async function testWorkspace(workspace: ReturnType<typeof createWorkspace
   }
   if (!input.tests.every(path => /\.test\.[mc]?[jt]s$/.test(path))) throw new RuntimeApplicationError("INVALID_PARAMS", "Select explicit .test JavaScript or TypeScript files.");
   workspace.authorized(conversationId, input.grantId, signal);
+  return { files, grant };
+}
+/** Read and revalidate the same bounded snapshots for model tests and proposal review. */
+export async function testWorkspace(workspace: ReturnType<typeof createWorkspace>, conversationId: number,
+  input: z.infer<typeof testSelection> & { grantId: string }, signal: AbortSignal, overlay?: { path: string; text: string }) {
+  const { files, grant } = await captureTestSources(workspace, conversationId, input, signal, overlay);
   const report = await testSources(files, input.tests, input.format, signal);
   for (const file of files) {
     if (overlay?.path === file.path) continue; // The caller validates the proposal's original file and pending status.
