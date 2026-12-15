@@ -820,10 +820,12 @@ test("沙箱和工具轮次按会话恢复，未知提交重试保留原参数�
   assert.equal(await page.evaluate(() => window.fixture.submitArgs.length), sent);
 }, true));
 
-test("助手测试独立授权且绑定目录，未知发送重试保留原范围，执行记录展示退出码和捕获哈希", async () => fixture(async page => {
+test("助手测试与修改建议独立授权，未知发送保留原范围，建议与执行记录按纯文本显示", async () => fixture(async page => {
   await page.evaluate(() => { window.fixture.statuses[1].projectTestsAvailable = true; });
   const analysis = page.getByRole('checkbox', { name: '分析助手', exact: true }); await analysis.check();
   const delegated = page.getByRole('checkbox', { name: '允许助手测试', exact: true });
+  const edits = page.getByRole('checkbox', { name: '允许助手提案', exact: true });
+  assert.equal(await edits.count(), 0);
   assert.equal(await delegated.isChecked(), false); assert.equal(await delegated.isDisabled(), true);
   await page.getByRole('button', { name: '会话目录权限', exact: true }).click();
   const directory = page.getByRole('dialog', { name: '会话目录权限', exact: true });
@@ -831,32 +833,48 @@ test("助手测试独立授权且绑定目录，未知发送重试保留原范�
   await directory.getByRole('button', { name: '授权只读访问', exact: true }).click();
   await directory.getByRole('button', { name: '关闭目录权限', exact: true }).click();
   assert.equal(await delegated.isChecked(), false); await delegated.check();
+  assert.equal(await edits.isChecked(), false); await edits.check();
+  await delegated.uncheck(); assert.equal(await edits.count(), 0); await delegated.check();
+  assert.equal(await edits.isChecked(), false); await edits.check();
   assert.equal(await page.getByRole('checkbox', { name: '隔离测试', exact: true }).isChecked(), false);
   await page.getByLabel('消息内容').fill('把 add 的测试委派给独立助手');
   await page.evaluate(() => { window.fixture.failSubmitOnce = true; });
   await page.getByRole('button', { name: '发送消息', exact: true }).click();
   await page.getByRole('button', { name: '重试同一请求', exact: true }).waitFor();
   assert.equal(await delegated.isDisabled(), true);
+  assert.equal(await edits.isDisabled(), true);
   await page.getByRole('button', { name: '会话乙 #2', exact: true }).click();
   await page.getByLabel('消息内容').fill('乙的草稿'); await analysis.check();
   assert.equal(await delegated.isChecked(), false);
   await page.getByRole('button', { name: '会话甲 #1', exact: true }).click();
   assert.equal(await delegated.isChecked(), true);
+  assert.equal(await edits.isChecked(), true);
   await page.evaluate(() => { window.fixture.directoryGrants[1].id = 'new-helper-test-grant'; });
   await page.waitForFunction(() => !Array.from(document.querySelectorAll('label')).find(label => label.textContent.trim() === '允许助手测试')?.querySelector('input').checked);
   await page.getByRole('button', { name: '重试同一请求', exact: true }).click();
   await page.getByRole('button', { name: '发送消息', exact: true }).waitFor();
   const sent = await page.evaluate(() => window.fixture.submitArgs);
-  assert.deepEqual(sent[0], sent[1]); assert.equal(sent[0].analysisTests, true); assert.equal(sent[0].analysisTestGrantId, 'grant-1'); assert.equal(sent[0].projectTests, undefined);
+  assert.deepEqual(sent[0], sent[1]); assert.equal(sent[0].analysisTests, true); assert.equal(sent[0].analysisEdits, true); assert.equal(sent[0].analysisTestGrantId, 'grant-1'); assert.equal(sent[0].projectTests, undefined);
+  await delegated.check(); assert.equal(await edits.isChecked(), false); await edits.check();
   await page.evaluate(() => { window.fixture.entries[1] = [
     { id: 1, kind: 'pi.assistant', data: null, model: [{ role: 'assistant', content: [{ type: 'toolCall', name: 'agent_analyze', arguments: { task: '检查 add', test: { files: ['add.ts', 'add.test.ts'], tests: ['add.test.ts'], format: 'module' } } }], stopReason: 'toolUse' }] },
     { id: 2, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'agent_analyze', content: [{ type: 'text', text: JSON.stringify({ status: 'completed', answer: '选定快照测试未通过。', execution: { results: [{ tool: 'snapshot_test', isError: true, exitCode: 1, text: 'not ok 1 - add\n<img src=x>诊断节选', truncated: true }], truncated: false, failureReason: null }, testing: { tests: ['add.test.ts'], format: 'module', files: [{ path: 'add.ts', sha256: 'a'.repeat(64) }, { path: 'add.test.ts', sha256: 'b'.repeat(64) }] }, usage: null }) }] }] },
     { id: 3, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'agent_analyze', isError: true, content: [{ type: 'text', text: 'WORKSPACE_TEST_NOT_ENABLED' }] }] },
     { id: 4, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'agent_analyze', content: [{ type: 'text', text: JSON.stringify({ status: 'completed', answer: '仅作说明，未运行测试。', execution: { results: [], truncated: false, failureReason: null }, usage: null }) }] }] }
   ]; });
+  await page.evaluate(() => {
+    const content = window.fixture.entries[1][1].model[0].content[0]; const report = JSON.parse(content.text);
+    report.proposal = { path: 'add.ts', baseSha256: 'a'.repeat(64), oldText: 'a-b', newText: '<img src=x>a+b' };
+    report.execution.results.push({ tool: 'snapshot_propose_edit', isError: false, text: 'add.ts · ' + 'a'.repeat(64), truncated: false });
+    content.text = JSON.stringify(report);
+    window.fixture.entries[1].push({ id: 5, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'workspace_propose_edit', isError: true, content: [{ type: 'text', text: 'WORKSPACE_FILE_CHANGED' }] }] });
+  });
   await page.getByRole('button', { name: '刷新历史', exact: true }).click();
   const transcript = page.locator('.transcript-list');
   await transcript.getByText('本条消息未授权助手测试，请勾选后重新发送。', { exact: true }).waitFor();
+  assert.match(await transcript.innerText(), /助手修改建议：/); assert.match(await transcript.innerText(), /替换前：\na-b\n替换后：\n<img src=x>a\+b/);
+  assert.match(await transcript.innerText(), /生成修改建议 · 已返回/);
+  await transcript.getByText('文件已变化，修改提案未写入，请重新读取后再试。', { exact: true }).waitFor();
   assert.match(await transcript.innerText(), /快照测试 · 执行失败（退出码 1）/); assert.match(await transcript.innerText(), /not ok 1 - add/);
   assert.match(await transcript.innerText(), /测试快照（捕获版本）：/); assert.match(await transcript.innerText(), /add.ts · a{64}/);
   assert.match(await transcript.innerText(), /执行输出已截断/); assert.match(await transcript.innerText(), /<img src=x>诊断节选/);
@@ -866,13 +884,15 @@ test("助手测试独立授权且绑定目录，未知发送重试保留原范�
   assert.match(await transcript.locator('.chat-notes pre').innerText(), /测试快照：\nadd.ts\nadd.test.ts/);
   for (const theme of ['dark', 'light']) {
     await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, theme); await page.setViewportSize({ width: 390, height: 844 });
-    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true); assert.equal(await delegated.isVisible(), true);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true); assert.equal(await delegated.isVisible(), true); assert.equal(await edits.isVisible(), true);
   }
   await page.setViewportSize({ width: 1280, height: 900 });
   await page.getByRole('button', { name: '会话乙 #2', exact: true }).click(); assert.equal(await page.getByLabel('消息内容').inputValue(), '乙的草稿');
   await page.getByRole('button', { name: '会话甲 #1', exact: true }).click();
   await delegated.waitFor(); assert.equal(await delegated.isChecked(), false);
-  await delegated.check(); await analysis.uncheck(); await analysis.check(); assert.equal(await delegated.isChecked(), false);
+  await delegated.check(); assert.equal(await edits.isChecked(), false); await edits.check();
+  await analysis.uncheck(); await analysis.check(); assert.equal(await delegated.isChecked(), false);
+  await delegated.check(); assert.equal(await edits.isChecked(), false);
 }, true));
 
 test("项目技能可与分析助手配合委派文档快照并按纯文本显示", async () => fixture(async page => {

@@ -24,6 +24,7 @@ const SubmitParams = ConversationParams.extend({
   analysisCompute: z.boolean().default(false),
   analysisRounds: z.number().int().min(1).max(8).default(3),
   analysisTests: z.boolean().default(false),
+  analysisEdits: z.boolean().default(false),
   analysisTestGrantId: z.uuid().optional(),
   projectTests: z.boolean().default(false),
   testGrantId: z.uuid().optional(),
@@ -31,7 +32,7 @@ const SubmitParams = ConversationParams.extend({
   skillGrantId: z.uuid().optional(),
   fileContext: z.object({ grantId: z.uuid(), files: workspaceFileSelection }).strict().optional(),
   toolRounds: z.number().int().min(1).max(12).default(3),
-}).refine(input => (!(input.analysisCompute || input.analysisTests) || input.analysis) && (input.analysis || input.analysisRounds === 3) && input.analysisTests === (input.analysisTestGrantId !== undefined) && input.projectTests === (input.testGrantId !== undefined) && input.projectSkills === (input.skillGrantId !== undefined));
+}).refine(input => (!(input.analysisCompute || input.analysisTests) || input.analysis) && (!input.analysisEdits || input.analysisTests) && (input.analysis || input.analysisRounds === 3) && input.analysisTests === (input.analysisTestGrantId !== undefined) && input.projectTests === (input.testGrantId !== undefined) && input.projectSkills === (input.skillGrantId !== undefined));
 const ResumeParams = ConversationParams.extend({ requestId: z.uuid() });
 const ResetParams = ConversationParams.extend({ requestId: z.uuid() });
 const AuthorizeParams = ConversationParams.extend({ workspaceId: z.uuid() });
@@ -138,6 +139,7 @@ export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: Dur
         (metadata.analysis ?? false) !== input.analysis ||
         (metadata.analysisCompute ?? false) !== input.analysisCompute ||
         (metadata.analysisRounds ?? 3) !== input.analysisRounds ||
+        (metadata.analysisEdits ?? false) !== input.analysisEdits ||
         (metadata.analysisTests ?? false) !== input.analysisTests || (metadata.analysisTestGrantId ?? null) !== (input.analysisTestGrantId ?? null) ||
         (metadata.projectTests ?? false) !== input.projectTests ||
         (metadata.testGrantId ?? null) !== (input.testGrantId ?? null) ||
@@ -192,6 +194,7 @@ export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: Dur
           ] : input.content, whenBusy: "reject",
           entry: { kind: "studio.chat-input", data: { providerId: input.providerId, modelId: input.modelId, thinkingLevel: input.thinkingLevel, sandbox: input.sandbox, analysis: input.analysis, analysisCompute: input.analysisCompute, analysisTests: input.analysisTests, analysisTestGrantId: input.analysisTestGrantId ?? null, projectTests: input.projectTests, testGrantId: input.testGrantId ?? null, projectSkills: input.projectSkills, skillGrantId: input.skillGrantId ?? null, toolRounds: input.toolRounds, workspaceGrantId: grant?.id ?? null,
             analysisRounds: input.analysisRounds,
+            analysisEdits: input.analysisEdits,
             ...(input.fileContext ? { fileGrantId: input.fileContext.grantId, filePaths: input.fileContext.files, fileSnapshots: files.map(({ path, sha256 }) => ({ path, sha256 })) } : {}) } },
         });
         await clearCompactionNotice(tx, conversation.id);

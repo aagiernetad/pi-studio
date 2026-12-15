@@ -62,6 +62,9 @@ function modelText(value: unknown): string | null {
       if (record.toolName === "update_plan" && ["PLAN_STALE", "PLAN_UNAVAILABLE", "PLAN_FAILED", "INVALID_PARAMS"].includes(raw)) {
         text.push(raw === "PLAN_STALE" ? "计划已变化，旧更新未覆盖当前步骤。" : "计划未更新，请检查任务步骤或稍后重试。"); continue;
       }
+      if (record.toolName === "workspace_propose_edit" && raw === "WORKSPACE_FILE_CHANGED") {
+        text.push("文件已变化，修改提案未写入，请重新读取后再试。"); continue;
+      }
       if (record.toolName === "agent_analyze") {
         const errors: Record<string, string> = { ANALYSIS_LIMIT: "本条消息已使用分析助手，可由主助手继续处理。", ANALYSIS_BUSY: "分析助手正在处理其他任务，请稍后再试。", ANALYSIS_FAILED: "分析助手调用未完成。", ANALYSIS_UNAVAILABLE: "分析助手当前不可用。",
           ANALYSIS_INPUT_TOO_LARGE: "分析任务与文件内容超过 16 KiB，请缩小范围或提供相关片段。", WORKSPACE_NOT_AUTHORIZED: "文件分析需要重新授权目录并重新发送消息。",
@@ -99,12 +102,15 @@ function modelText(value: unknown): string | null {
             const computation = execution ?? (value.computation && typeof value.computation === "object" ? value.computation as Record<string, unknown> : null);
             const testing = value.testing && typeof value.testing === "object" ? value.testing as Record<string, unknown> : null;
             const skills = value.skills && typeof value.skills === "object" ? value.skills as Record<string, unknown> : null;
+            const proposal = value.proposal && typeof value.proposal === "object" ? value.proposal as Record<string, unknown> : null;
             const turnLimit = typeof value.turnLimit === "number" && Number.isInteger(value.turnLimit) && value.turnLimit >= 1 && value.turnLimit <= 8 ? value.turnLimit : 3;
             const results = computation && Array.isArray(computation.results) ? computation.results.flatMap(result => result && typeof result.tool === "string" && typeof result.text === "string" ?
-              [`${result.tool === "snapshot_test" ? "快照测试" : result.tool} · ${result.isError ? "执行失败" : "已返回"}${typeof result.exitCode === "number" ? `（退出码 ${result.exitCode}）` : ""}\n${result.text}${result.truncated ? execution ? "\n（执行输出已截断）" : "\n（计算输出已截断）" : ""}`] : []) : [];
+              [`${result.tool === "snapshot_test" ? "快照测试" : result.tool === "snapshot_propose_edit" ? "生成修改建议" : result.tool} · ${result.isError ? "执行失败" : "已返回"}${typeof result.exitCode === "number" ? `（退出码 ${result.exitCode}）` : ""}\n${result.text}${result.truncated ? execution ? "\n（执行输出已截断）" : "\n（计算输出已截断）" : ""}`] : []) : [];
             text.push((value.status === "completed" ? value.answer || "分析助手未返回文本。" : "分析助手未完成。") + (value.truncated ? "\n（分析结果已截断）" : "") +
               (computation ? (execution ? "\n助手执行记录：\n" : "\n助手计算记录：\n") + (results.join("\n\n") || (execution ? "未返回执行结果。" : "未返回计算结果。")) + (computation.truncated ? execution ? "\n（仅展示部分执行记录）" : "\n（仅展示部分计算记录）" : "") : "") +
               ((value.failureReason ?? computation?.failureReason) === "turn_limit" ? `\n助手已达到 ${turnLimit} 轮模型请求上限，未自动继续。` : "") +
+              (proposal && typeof proposal.path === "string" && typeof proposal.baseSha256 === "string" && typeof proposal.oldText === "string" && typeof proposal.newText === "string" ?
+                `\n助手修改建议：\n${proposal.path} · ${proposal.baseSha256}\n替换前：\n${proposal.oldText}\n替换后：\n${proposal.newText}` : "") +
               (typeof usage?.inputTokens === "number" && typeof usage.outputTokens === "number" ? `\n输入 ${usage.inputTokens} · 输出 ${usage.outputTokens} token` : "") +
               (typeof usage?.costUsd === "number" && usage.costUsd > 0 ? ` · 参考费用 $${usage.costUsd.toFixed(6)}` : "") +
               (Array.isArray(value.files) ? "\n文件快照：\n" + value.files.flatMap(file => file && typeof file.path === "string" && typeof file.sha256 === "string" ? [file.path + " · " + file.sha256] : []).join("\n") : "") +

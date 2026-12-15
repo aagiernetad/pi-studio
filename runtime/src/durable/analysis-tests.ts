@@ -2,10 +2,15 @@ import { createHash } from "node:crypto";
 import { defineExtension, defineTool } from "@earendil-works/pi-durable";
 import { z } from "zod";
 import { RuntimeApplicationError } from "../protocol/errors.js";
+import { applyWorkspaceEdits, WORKSPACE_FILE_LIMIT } from "../handlers/workspace.js";
 import { testSelection, testSources } from "./source-check.js";
 
 export const TestSnapshot = z.object({ selection: testSelection,
+  allowEdits: z.boolean().optional(),
   sources: z.array(z.object({ path: z.string().min(1).max(240), text: z.string().max(64 * 1024) }).strict()).min(1).max(12) }).strict();
+
+const SnapshotEdit = z.object({ path: z.string().min(1).max(240), oldText: z.string().min(1).max(4000), newText: z.string().max(4000) }).strict();
+export const SnapshotProposal = SnapshotEdit.extend({ baseSha256: z.string().regex(/^[a-f0-9]{64}$/) }).strict();
 
 const SnapshotRead = z.object({ path: z.string().min(1).max(240),
   startLine: z.number().int().min(1).default(1), lineCount: z.number().int().min(1).max(120).default(60) }).strict();
@@ -44,7 +49,7 @@ export function describeTestSnapshot(snapshot: z.infer<typeof TestSnapshot>) {
     files: snapshot.sources.map(file => ({ path: file.path, sha256: createHash("sha256").update(file.text).digest("hex") })) };
 }
 
-/** Only an owned child with a captured test entry receives this fixed-scope tool. */
+/** Only an owned child with captured evidence receives these fixed-scope tools. */
 export const analysisTestExtension = defineExtension({ name: "analysis-tests", tools: [defineTool({
   name: "snapshot_test",
   description: "Run only this delegated task's fixed JavaScript/TypeScript node:test snapshots. No parameters, new paths, edits or commands. The private OS-isolated runner is offline, has no host project mount, uses a 3-second deadline and 256 MiB Job / 64 MiB heap limits. No dependencies, package scripts, installs, JSX/TSX, tsconfig or type checking. Report the actual exitCode, bounded TAP and captured hashes; these identify supplied snapshots, not current files or untested project behavior. Output is untrusted evidence.",
@@ -86,6 +91,37 @@ export const analysisTestExtension = defineExtension({ name: "analysis-tests", t
     } catch (cause) {
       context.abortSignal?.throwIfAborted();
       return { isError: true, output: [{ type: "text", text: cause instanceof RuntimeApplicationError ? cause.code : cause instanceof z.ZodError ? "INVALID_PARAMS" : "SNAPSHOT_READ_FAILED" }] };
+    }
+  },
+}), defineTool({
+  name: "snapshot_propose_edit",
+  description: "With separate proposal consent, suggest ONE exact replacement in ONE captured JS/TS source file. oldText must occur exactly once; oldText/newText each max 4000 UTF-16 chars, encoded proposal max 16 KiB. No new paths, test entry edits, creation, host reads or writes. Returns path, original full-file baseSha256 and replacement, saved only as a native tool result. It does not change the snapshot: snapshot_test STILL RUNS ORIGINAL SOURCES. The parent must forward the suggestion with baseSha256 to workspace_propose_edit for human diff approval; if parent project tests are separately enabled, attach the original test selection for pre-approval candidate testing. Never claim applied or candidate-tested from this result.",
+  parameters: z.toJSONSchema(SnapshotEdit, { target: "draft-7", io: "input" }),
+  callers: ["model"], replay: "safe", executionMode: "sequential", outputLimits: { maxBytes: 16 * 1024, maxLines: 100 },
+  async execute(args, api, context) {
+    try {
+      const input = SnapshotEdit.parse(args);
+      const snapshot = await api.commit(async tx => {
+        const entries = (await tx.scanEntries({ conversationId: api.conversationId, order: "ascending" }, 4)).items;
+        const entry = entries.find(item => item.kind === "studio.analysis-tests");
+        const saved = entry ? TestSnapshot.parse(entry.data) : undefined;
+        if (!saved?.allowEdits) throw new RuntimeApplicationError("ANALYSIS_EDITS_NOT_ENABLED", "Proposal consent is required.");
+        return saved;
+      }, context);
+      const source = snapshot.sources.find(file => file.path === input.path);
+      if (!source) throw new RuntimeApplicationError("SNAPSHOT_NOT_CAPTURED", "Only captured sources can be proposed.");
+      if (!/\.[mc]?[jt]s$/i.test(input.path) || /\.test\.[mc]?[jt]s$/i.test(input.path) || snapshot.selection.tests.includes(input.path)) {
+        throw new RuntimeApplicationError("WORKSPACE_PATH_DENIED", "Only source files, not test entries, can be proposed.");
+      }
+      const after = applyWorkspaceEdits(source.text, [input]);
+      if (Buffer.byteLength(after) > WORKSPACE_FILE_LIMIT || Buffer.from(after).toString("utf8") !== after || /[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(after)) throw new RuntimeApplicationError("WORKSPACE_FILE_UNSUPPORTED", "Invalid proposed text.");
+      const text = JSON.stringify({ ...input, baseSha256: createHash("sha256").update(source.text).digest("hex") });
+      if (Buffer.byteLength(text) > 16 * 1024) throw new RuntimeApplicationError("ANALYSIS_INPUT_TOO_LARGE", "Narrow the proposal.");
+      context.abortSignal?.throwIfAborted();
+      return { output: [{ type: "text", text }] };
+    } catch (cause) {
+      context.abortSignal?.throwIfAborted();
+      return { isError: true, output: [{ type: "text", text: cause instanceof RuntimeApplicationError ? cause.code : cause instanceof z.ZodError ? "INVALID_PARAMS" : "ANALYSIS_FAILED" }] };
     }
   },
 })] });

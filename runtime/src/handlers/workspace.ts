@@ -27,6 +27,23 @@ type Change = {
   decide: (approved: boolean) => void;
 };
 function fail(code: string): never { throw new RuntimeApplicationError(code, "Workspace operation could not be completed."); }
+/** Exact, simultaneous replacements over one immutable text version. */
+export function applyWorkspaceEdits(before: string, replacements: { oldText: string; newText: string }[]) {
+  const edits = replacements.map(edit => {
+    const start = before.indexOf(edit.oldText);
+    if (!edit.oldText || start < 0 || before.indexOf(edit.oldText, start + 1) >= 0) fail("WORKSPACE_EDIT_NOT_UNIQUE");
+    if (edit.oldText === edit.newText) fail("WORKSPACE_EDIT_UNCHANGED");
+    return { start, end: start + edit.oldText.length, text: edit.newText };
+  }).sort((a, b) => a.start - b.start);
+  for (let index = 1; index < edits.length; index++) if (edits[index]!.start < edits[index - 1]!.end) fail("WORKSPACE_EDIT_OVERLAP");
+  let after = before;
+  for (let index = edits.length - 1; index >= 0; index--) {
+    const edit = edits[index]!;
+    after = after.slice(0, edit.start) + edit.text + after.slice(edit.end);
+  }
+  if (after === before) fail("WORKSPACE_EDIT_UNCHANGED");
+  return after;
+}
 function parse<T>(schema: z.ZodType<T>, input: unknown): T {
   const result = schema.safeParse(input);
   if (!result.success) fail("INVALID_PARAMS");
@@ -196,7 +213,7 @@ export function createWorkspace() {
     }
     fail("WORKSPACE_FILE_EXISTS");
   }
-  async function propose(conversationId: number, input: { grantId: string; path: string; test?: Change["test"] } & ({ edits: { oldText: string; newText: string }[] } | { content: string }), signal: AbortSignal) {
+  async function propose(conversationId: number, input: { grantId: string; path: string; test?: Change["test"]; baseSha256?: string } & ({ edits: { oldText: string; newText: string }[] } | { content: string }), signal: AbortSignal) {
     const grant = authorized(conversationId, input.grantId, signal);
     if (input.path.split("/").some(part => part.startsWith("."))) fail("WORKSPACE_PATH_DENIED");
     const previous = changes.get(conversationId);
@@ -212,19 +229,8 @@ export function createWorkspace() {
     } else {
       const file = await readVerified({ workspaceId: grant.workspaceId, path: input.path }, signal);
       before = file.text;
-      const edits = input.edits.map(edit => {
-        const start = before.indexOf(edit.oldText);
-        if (!edit.oldText || start < 0 || before.indexOf(edit.oldText, start + 1) >= 0) fail("WORKSPACE_EDIT_NOT_UNIQUE");
-        if (edit.oldText === edit.newText) fail("WORKSPACE_EDIT_UNCHANGED");
-        return { start, end: start + edit.oldText.length, text: edit.newText };
-      }).sort((a, b) => a.start - b.start);
-      for (let index = 1; index < edits.length; index++) if (edits[index]!.start < edits[index - 1]!.end) fail("WORKSPACE_EDIT_OVERLAP");
-      after = before;
-      for (let index = edits.length - 1; index >= 0; index--) {
-        const edit = edits[index]!;
-        after = after.slice(0, edit.start) + edit.text + after.slice(edit.end);
-      }
-      if (after === before) fail("WORKSPACE_EDIT_UNCHANGED");
+      if (input.baseSha256 && createHash("sha256").update(before).digest("hex") !== input.baseSha256) fail("WORKSPACE_FILE_CHANGED");
+      after = applyWorkspaceEdits(before, input.edits);
       original = await resolve(workspace, input.path, signal);
       if (!unchanged(file.identity, original.info)) fail("WORKSPACE_FILE_CHANGED");
       if (original.info.nlink !== 1n) fail("WORKSPACE_PATH_DENIED");
