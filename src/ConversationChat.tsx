@@ -356,7 +356,7 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
         <label className="appearance-checkbox" title="执行授权目录中的 JavaScript / TypeScript 测试快照；隔离且离线，不检查类型、不读取 tsconfig，不挂载正式项目或安装依赖。">
           <input type="checkbox" checked={Boolean(testGrantId && testGrantId === status?.workspaceGrant?.id)} disabled={disabled || !status?.workspaceGrant || !status.projectTestsAvailable} onChange={event => setTestGrantId(event.target.checked ? status?.workspaceGrant?.id ?? null : null)} />隔离测试
         </label>
-        <label className="appearance-checkbox" title="允许发现并按需读取已授权目录下 .agents/skills/<名称>/SKILL.md；内容会发送给模型，不授予工具权限或执行脚本。">
+        <label className="appearance-checkbox" title="允许发现并按需读取已授权目录下 .agents/skills/<名称>/SKILL.md；内容会发送给模型，不授予工具权限或执行脚本。启用分析助手后可显式委派所选技能文档快照给独立助手。">
           <input type="checkbox" checked={Boolean(skillGrantId && skillGrantId === status?.workspaceGrant?.id)} disabled={disabled || !status?.workspaceGrant}
             onChange={event => setSkillGrantId(event.target.checked ? status?.workspaceGrant?.id ?? null : null)} />项目技能
         </label>
@@ -403,7 +403,7 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
       <p className="muted">分析助手使用当前模型，只接收显式任务文本及选定的文件快照；最多 4 个文件，附带文件时任务与文件内容合计限 16 KiB。它不继承历史或文件、计算、修改工具。已交付的快照会进入历史并用于恢复，撤销目录权限不会删除这些内容。每条用户消息最多一次，手动继续不会重置次数，全局最多同时两个；开启会增加模型调用，用量见对应分析结果。</p>
       <p className="muted">另行勾选“允许助手计算”后，独立助手可使用已有 Python / JavaScript 沙箱，最多三轮模型请求（含最终回答），不能继续委派、访问本机文件、写入或运行项目命令。每次计算沿用三秒及内存限制，与主助手共用执行名额；结果附上实际计算输出节选和错误状态，计算不等于项目测试通过。重新进入会话默认关闭此选项，未知发送重试保持原请求。</p>
       <p className="muted">“允许助手测试”绑定当前目录授权，默认关闭。主助手显式选择最多 12 个 JS / TS / JSON 文件和其中最多 3 个测试入口，单文件 64 KiB、合计 128 KiB；子助手只能运行交付时固定的快照，不能选择新文件或修改代码。文件正文仅保存在原生子会话供隔离执行，不自动全部注入模型；结果与诊断会进入对话。普通分析文件与测试快照分两种委派方式，代码片段可放入任务文本。授权撤销阻止新的快照交付，已交付副本在停止任务前仍可测试；结果针对捕获版本，不表示当前项目通过验证。子助手仍限三轮，不安装依赖或执行项目命令；更换授权或重进会话需重新勾选。</p>
-      <p className="muted">开启“项目技能”后，助手可发现 .agents/skills 下的技能名称，再按需读取 SKILL.md 及同一技能 references 下指定的非隐藏文本说明（md / txt / json / yaml / yml / csv，每份限 16 KiB）。名称限 64 个英文字母、数字、连字符或下划线，首字符为字母或数字。一次最多检查 20 个候选目录，达到上限会提示。不自动载入全部引用文件、安装依赖或执行脚本。载入内容进入对话并发送给模型，撤销权限不删除已有副本；重进会话或重新授权后需重新勾选。</p>
+      <p className="muted">开启“项目技能”后，助手可发现 .agents/skills 下的技能名称，再按需读取 SKILL.md 及同一技能 references 下指定的非隐藏文本说明（md / txt / json / yaml / yml / csv，每份限 16 KiB）。名称限 64 个英文字母、数字、连字符或下划线，首字符为字母或数字。一次最多检查 20 个候选目录，达到上限会提示。不自动载入全部引用文件、安装依赖或执行脚本。载入内容进入对话并发送给模型，撤销权限不删除已有副本；重进会话或重新授权后需重新勾选。同时开启“分析助手”后，可显式委派最多 8 份已选技能文档快照；子助手只能按需读取这些已交付内容，不能发现或读取其他技能，也不获得目录权限；正文保存在子会话，结果附捕获路径与哈希。</p>
       <p className="muted">生成期间退出后，未完成请求会在重启时恢复，可能再次调用模型；需要结束时请先停止生成。</p>
 </div></details>
       {status?.running && <div className="chat-live">

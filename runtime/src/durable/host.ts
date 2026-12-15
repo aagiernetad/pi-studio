@@ -22,6 +22,7 @@ import { createAnalysisExtension } from "./analysis.js";
 import { planExtension } from "./plan.js";
 import { createProjectSkills } from "./skills.js";
 import { analysisTestExtension } from "./analysis-tests.js";
+import { analysisSkillExtension } from "./analysis-skills.js";
 
 /**
  * Pi Durable 应用级宿主。
@@ -70,6 +71,7 @@ export class DurableHost {
     registry.install(workspaceTools);
     registry.install(analysisTools);
     registry.install(analysisTestExtension);
+    registry.install(analysisSkillExtension);
     registry.install(projectSkills);
     registry.install(planExtension);
 

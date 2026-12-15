@@ -867,6 +867,50 @@ test("助手测试独立授权且绑定目录，未知发送重试保留原范�
   await delegated.check(); await analysis.uncheck(); await analysis.check(); assert.equal(await delegated.isChecked(), false);
 }, true));
 
+test("项目技能可与分析助手配合委派文档快照并按纯文本显示", async () => fixture(async page => {
+  const chat = page.locator('.chat-panel');
+  const skills = chat.getByRole('checkbox', { name: '项目技能', exact: true });
+  const analysis = chat.getByRole('checkbox', { name: '分析助手', exact: true });
+  await page.getByRole('button', { name: '会话目录权限', exact: true }).click();
+  const directory = page.getByRole('dialog', { name: '会话目录权限', exact: true });
+  await directory.getByRole('button', { name: '选择目录', exact: true }).click();
+  await directory.getByRole('button', { name: '授权只读访问', exact: true }).click();
+  await directory.getByRole('button', { name: '关闭目录权限', exact: true }).click();
+  await skills.check(); await analysis.check();
+  await page.getByLabel('消息内容').fill('按选定的技能文档分析问题');
+  await page.evaluate(() => { window.fixture.failSubmitOnce = true; });
+  await page.getByRole('button', { name: '发送消息', exact: true }).click();
+  await page.getByRole('button', { name: '重试同一请求', exact: true }).click();
+  await page.waitForFunction(() => window.fixture.submitArgs.length === 2);
+  const sent = await page.evaluate(() => window.fixture.submitArgs);
+  assert.deepEqual(sent[0], sent[1]); assert.equal(sent[0].analysis, true); assert.equal(sent[0].projectSkills, true); assert.equal(sent[0].skillGrantId, 'grant-1');
+  await page.evaluate(() => {
+    window.fixture.entries[1] = [
+      { id: 1, kind: 'pi.assistant', data: null, model: [{ role: 'assistant', content: [{ type: 'toolCall', name: 'agent_analyze', arguments: { task: '按技能审查 <script>内容</script>', skill: { documents: [{ name: 'review' }, { name: 'review', path: 'references/rules/边界.md' }] } } }], stopReason: 'toolUse' }] },
+      { id: 2, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'agent_analyze', content: [{ type: 'text', text: JSON.stringify({ status: 'completed', answer: '<img src=x>技能审查结果', truncated: false, skills: { documents: [{ name: 'review', path: 'SKILL.md', sha256: 'a'.repeat(64) }, { name: 'review', path: 'references/rules/边界.md', sha256: 'b'.repeat(64) }] }, usage: null }) }] }] },
+      { id: 3, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'agent_analyze', isError: true, content: [{ type: 'text', text: 'SKILLS_NOT_ENABLED' }] }] },
+      { id: 4, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'agent_analyze', isError: true, content: [{ type: 'text', text: 'SKILL_TOO_LARGE' }] }] },
+    ];
+  });
+  await page.getByRole('button', { name: '刷新历史', exact: true }).click();
+  const transcript = page.locator('.transcript-list');
+  await transcript.getByText('本条消息未启用项目技能，请勾选后重新发送。', { exact: true }).waitFor();
+  await transcript.getByText('技能文档超过 16 KiB，请缩小范围后重新委派。', { exact: true }).waitFor();
+  assert.match(await transcript.innerText(), /技能快照（捕获版本）：/);
+  assert.match(await transcript.innerText(), /\.agents\/skills\/review\/SKILL\.md · a{64}/);
+  assert.match(await transcript.innerText(), /\.agents\/skills\/review\/references\/rules\/边界\.md · b{64}/);
+  assert.match(await transcript.innerText(), /<img src=x>技能审查结果/);
+  assert.equal(await transcript.locator('img, script').count(), 0);
+  await transcript.getByText('委派技能', { exact: true }).click();
+  assert.match(await transcript.locator('.chat-notes pre').innerText(), /技能快照：\n\.agents\/skills\/review\/SKILL\.md\n\.agents\/skills\/review\/references\/rules\/边界\.md/);
+  for (const theme of ['dark', 'light']) {
+    await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, theme);
+    await page.setViewportSize({ width: 390, height: 844 });
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  }
+  await page.setViewportSize({ width: 1280, height: 900 });
+}, true));
+
 test("项目技能默认关闭并绑定目录，未知提交保留原授权，结果和错误按纯文本显示", async () => fixture(async page => {
   const skills = page.getByRole('checkbox', { name: '项目技能', exact: true });
   assert.equal(await skills.isChecked(), false); assert.equal(await skills.isDisabled(), true);

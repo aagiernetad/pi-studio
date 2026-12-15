@@ -6,10 +6,26 @@ import { RuntimeApplicationError } from "../protocol/errors.js";
 
 const Root = ".agents/skills";
 const Name = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/);
-const List = z.object({ grantId: z.uuid() }).strict();
-const Read = List.extend({ name: Name, path: z.string().min(1).max(240).refine(path => path === "SKILL.md" ||
+const SkillPath = z.string().min(1).max(240).refine(path => path === "SKILL.md" ||
   path.startsWith("references/") && /\.(md|txt|json|yaml|yml|csv)$/i.test(path) && !/[\\:<>"|?*\x00-\x1f\x7f]/.test(path) &&
-  path.split("/").every(part => part.length > 0 && !part.startsWith(".") && !/[. ]$/.test(part))).optional() });
+  path.split("/").every(part => part.length > 0 && !part.startsWith(".") && !/[. ]$/.test(part)));
+export const skillDocumentSelection = z.object({ name: Name, path: SkillPath.optional() }).strict();
+const List = z.object({ grantId: z.uuid() }).strict();
+const Read = z.object({ grantId: z.uuid(), name: Name, path: SkillPath.optional() }).strict();
+
+/** Read one selected skill document and re-check its content and grant before returning it. */
+export async function readSkillDocument(workspace: ReturnType<typeof createWorkspace>, conversationId: number, grantId: string,
+  document: z.infer<typeof skillDocumentSelection>, signal: AbortSignal) {
+  const relative = document.path ?? "SKILL.md";
+  const path = `${Root}/${document.name}/${relative}`;
+  const grant = workspace.authorized(conversationId, grantId, signal);
+  const file = await workspace.read({ workspaceId: grant.workspaceId, path }, signal);
+  if (file.bytes > 16 * 1024) throw new RuntimeApplicationError("SKILL_TOO_LARGE", "Skill text exceeds 16 KiB.");
+  workspace.authorized(conversationId, grantId, signal);
+  const after = await workspace.read({ workspaceId: grant.workspaceId, path }, signal);
+  if (after.text !== file.text) throw new RuntimeApplicationError("WORKSPACE_FILE_CHANGED", "Skill changed during loading.");
+  return { name: document.name, path: relative, fullPath: path, sha256: createHash("sha256").update(file.text).digest("hex"), text: file.text };
+}
 
 export function createProjectSkills(workspace: ReturnType<typeof createWorkspace>) {
   function tool(name: "skill_list" | "skill_read") {
@@ -37,13 +53,8 @@ export function createProjectSkills(workspace: ReturnType<typeof createWorkspace
           const grant = workspace.authorized(api.conversationId, input.grantId, signal);
           let result;
           if (selected) {
-            const path = `${Root}/${selected.name}/${selected.path ?? "SKILL.md"}`;
-            const file = await workspace.read({ workspaceId: grant.workspaceId, path }, signal);
-            if (file.bytes > 16 * 1024) throw new RuntimeApplicationError("SKILL_TOO_LARGE", "Skill text exceeds 16 KiB.");
-            workspace.authorized(api.conversationId, input.grantId, signal);
-            const after = await workspace.read({ workspaceId: grant.workspaceId, path }, signal);
-            if (after.text !== file.text) throw new RuntimeApplicationError("WORKSPACE_FILE_CHANGED", "Skill changed during loading.");
-            result = { name: selected.name, path, sha256: createHash("sha256").update(file.text).digest("hex"), text: file.text };
+            const document = await readSkillDocument(workspace, api.conversationId, selected.grantId, selected, signal);
+            result = { name: document.name, path: document.fullPath, sha256: document.sha256, text: document.text };
           } else {
             const items: { name: string; path: string }[] = [];
             let listing;
