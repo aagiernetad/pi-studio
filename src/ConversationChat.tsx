@@ -33,7 +33,7 @@ type Status = {
   thinkingTruncated?: boolean;
 };
 export type FileContext = { grantId: string; files: string[] };
-type Input = { conversationId: number; requestId: string; providerId: string; modelId: string; content: string; thinkingLevel?: ThinkingLevel; sandbox?: boolean; analysis?: boolean; analysisCompute?: boolean; analysisTests?: boolean; analysisTestGrantId?: string; projectTests?: boolean; testGrantId?: string; projectSkills?: boolean; skillGrantId?: string; toolRounds?: number; fileContext?: FileContext };
+type Input = { conversationId: number; requestId: string; providerId: string; modelId: string; content: string; thinkingLevel?: ThinkingLevel; sandbox?: boolean; analysis?: boolean; analysisCompute?: boolean; analysisRounds?: number; analysisTests?: boolean; analysisTestGrantId?: string; projectTests?: boolean; testGrantId?: string; projectSkills?: boolean; skillGrantId?: string; toolRounds?: number; fileContext?: FileContext };
 type CompactInput = { conversationId: number; requestId: string };
 export type ConversationDraft = { content: string; input: Input | null; compact?: CompactInput | null; fileContext?: FileContext | null };
 export type DraftUpdate =
@@ -83,6 +83,7 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
   const [sandbox, setSandbox] = useState(draft?.input?.sandbox ?? false);
   const [analysis, setAnalysis] = useState(draft?.input?.analysis ?? false);
   const [analysisCompute, setAnalysisCompute] = useState(draft?.input?.analysisCompute ?? false);
+  const [analysisRounds, setAnalysisRounds] = useState(draft?.input?.analysisRounds ?? 3);
   const [analysisTestGrantId, setAnalysisTestGrantId] = useState<string | null>(draft?.input?.analysisTestGrantId ?? null);
   const [testGrantId, setTestGrantId] = useState<string | null>(draft?.input?.testGrantId ?? null);
   const [skillGrantId, setSkillGrantId] = useState<string | null>(draft?.input?.skillGrantId ?? null);
@@ -189,6 +190,7 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
       ...(thinkingLevel !== "off" ? { thinkingLevel } : {}), ...(sandbox ? { sandbox: true } : {}),
       ...(analysis ? { analysis: true } : {}),
       ...(analysis && analysisCompute ? { analysisCompute: true } : {}),
+      ...(analysis && analysisRounds !== 3 ? { analysisRounds } : {}),
       ...(analysis && analysisTestGrantId && analysisTestGrantId === status.workspaceGrant?.id ? { analysisTests: true, analysisTestGrantId } : {}),
       ...(fileContext ? { fileContext } : {}),
       ...(testGrantId && testGrantId === status.workspaceGrant?.id ? { projectTests: true, testGrantId } : {}),
@@ -346,7 +348,7 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
         <label className="appearance-checkbox" title="允许向同一模型的独立助手委派分析，可附上明确选择的已授权文件快照；会额外调用模型。">
           <input type="checkbox" checked={analysis} disabled={disabled} onChange={event => { setAnalysis(event.target.checked); if (!event.target.checked) { setAnalysisCompute(false); setAnalysisTestGrantId(null); } }} />分析助手
         </label>
-        {analysis && <label className="appearance-checkbox" title="允许独立助手使用隔离 Python / JavaScript，最多三轮模型请求；不开放文件、终端或网络。">
+        {analysis && <label className="appearance-checkbox" title="允许独立助手使用隔离 Python / JavaScript，轮次由“助手轮次”限制；不开放文件、终端或网络。">
           <input type="checkbox" checked={analysisCompute} disabled={disabled} onChange={event => setAnalysisCompute(event.target.checked)} />允许助手计算
         </label>}
         {analysis && <label className="appearance-checkbox" title="允许独立助手运行明确选定的 JS / TS 测试快照；需当前目录授权及 Windows 隔离，不授予项目目录或命令权限。">
@@ -364,6 +366,10 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
           fileContext={fileContext} onFiles={selectFiles}
           disabled={disabled} locked={action !== null} onBusy={busy => { working.current = busy; setAction(busy ? "workspace" : null); }}
           onChange={next => { directoryVersion.current++; setStatus(previous => previous ? { ...previous, ...next } : previous); }} />
+        {analysis && <label className="tool-rounds" title="具备工具的独立助手每次委派允许的模型轮次，包含最终回答；增加上限可能增加模型费用，到达上限后不自动继续，纯文本分析仍为一轮。">助手轮次
+          <select aria-label="助手轮次" value={analysisRounds} disabled={disabled} onChange={event => setAnalysisRounds(Number(event.target.value))}>
+            {Array.from({ length: 8 }, (_, index) => <option key={index + 1} value={index + 1}>{index + 1}</option>)}
+          </select></label>}
         {(sandbox || analysis || status?.workspaceGrant) && <label className="tool-rounds" title="每次发送允许的工具轮次上限；同一轮可含多个调用。增加上限可能增加模型费用，到达上限后可手动继续。">工具轮次
           <select aria-label="工具轮次" value={toolRounds} disabled={disabled} onChange={event => setToolRounds(Number(event.target.value))}>
             {Array.from({ length: 12 }, (_, index) => <option key={index + 1} value={index + 1}>{index + 1}</option>)}
@@ -401,8 +407,8 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
       <p className="muted">工具轮次默认 3 轮，可调整为 1～12 轮；同一轮可包含多个调用，到达上限后暂停，可点击“继续上次生成”沿用上次轮次上限继续。提高上限或继续生成可能增加模型费用。通过“目录”单独授权文件访问，修改和新建仍需逐次批准。撤销只阻止后续读取，已进入对话的文件内容仍会随上下文发送。</p>
       <p className="muted">在目录中点击“引用文件”，最多选择 4 个文件，内容合计不超过 16 KiB。发送时读取快照，正文与 SHA-256 随消息保存并发送给所选模型；文件之后的修改或权限撤销不会删除已有快照。草稿只保留路径，尚未发送时不会读取文件正文。</p>
       <p className="muted">分析助手使用当前模型，只接收显式任务文本及选定的文件快照；最多 4 个文件，附带文件时任务与文件内容合计限 16 KiB。它不继承历史或文件、计算、修改工具。已交付的快照会进入历史并用于恢复，撤销目录权限不会删除这些内容。每条用户消息最多一次，手动继续不会重置次数，全局最多同时两个；开启会增加模型调用，用量见对应分析结果。</p>
-      <p className="muted">另行勾选“允许助手计算”后，独立助手可使用已有 Python / JavaScript 沙箱，最多三轮模型请求（含最终回答），不能继续委派、访问本机文件、写入或运行项目命令。每次计算沿用三秒及内存限制，与主助手共用执行名额；结果附上实际计算输出节选和错误状态，计算不等于项目测试通过。重新进入会话默认关闭此选项，未知发送重试保持原请求。</p>
-      <p className="muted">“允许助手测试”绑定当前目录授权，默认关闭。主助手显式选择最多 12 个 JS / TS / JSON 文件和其中最多 3 个测试入口，单文件 64 KiB、合计 128 KiB；子助手只能运行交付时固定的快照，不能选择新文件或修改代码。文件正文仅保存在原生子会话供隔离执行，不自动全部注入模型；结果与诊断会进入对话。普通分析文件与测试快照分两种委派方式，代码片段可放入任务文本。授权撤销阻止新的快照交付，已交付副本在停止任务前仍可测试；结果针对捕获版本，不表示当前项目通过验证。子助手仍限三轮，不安装依赖或执行项目命令；更换授权或重进会话需重新勾选。</p>
+      <p className="muted">另行勾选“允许助手计算”后，独立助手可使用已有 Python / JavaScript 沙箱，默认三轮，可用“助手轮次”调整为 1～8 轮（含最终回答），不能继续委派、访问本机文件、写入或运行项目命令。每次计算沿用三秒及内存限制，与主助手共用执行名额；结果附上实际计算输出节选和错误状态，计算不等于项目测试通过。重新进入会话默认关闭此选项，未知发送重试保持原请求。</p>
+      <p className="muted">“允许助手测试”绑定当前目录授权，默认关闭。主助手显式选择最多 12 个 JS / TS / JSON 文件和其中最多 3 个测试入口，单文件 64 KiB、合计 128 KiB；子助手只能运行交付时固定的快照，不能选择新文件或修改代码。文件正文仅保存在原生子会话供隔离执行，不自动全部注入模型；结果与诊断会进入对话。普通分析文件与测试快照分两种委派方式，代码片段可放入任务文本。授权撤销阻止新的快照交付，已交付副本在停止任务前仍可测试；结果针对捕获版本，不表示当前项目通过验证。子助手默认三轮，可用“助手轮次”调整为 1～8 轮，不安装依赖或执行项目命令；更换授权或重进会话需重新勾选。</p>
       <p className="muted">开启“项目技能”后，助手可发现 .agents/skills 下的技能名称，再按需读取 SKILL.md 及同一技能 references 下指定的非隐藏文本说明（md / txt / json / yaml / yml / csv，每份限 16 KiB）。名称限 64 个英文字母、数字、连字符或下划线，首字符为字母或数字。一次最多检查 20 个候选目录，达到上限会提示。不自动载入全部引用文件、安装依赖或执行脚本。载入内容进入对话并发送给模型，撤销权限不删除已有副本；重进会话或重新授权后需重新勾选。同时开启“分析助手”后，可显式委派最多 8 份已选技能文档快照，并可与文件快照或测试快照一起委派；子助手只能按需读取这些已交付内容，不能发现或读取其他技能，也不获得目录权限；正文保存在子会话，结果附捕获路径与哈希。</p>
       <p className="muted">生成期间退出后，未完成请求会在重启时恢复，可能再次调用模型；需要结束时请先停止生成。</p>
 </div></details>

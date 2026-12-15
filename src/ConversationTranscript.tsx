@@ -99,11 +99,12 @@ function modelText(value: unknown): string | null {
             const computation = execution ?? (value.computation && typeof value.computation === "object" ? value.computation as Record<string, unknown> : null);
             const testing = value.testing && typeof value.testing === "object" ? value.testing as Record<string, unknown> : null;
             const skills = value.skills && typeof value.skills === "object" ? value.skills as Record<string, unknown> : null;
+            const turnLimit = typeof value.turnLimit === "number" && Number.isInteger(value.turnLimit) && value.turnLimit >= 1 && value.turnLimit <= 8 ? value.turnLimit : 3;
             const results = computation && Array.isArray(computation.results) ? computation.results.flatMap(result => result && typeof result.tool === "string" && typeof result.text === "string" ?
               [`${result.tool === "snapshot_test" ? "快照测试" : result.tool} · ${result.isError ? "执行失败" : "已返回"}${typeof result.exitCode === "number" ? `（退出码 ${result.exitCode}）` : ""}\n${result.text}${result.truncated ? execution ? "\n（执行输出已截断）" : "\n（计算输出已截断）" : ""}`] : []) : [];
             text.push((value.status === "completed" ? value.answer || "分析助手未返回文本。" : "分析助手未完成。") + (value.truncated ? "\n（分析结果已截断）" : "") +
-              (computation ? (execution ? "\n助手执行记录：\n" : "\n助手计算记录：\n") + (results.join("\n\n") || (execution ? "未返回执行结果。" : "未返回计算结果。")) + (computation.truncated ? execution ? "\n（仅展示部分执行记录）" : "\n（仅展示部分计算记录）" : "") +
-                (computation.failureReason === "turn_limit" ? "\n助手已达到三轮模型请求上限，未自动继续。" : "") : "") +
+              (computation ? (execution ? "\n助手执行记录：\n" : "\n助手计算记录：\n") + (results.join("\n\n") || (execution ? "未返回执行结果。" : "未返回计算结果。")) + (computation.truncated ? execution ? "\n（仅展示部分执行记录）" : "\n（仅展示部分计算记录）" : "") : "") +
+              ((value.failureReason ?? computation?.failureReason) === "turn_limit" ? `\n助手已达到 ${turnLimit} 轮模型请求上限，未自动继续。` : "") +
               (typeof usage?.inputTokens === "number" && typeof usage.outputTokens === "number" ? `\n输入 ${usage.inputTokens} · 输出 ${usage.outputTokens} token` : "") +
               (typeof usage?.costUsd === "number" && usage.costUsd > 0 ? ` · 参考费用 $${usage.costUsd.toFixed(6)}` : "") +
               (Array.isArray(value.files) ? "\n文件快照：\n" + value.files.flatMap(file => file && typeof file.path === "string" && typeof file.sha256 === "string" ? [file.path + " · " + file.sha256] : []).join("\n") : "") +

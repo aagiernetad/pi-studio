@@ -1144,7 +1144,7 @@ test("delegated tests and skills combine only with explicit consent and fixed sn
     assert.equal((await f.children()).length, 0);
     return (f.calls.at(-1)?.messages as { role: string; content: string }[]).filter(message => message.role === "tool").at(-1)!.content;
   }
-  const full = { ...f.input("按技能运行固定测试"), analysis: true, projectSkills: true, skillGrantId: grantId, analysisTests: true, analysisTestGrantId: grantId };
+  const full = { ...f.input("按技能运行固定测试"), analysis: true, analysisRounds: 4, projectSkills: true, skillGrantId: grantId, analysisTests: true, analysisTestGrantId: grantId };
   if (!canCheckSource()) {
     f.setTool("agent_analyze", { task: "按技能运行固定测试。", grantId, files: ["README.md"], test, skill });
     const invalid = await f.request("conversation.chat.submit", { ...f.input("按技能运行固定测试"), analysis: true, projectSkills: true, skillGrantId: grantId }); assert.ok(invalid.success); await f.settled(invalid.result.submissionId);
@@ -1160,19 +1160,20 @@ test("delegated tests and skills combine only with explicit consent and fixed sn
   const baseline = f.calls.length;
   f.setMode("slow");
   f.setTools([{ name: "agent_analyze", args: { task: "按技能说明运行固定测试并总结。", grantId, test, skill } },
-    { name: "snapshot_skill", args: { name: "review" } }, { name: "snapshot_test", args: {} }]);
+    { name: "snapshot_skill", args: { name: "review" } }, { name: "snapshot_read", args: { path: "combo.test.mjs" } }, { name: "snapshot_test", args: {} }]);
   const submitted = await f.request("conversation.chat.submit", full); assert.ok(submitted.success);
   const deadline = Date.now() + 5000;
-  while (f.calls.length < baseline + 4) { assert.ok(Date.now() < deadline); await new Promise(resolve => setTimeout(resolve, 10)); }
+  while (f.calls.length < baseline + 5) { assert.ok(Date.now() < deadline); await new Promise(resolve => setTimeout(resolve, 10)); }
   const [child] = await f.children(); assert.ok(child);
   const agent = await f.host.harness.snapshot(AgentDoc, child.id, BACKGROUND_CONTEXT);
-  assert.deepEqual(agent?.tools, ["snapshot_test", "snapshot_read", "snapshot_skill"]); assert.deepEqual(agent?.extensions, ["analysis-tests", "analysis-skills"]); assert.equal(agent?.maxTurns, 3);
+  assert.deepEqual(agent?.tools, ["snapshot_test", "snapshot_read", "snapshot_skill"]); assert.deepEqual(agent?.extensions, ["analysis-tests", "analysis-skills"]); assert.equal(agent?.maxTurns, 4);
   assert.equal(JSON.stringify(f.calls[baseline]?.tools).includes('"snapshot_test"'), false);
   const first = JSON.stringify(f.calls[baseline + 1]?.messages);
   assert.equal(first.includes("test-skill-body-marker"), false, "skill bodies are loaded only on demand");
   assert.equal(first.includes("combo-test-private-marker"), false, "test bodies stay in the isolated runner snapshot");
   assert.match(JSON.stringify(f.calls[baseline + 2]?.messages), /test-skill-body-marker/);
-  assert.match(JSON.stringify(f.calls[baseline + 3]?.messages), /snapshot_test/);
+  assert.match(JSON.stringify(f.calls[baseline + 3]?.messages), /combo-test-private-marker/);
+  assert.match(JSON.stringify(f.calls[baseline + 4]?.messages), /snapshot_test/);
   assert.equal(JSON.stringify(f.calls).includes(root), false);
   await f.request("conversation.workspace.revoke", { conversationId: f.conversation.id, grantId });
   await writeFile(join(folder, "SKILL.md"), "combo-changed-skill-marker");
@@ -1183,16 +1184,55 @@ test("delegated tests and skills combine only with explicit consent and fixed sn
   assert.equal(entries.items.filter(entry => entry.kind === "studio.analysis-tests").length, 1);
   assert.equal(entries.items.filter(entry => entry.kind === "studio.analysis-skills").length, 1);
   assert.equal(entries.items.filter(entry => entry.kind === "studio.analysis-sources").length, 0);
-  assert.equal(entries.items.filter(entry => entry.kind === "pi.tool-result").length, 2, "saved skill and test results are not re-executed");
+  assert.equal(entries.items.filter(entry => entry.kind === "pi.tool-result").length, 3, "saved skill, read and test results are not re-executed");
+  assert.equal((await f.host.harness.snapshot(AgentDoc, child.id, BACKGROUND_CONTEXT))?.maxTurns, 4, "recovery preserves the child's original budget");
   const messages = f.calls.at(-1)?.messages as { role: string; content: string }[];
   const report = JSON.parse(messages.filter(message => message.role === "tool").at(-1)!.content) as { status: string; execution: { results: { tool: string; exitCode?: number; isError: boolean }[] }; testing: { files: { path: string; sha256: string }[]; tests: string[] }; skills: { documents: unknown[] } };
   assert.equal(report.status, "completed");
+  assert.equal((report as { turnLimit?: number }).turnLimit, 4);
   assert.equal(report.execution.results.length, 1); assert.equal(report.execution.results[0]?.tool, "snapshot_test"); assert.equal(report.execution.results[0]?.exitCode, 0); assert.equal(report.execution.results[0]?.isError, false);
   assert.deepEqual(report.testing, { tests: ["combo.test.mjs"], format: "module", files: [{ path: "combo.test.mjs", sha256: createHash("sha256").update(testText).digest("hex") }] });
   assert.deepEqual(report.skills, { documents: [{ name: "review", path: "SKILL.md", sha256: createHash("sha256").update(skillText).digest("hex") }] });
   for (const changed of ["combo-changed-skill-marker", "combo-changed-test-marker"]) assert.equal(JSON.stringify(f.calls).includes(changed), false);
   const duplicate = await f.request("conversation.chat.submit", full); assert.ok(duplicate.success && duplicate.result.submissionId === submitted.result.submissionId);
   const conflict = await f.request("conversation.chat.submit", { ...full, analysisTests: false, analysisTestGrantId: undefined }); assert.ok(!conflict.success && conflict.error.code === "REQUEST_ID_CONFLICT");
+  const roundsConflict = await f.request("conversation.chat.submit", { ...full, analysisRounds: 5 }); assert.ok(!roundsConflict.success && roundsConflict.error.code === "REQUEST_ID_CONFLICT");
+});
+
+test("assistant rounds bound native execution without auto continuation and keep text-only workers at one turn", { timeout: 20_000 }, async context => {
+  const f = await fixture(context);
+  for (const analysisRounds of [0, 9, 1.5, "4", null]) {
+    const invalid = await f.request("conversation.chat.submit", { ...f.input(), analysis: true, analysisRounds });
+    assert.ok(!invalid.success && invalid.error.code === "INVALID_PARAMS");
+  }
+  const disabled = await f.request("conversation.chat.submit", { ...f.input(), analysisRounds: 4 });
+  assert.ok(!disabled.success && disabled.error.code === "INVALID_PARAMS"); assert.equal(f.calls.length, 0);
+  const root = join(f.directory, "worker-rounds");
+  const folder = join(root, ".agents", "skills", "review"); await mkdir(folder, { recursive: true });
+  await writeFile(join(folder, "SKILL.md"), "Review only the provided evidence; no extra tools.");
+  const opened = await f.request("workspace.open", { path: root }); assert.ok(opened.success);
+  const allowed = await f.request("conversation.workspace.authorize", { conversationId: f.conversation.id, workspaceId: (opened.result.workspace as { id: string }).id }); assert.ok(allowed.success);
+  const grantId = (allowed.result.grant as { id: string }).id;
+  f.setTools([{ name: "agent_analyze", args: { task: "读取已捕获技能。", grantId, skill: { documents: [{ name: "review" }] } } },
+    { name: "snapshot_skill", args: { name: "review" }, repeat: true }]);
+  const input = { ...f.input(), analysis: true, analysisRounds: 2, projectSkills: true, skillGrantId: grantId, toolRounds: 8 };
+  const submitted = await f.request("conversation.chat.submit", input); assert.ok(submitted.success); await f.settled(submitted.result.submissionId);
+  const [child] = await f.children(); assert.ok(child);
+  assert.equal((await f.host.harness.snapshot(AgentDoc, child.id, BACKGROUND_CONTEXT))?.maxTurns, 2);
+  const native = await f.host.conversation(child.id); assert.ok(native);
+  const entries = await native.entries({}, 20, undefined, BACKGROUND_CONTEXT);
+  assert.equal(entries.items.filter(entry => entry.kind === "pi.tool-result").length, 2, "the independent budget is not the parent's eight turns");
+  const report = JSON.parse((f.calls.at(-1)?.messages as { role: string; content: string }[]).filter(message => message.role === "tool").at(-1)!.content);
+  assert.equal(report.status, "incomplete"); assert.equal(report.failureReason, "turn_limit"); assert.equal(report.turnLimit, 2);
+  const count = f.calls.length;
+  await f.reopen(); const duplicate = await f.request("conversation.chat.submit", input);
+  assert.ok(duplicate.success && duplicate.result.submissionId === submitted.result.submissionId); assert.equal(f.calls.length, count);
+  assert.equal((await f.host.harness.snapshot(AgentDoc, child.id, BACKGROUND_CONTEXT))?.maxTurns, 2);
+  f.setTool("agent_analyze", { task: "只有文本的简短分析。" });
+  const textOnly = await f.request("conversation.chat.submit", { ...f.input(), analysis: true, analysisRounds: 8 }); assert.ok(textOnly.success);
+  assert.equal((await f.settled(textOnly.result.submissionId)).status, "done");
+  const plain = (await f.children()).find(item => item.id !== child.id); assert.ok(plain);
+  assert.equal((await f.host.harness.snapshot(AgentDoc, plain.id, BACKGROUND_CONTEXT))?.maxTurns, 1);
 });
 
 test("delegated test snapshot reader exposes only captured source ranges", { timeout: 30_000 }, async context => {

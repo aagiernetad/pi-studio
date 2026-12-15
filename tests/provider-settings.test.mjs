@@ -682,7 +682,10 @@ test("分析助手默认关闭，未知提交保留开关，独立结果与用�
   const chat = page.locator('.chat-panel');
   const checkbox = chat.getByRole('checkbox', { name: '分析助手', exact: true });
   assert.equal(await checkbox.isChecked(), false);
+  assert.equal(await chat.getByLabel('助手轮次', { exact: true }).count(), 0);
   await checkbox.check();
+  const rounds = chat.getByLabel('助手轮次', { exact: true });
+  assert.equal(await rounds.inputValue(), '3'); await rounds.selectOption('5');
   const compute = chat.getByRole('checkbox', { name: '允许助手计算', exact: true });
   assert.equal(await compute.isChecked(), false); await compute.check();
   await chat.getByRole('combobox', { name: '工具轮次', exact: true }).selectOption('6');
@@ -692,14 +695,16 @@ test("分析助手默认关闭，未知提交保留开关，独立结果与用�
   await chat.getByRole('button', { name: '重试同一请求', exact: true }).waitFor();
   assert.equal(await checkbox.isDisabled(), true);
   assert.equal(await compute.isDisabled(), true);
+  assert.equal(await rounds.isDisabled(), true);
   await page.getByRole('button', { name: /会话乙/ }).click();
   assert.equal(await checkbox.isChecked(), false);
   await page.getByRole('button', { name: /会话甲/ }).click();
   assert.equal(await checkbox.isChecked(), true);
   assert.equal(await compute.isChecked(), true);
+  assert.equal(await rounds.inputValue(), '5');
   await chat.getByRole('button', { name: '重试同一请求', exact: true }).click();
   const inputs = await page.evaluate(() => window.fixture.submitArgs);
-  assert.deepEqual(inputs[0], inputs[1]); assert.equal(inputs[0].analysis, true); assert.equal(inputs[0].analysisCompute, true); assert.equal(inputs[0].toolRounds, 6);
+  assert.deepEqual(inputs[0], inputs[1]); assert.equal(inputs[0].analysis, true); assert.equal(inputs[0].analysisCompute, true); assert.equal(inputs[0].toolRounds, 6); assert.equal(inputs[0].analysisRounds, 5);
   await page.evaluate(() => {
     window.fixture.entries[1] = [
       { id: 2, kind: 'pi.assistant', data: null, model: [{ role: 'assistant', content: [{ type: 'toolCall', name: 'agent_analyze', arguments: { task: '检查 <script>方案</script>', files: ['src/add.ts', 'README.md'] } }], stopReason: 'toolUse' }] },
@@ -710,6 +715,7 @@ test("分析助手默认关闭，未知提交保留开关，独立结果与用�
       { id: 7, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'agent_analyze', content: [{ type: 'text', text: 'WORKSPACE_NOT_AUTHORIZED' }], isError: true }] },
       { id: 8, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'agent_analyze', content: [{ type: 'text', text: JSON.stringify({ status: 'incomplete', answer: '', computation: { results: [{ tool: 'python', isError: false, text: '42\n', truncated: false }, { tool: 'codemode', isError: true, text: '<img src=x>执行错误', truncated: true }], truncated: true, failureReason: 'turn_limit' }, usage: null }) }], isError: true }] },
     ];
+    window.fixture.entries[1].push({ id: 9, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'agent_analyze', content: [{ type: 'text', text: JSON.stringify({ status: 'incomplete', answer: '', turnLimit: 5, failureReason: 'turn_limit', usage: null }) }], isError: true }] });
     Object.assign(window.fixture.statuses[1], { running: true, phase: 'analyzing' });
   });
   await page.getByRole('button', { name: '刷新历史', exact: true }).click();
@@ -730,7 +736,8 @@ test("分析助手默认关闭，未知提交保留开关，独立结果与用�
   assert.match(await transcript.innerText(), /codemode · 执行失败\n<img src=x>执行错误/);
   assert.match(await transcript.innerText(), /计算输出已截断/);
   assert.match(await transcript.innerText(), /仅展示部分计算记录/);
-  assert.match(await transcript.innerText(), /助手已达到三轮模型请求上限，未自动继续/);
+  assert.match(await transcript.innerText(), /助手已达到 3 轮模型请求上限，未自动继续/);
+  assert.match(await transcript.innerText(), /助手已达到 5 轮模型请求上限，未自动继续/);
   assert.equal(await transcript.locator('img, script').count(), 0);
   for (const theme of ['dark', 'light']) {
     await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, theme);
@@ -744,6 +751,7 @@ test("分析助手默认关闭，未知提交保留开关，独立结果与用�
   await page.getByRole('button', { name: /会话甲/ }).click();
   await checkbox.waitFor();
   await compute.waitFor();
+  assert.equal(await rounds.inputValue(), '3', 'a fresh visit defaults to three assistant rounds');
   assert.equal(await compute.isChecked(), false, 'prior status does not opt a fresh visit into helper computation');
   await compute.check(); await checkbox.uncheck(); await checkbox.check();
   assert.equal(await compute.isChecked(), false, 'turning delegation off revokes the extra computation choice');
