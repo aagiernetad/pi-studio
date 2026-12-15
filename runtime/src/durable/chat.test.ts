@@ -876,7 +876,7 @@ test("delegated tests worker runs only captured snapshots, reports real exits an
   while (f.calls.length < 3) { assert.ok(Date.now() < deadline); await new Promise(resolve => setTimeout(resolve, 10)); }
   const [child] = await f.children(); assert.ok(child);
   const agent = await f.host.harness.snapshot(AgentDoc, child.id, BACKGROUND_CONTEXT);
-  assert.deepEqual(agent?.tools, ["snapshot_test"]); assert.deepEqual(agent?.extensions, ["analysis-tests"]); assert.equal(agent?.maxTurns, 3);
+  assert.deepEqual(agent?.tools, ["snapshot_test", "snapshot_read"]); assert.deepEqual(agent?.extensions, ["analysis-tests"]); assert.equal(agent?.maxTurns, 3);
   assert.equal(f.host.workspace.authorization(child.id), null);
   assert.equal(JSON.stringify(f.calls[0]?.tools).includes('"snapshot_test"'), false); assert.equal(JSON.stringify(f.calls[0]?.tools).includes('"workspace_test"'), false);
   for (const marker of ["source-body-not-in-context", "test-body-not-in-context", root]) assert.equal(JSON.stringify(f.calls[1]?.messages).includes(marker), false, "only a manifest is automatically offered to the child model");
@@ -1166,7 +1166,7 @@ test("delegated tests and skills combine only with explicit consent and fixed sn
   while (f.calls.length < baseline + 4) { assert.ok(Date.now() < deadline); await new Promise(resolve => setTimeout(resolve, 10)); }
   const [child] = await f.children(); assert.ok(child);
   const agent = await f.host.harness.snapshot(AgentDoc, child.id, BACKGROUND_CONTEXT);
-  assert.deepEqual(agent?.tools, ["snapshot_test", "snapshot_skill"]); assert.deepEqual(agent?.extensions, ["analysis-tests", "analysis-skills"]); assert.equal(agent?.maxTurns, 3);
+  assert.deepEqual(agent?.tools, ["snapshot_test", "snapshot_read", "snapshot_skill"]); assert.deepEqual(agent?.extensions, ["analysis-tests", "analysis-skills"]); assert.equal(agent?.maxTurns, 3);
   assert.equal(JSON.stringify(f.calls[baseline]?.tools).includes('"snapshot_test"'), false);
   const first = JSON.stringify(f.calls[baseline + 1]?.messages);
   assert.equal(first.includes("test-skill-body-marker"), false, "skill bodies are loaded only on demand");
@@ -1195,7 +1195,42 @@ test("delegated tests and skills combine only with explicit consent and fixed sn
   const conflict = await f.request("conversation.chat.submit", { ...full, analysisTests: false, analysisTestGrantId: undefined }); assert.ok(!conflict.success && conflict.error.code === "REQUEST_ID_CONFLICT");
 });
 
-test("analysis worker receives only selected authorized snapshots and returns their immutable manifest", { timeout: 20_000 }, async context => {
+test("delegated test snapshot reader exposes only captured source ranges", { timeout: 30_000 }, async context => {
+  const f = await fixture(context);
+  const root = join(f.directory, "worker-read"); await mkdir(root);
+  const source = "export const add=(a,b)=>a+b;\nconst marker='read-captured-marker';\nexport default marker;";
+  const testText = "import test from 'node:test'; import assert from 'node:assert/strict'; import {add} from './add.mjs';\ntest('read',()=>assert.equal(add(2,3),5));";
+  await writeFile(join(root, "add.mjs"), source); await writeFile(join(root, "add.test.mjs"), testText);
+  const opened = await f.request("workspace.open", { path: root }); assert.ok(opened.success);
+  const allowed = await f.request("conversation.workspace.authorize", { conversationId: f.conversation.id, workspaceId: (opened.result.workspace as { id: string }).id }); assert.ok(allowed.success);
+  const grantId = (allowed.result.grant as { id: string }).id;
+  if (!canCheckSource()) return;
+  const test = { files: ["add.mjs", "add.test.mjs"], tests: ["add.test.mjs"], format: "module" };
+  f.setMode("slow"); f.setTools([{ name: "agent_analyze", args: { task: "读取捕获的测试源码并说明。", grantId, test } },
+    { name: "snapshot_read", args: { path: "outside.test.mjs" } }, { name: "snapshot_read", args: { path: "add.mjs", startLine: 2, lineCount: 1 } }]);
+  const submitted = await f.request("conversation.chat.submit", { ...f.input("读取固定测试快照"), analysis: true, analysisTests: true, analysisTestGrantId: grantId }); assert.ok(submitted.success);
+  const deadline = Date.now() + 5000;
+  while (f.calls.length < 4) { assert.ok(Date.now() < deadline); await new Promise(resolve => setTimeout(resolve, 10)); }
+  const [child] = await f.children(); assert.ok(child);
+  const agent = await f.host.harness.snapshot(AgentDoc, child.id, BACKGROUND_CONTEXT);
+  assert.deepEqual(agent?.tools, ["snapshot_test", "snapshot_read"]); assert.deepEqual(agent?.extensions, ["analysis-tests"]);
+  assert.equal(JSON.stringify(f.calls[1]?.messages).includes("read-captured-marker"), false, "captured source is loaded only on demand");
+  const denied = JSON.stringify(f.calls[2]?.messages); assert.match(denied, /SNAPSHOT_NOT_CAPTURED/); assert.equal(denied.includes("read-captured-marker"), false);
+  const read = JSON.stringify(f.calls[3]?.messages); assert.match(read, /read-captured-marker/);
+  assert.ok(read.includes(createHash("sha256").update(source).digest("hex")));
+  assert.equal(read.includes(root), false);
+  await f.request("conversation.workspace.revoke", { conversationId: f.conversation.id, grantId });
+  await writeFile(join(root, "add.test.mjs"), "changed-after-capture-marker");
+  f.setMode("success"); await f.reopen(); assert.equal((await f.settled(submitted.result.submissionId)).status, "done");
+  const restored = await f.host.conversation(child.id); assert.ok(restored);
+  const entries = await restored.entries({}, 20, undefined, BACKGROUND_CONTEXT);
+  assert.equal(entries.items.filter(entry => entry.kind === "pi.tool-result").length, 2, "saved snapshot reads are not re-executed");
+  assert.equal(entries.items.filter(entry => entry.kind === "studio.analysis-tests").length, 1);
+  const persisted = JSON.stringify(entries.items);
+  assert.match(persisted, /read-captured-marker/); assert.equal(persisted.includes("changed-after-capture-marker"), false); assert.equal(persisted.includes(root), false);
+});
+
+ test("analysis worker receives only selected authorized snapshots and returns their immutable manifest", { timeout: 20_000 }, async context => {
   const f = await fixture(context);
   const prior = await f.request("conversation.chat.submit", f.input("parent-private-history")); assert.ok(prior.success); await f.settled(prior.result.submissionId);
   const root = join(f.directory, "analysis-files"); await mkdir(root);
