@@ -103,14 +103,24 @@ function modelText(value: unknown): string | null {
             const testing = value.testing && typeof value.testing === "object" ? value.testing as Record<string, unknown> : null;
             const skills = value.skills && typeof value.skills === "object" ? value.skills as Record<string, unknown> : null;
             const proposal = value.proposal && typeof value.proposal === "object" ? value.proposal as Record<string, unknown> : null;
+            const proposalTest = value.proposalTest && typeof value.proposalTest === "object" ? value.proposalTest as Record<string, unknown> : null;
+            const testedVersion = proposalTest?.candidate && typeof proposalTest.candidate === "object" ? proposalTest.candidate as Record<string, unknown> : null;
+            const tested = proposal && testedVersion?.path === proposal.path && testedVersion?.baseSha256 === proposal.baseSha256 && typeof testedVersion?.sha256 === "string" &&
+              typeof proposalTest?.passed === "boolean" && typeof proposalTest.exitCode === "number" && Number.isInteger(proposalTest.exitCode) && proposalTest.exitCode >= 0;
             const turnLimit = typeof value.turnLimit === "number" && Number.isInteger(value.turnLimit) && value.turnLimit >= 1 && value.turnLimit <= 8 ? value.turnLimit : 3;
-            const results = computation && Array.isArray(computation.results) ? computation.results.flatMap(result => result && typeof result.tool === "string" && typeof result.text === "string" ?
-              [`${result.tool === "snapshot_test" ? "快照测试" : result.tool === "snapshot_propose_edit" ? "生成修改建议" : result.tool} · ${result.isError ? "执行失败" : "已返回"}${typeof result.exitCode === "number" ? `（退出码 ${result.exitCode}）` : ""}\n${result.text}${result.truncated ? execution ? "\n（执行输出已截断）" : "\n（计算输出已截断）" : ""}`] : []) : [];
+            const results = computation && Array.isArray(computation.results) ? computation.results.flatMap(result => {
+              if (!result || typeof result.tool !== "string" || typeof result.text !== "string") return [];
+              const candidate = result.candidate && typeof result.candidate.path === "string" && typeof result.candidate.sha256 === "string" ? result.candidate : null;
+              const label = result.tool === "snapshot_test" ? candidate ? "候选测试" : "快照测试" : result.tool === "snapshot_propose_edit" ? "生成修改建议" : result.tool;
+              return [`${label} · ${result.isError ? "执行失败" : "已返回"}${typeof result.exitCode === "number" ? `（退出码 ${result.exitCode}）` : ""}` +
+                (candidate ? `\n候选版本：${candidate.path} · ${candidate.sha256}` : "") + `\n${result.text}${result.truncated ? execution ? "\n（执行输出已截断）" : "\n（计算输出已截断）" : ""}`];
+            }) : [];
             text.push((value.status === "completed" ? value.answer || "分析助手未返回文本。" : "分析助手未完成。") + (value.truncated ? "\n（分析结果已截断）" : "") +
               (computation ? (execution ? "\n助手执行记录：\n" : "\n助手计算记录：\n") + (results.join("\n\n") || (execution ? "未返回执行结果。" : "未返回计算结果。")) + (computation.truncated ? execution ? "\n（仅展示部分执行记录）" : "\n（仅展示部分计算记录）" : "") : "") +
               ((value.failureReason ?? computation?.failureReason) === "turn_limit" ? `\n助手已达到 ${turnLimit} 轮模型请求上限，未自动继续。` : "") +
               (proposal && typeof proposal.path === "string" && typeof proposal.baseSha256 === "string" && typeof proposal.oldText === "string" && typeof proposal.newText === "string" ?
-                `\n助手修改建议：\n${proposal.path} · ${proposal.baseSha256}\n替换前：\n${proposal.oldText}\n替换后：\n${proposal.newText}` : "") +
+                `\n助手修改建议：\n${proposal.path} · ${proposal.baseSha256}\n替换前：\n${proposal.oldText}\n替换后：\n${proposal.newText}` +
+                  (tested ? `\n当前建议候选测试：${proposalTest!.passed && proposalTest!.exitCode === 0 ? "通过" : "未通过"}（退出码 ${proposalTest!.exitCode}）\n候选版本：${testedVersion!.sha256}` : "\n当前建议候选测试：未记录") : "") +
               (typeof usage?.inputTokens === "number" && typeof usage.outputTokens === "number" ? `\n输入 ${usage.inputTokens} · 输出 ${usage.outputTokens} token` : "") +
               (typeof usage?.costUsd === "number" && usage.costUsd > 0 ? ` · 参考费用 $${usage.costUsd.toFixed(6)}` : "") +
               (Array.isArray(value.files) ? "\n文件快照：\n" + value.files.flatMap(file => file && typeof file.path === "string" && typeof file.sha256 === "string" ? [file.path + " · " + file.sha256] : []).join("\n") : "") +
