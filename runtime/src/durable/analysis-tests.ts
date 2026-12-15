@@ -22,9 +22,10 @@ export const analysisTestExtension = defineExtension({ name: "analysis-tests", t
     try {
       z.object({}).strict().parse(args);
       const snapshot = await api.commit(async tx => {
-        const first = (await tx.scanEntries({ conversationId: api.conversationId, order: "ascending" }, 1)).items[0];
-        if (first?.kind !== "studio.analysis-tests") throw new RuntimeApplicationError("WORKSPACE_TEST_NOT_ENABLED", "No delegated test snapshots.");
-        return TestSnapshot.parse(first.data);
+        const entries = (await tx.scanEntries({ conversationId: api.conversationId, order: "ascending" }, 4)).items;
+        const entry = entries.find(item => item.kind === "studio.analysis-tests");
+        if (!entry) throw new RuntimeApplicationError("WORKSPACE_TEST_NOT_ENABLED", "No delegated test snapshots.");
+        return TestSnapshot.parse(entry.data);
       }, context);
       const report = await testSources(snapshot.sources, snapshot.selection.tests, snapshot.selection.format, context.abortSignal ?? new AbortController().signal);
       const diagnostic = Array.from(report.diagnostic).slice(0, 2000).join("");

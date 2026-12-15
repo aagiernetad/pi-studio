@@ -890,6 +890,8 @@ test("项目技能可与分析助手配合委派文档快照并按纯文本显�
       { id: 2, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'agent_analyze', content: [{ type: 'text', text: JSON.stringify({ status: 'completed', answer: '<img src=x>技能审查结果', truncated: false, skills: { documents: [{ name: 'review', path: 'SKILL.md', sha256: 'a'.repeat(64) }, { name: 'review', path: 'references/rules/边界.md', sha256: 'b'.repeat(64) }] }, usage: null }) }] }] },
       { id: 3, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'agent_analyze', isError: true, content: [{ type: 'text', text: 'SKILLS_NOT_ENABLED' }] }] },
       { id: 4, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'agent_analyze', isError: true, content: [{ type: 'text', text: 'SKILL_TOO_LARGE' }] }] },
+      { id: 5, kind: 'pi.assistant', data: null, model: [{ role: 'assistant', content: [{ type: 'toolCall', name: 'agent_analyze', arguments: { task: '按技能运行固定测试', test: { files: ['combo.test.mjs'], tests: ['combo.test.mjs'], format: 'module' }, skill: { documents: [{ name: 'review' }] } } }], stopReason: 'toolUse' }] },
+      { id: 6, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'agent_analyze', content: [{ type: 'text', text: JSON.stringify({ status: 'completed', answer: '组合委派 <b>完成</b>', truncated: false, execution: { results: [{ tool: 'snapshot_test', exitCode: 0, isError: false, text: 'TAP 通过', truncated: false }], truncated: false, failureReason: null }, testing: { tests: ['combo.test.mjs'], format: 'module', files: [{ path: 'combo.test.mjs', sha256: 'c'.repeat(64) }] }, skills: { documents: [{ name: 'review', path: 'SKILL.md', sha256: 'd'.repeat(64) }] }, usage: null }) }] }] },
     ];
   });
   await page.getByRole('button', { name: '刷新历史', exact: true }).click();
@@ -900,9 +902,15 @@ test("项目技能可与分析助手配合委派文档快照并按纯文本显�
   assert.match(await transcript.innerText(), /\.agents\/skills\/review\/SKILL\.md · a{64}/);
   assert.match(await transcript.innerText(), /\.agents\/skills\/review\/references\/rules\/边界\.md · b{64}/);
   assert.match(await transcript.innerText(), /<img src=x>技能审查结果/);
+  assert.match(await transcript.innerText(), /组合委派 <b>完成<\/b>/);
+  assert.match(await transcript.innerText(), /测试快照（捕获版本）：\ncombo\.test\.mjs · c{64}/);
+  assert.match(await transcript.innerText(), /技能快照（捕获版本）：\n\.agents\/skills\/review\/SKILL\.md · d{64}/);
+  assert.match(await transcript.innerText(), /助手执行记录：\n快照测试 · 已返回（退出码 0）\nTAP 通过/);
   assert.equal(await transcript.locator('img, script').count(), 0);
   await transcript.getByText('委派技能', { exact: true }).click();
-  assert.match(await transcript.locator('.chat-notes pre').innerText(), /技能快照：\n\.agents\/skills\/review\/SKILL\.md\n\.agents\/skills\/review\/references\/rules\/边界\.md/);
+  assert.match(await transcript.locator('.chat-notes pre').first().innerText(), /技能快照：\n\.agents\/skills\/review\/SKILL\.md\n\.agents\/skills\/review\/references\/rules\/边界\.md/);
+  await transcript.getByText('委派测试与技能', { exact: true }).click();
+  assert.match(await transcript.locator('.chat-notes pre').last().innerText(), /测试快照：\ncombo\.test\.mjs\n\n技能快照：\n\.agents\/skills\/review\/SKILL\.md/);
   for (const theme of ['dark', 'light']) {
     await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, theme);
     await page.setViewportSize({ width: 390, height: 844 });

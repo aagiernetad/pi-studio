@@ -1050,7 +1050,7 @@ test("delegated skills reject implicit consent, invalid scope, oversized or chan
   }
   const skill = { documents: [{ name: "review" }] };
   assert.equal(await run({ grantId, skill }, false), "SKILLS_NOT_ENABLED");
-  for (const args of [{ skill }, { grantId, skill, files: ["README.md"] }, { grantId, skill: { documents: [] } },
+  for (const args of [{ skill }, { grantId, skill: { documents: [] } },
     { grantId, skill: { documents: [{ name: "review" }, { name: "review", path: "SKILL.md" }] } },
     { grantId, skill: { documents: Array.from({ length: 9 }, (_, index) => ({ name: "skill" + index })) } },
     { grantId, skill: { documents: [{ name: "../review" }] } }, { grantId, skill: { documents: [{ name: "review", path: "references/.hidden.md" }] } },
@@ -1070,6 +1070,129 @@ test("delegated skills reject implicit consent, invalid scope, oversized or chan
   f.host.workspace.read = async (...args) => { const file = await read(...args); f.host.workspace.revoke(f.conversation.id, grantId, new AbortController().signal); return file; };
   assert.equal(await run({ grantId, skill }), "WORKSPACE_NOT_AUTHORIZED"); f.host.workspace.read = read;
   assert.equal(JSON.stringify(f.calls).includes("skill-private-marker"), false); assert.equal(JSON.stringify(f.calls).includes("changed-private-marker"), false);
+});
+
+test("delegated files and skills share one worker and recover both captured snapshots", { timeout: 30_000 }, async context => {
+  const f = await fixture(context);
+  const root = join(f.directory, "combo-files");
+  const folder = join(root, ".agents", "skills", "review"); await mkdir(folder, { recursive: true });
+  const skillText = "combo-skill-body-marker\nUse the supplied note.";
+  const noteText = "combo-file-body-marker\nOriginal note content.";
+  await writeFile(join(folder, "SKILL.md"), skillText);
+  await writeFile(join(root, "note.md"), noteText);
+  await mkdir(join(root, ".agents", "skills", "unused"));
+  await writeFile(join(root, ".agents", "skills", "unused", "SKILL.md"), "combo-unused-skill-marker");
+  const opened = await f.request("workspace.open", { path: root }); assert.ok(opened.success);
+  const allowed = await f.request("conversation.workspace.authorize", { conversationId: f.conversation.id, workspaceId: (opened.result.workspace as { id: string }).id }); assert.ok(allowed.success);
+  const grantId = (allowed.result.grant as { id: string }).id;
+  const input = { ...f.input("结合技能和文件分析"), analysis: true, projectSkills: true, skillGrantId: grantId };
+  const baseline = f.calls.length;
+  f.setMode("slow");
+  f.setTools([{ name: "agent_analyze", args: { task: "结合技能说明分析已交付文件。", grantId, files: ["note.md"], skill: { documents: [{ name: "review" }] } } },
+    { name: "snapshot_skill", args: { name: "review" } }]);
+  const submitted = await f.request("conversation.chat.submit", input); assert.ok(submitted.success);
+  const deadline = Date.now() + 5000;
+  while (f.calls.length < baseline + 3) { assert.ok(Date.now() < deadline); await new Promise(resolve => setTimeout(resolve, 10)); }
+  const [child] = await f.children(); assert.ok(child);
+  const agent = await f.host.harness.snapshot(AgentDoc, child.id, BACKGROUND_CONTEXT);
+  assert.deepEqual(agent?.tools, ["snapshot_skill"]); assert.deepEqual(agent?.extensions, ["analysis-skills"]); assert.equal(agent?.maxTurns, 3);
+  assert.equal(f.host.workspace.authorization(child.id), null);
+  assert.equal(JSON.stringify(f.calls[baseline]?.tools).includes('"snapshot_skill"'), false);
+  const first = JSON.stringify(f.calls[baseline + 1]?.messages);
+  assert.match(first, /combo-file-body-marker/);
+  assert.equal(first.includes("combo-skill-body-marker"), false, "skill bodies are loaded only on demand");
+  assert.match(JSON.stringify(f.calls[baseline + 2]?.messages), /combo-skill-body-marker/);
+  assert.equal(JSON.stringify(f.calls).includes("combo-unused-skill-marker"), false);
+  assert.equal(JSON.stringify(f.calls).includes(root), false);
+  await f.request("conversation.workspace.revoke", { conversationId: f.conversation.id, grantId });
+  await writeFile(join(root, "note.md"), "combo-changed-file-marker");
+  await writeFile(join(folder, "SKILL.md"), "combo-changed-skill-marker");
+  f.setMode("success"); await f.reopen(); assert.equal((await f.settled(submitted.result.submissionId)).status, "done");
+  const restored = await f.host.conversation(child.id); assert.ok(restored);
+  const entries = await restored.entries({}, 20, undefined, BACKGROUND_CONTEXT);
+  assert.equal(entries.items.filter(entry => entry.kind === "studio.analysis-sources").length, 1);
+  assert.equal(entries.items.filter(entry => entry.kind === "studio.analysis-skills").length, 1);
+  assert.equal(entries.items.filter(entry => entry.kind === "studio.analysis-tests").length, 0);
+  assert.equal(entries.items.filter(entry => entry.kind === "pi.tool-result").length, 1);
+  const messages = f.calls.at(-1)?.messages as { role: string; content: string }[];
+  const report = JSON.parse(messages.filter(message => message.role === "tool").at(-1)!.content) as { status: string; files: unknown; skills: unknown };
+  assert.equal(report.status, "completed");
+  assert.deepEqual(report.files, [{ path: "note.md", sha256: createHash("sha256").update(noteText).digest("hex") }]);
+  assert.deepEqual(report.skills, { documents: [{ name: "review", path: "SKILL.md", sha256: createHash("sha256").update(skillText).digest("hex") }] });
+  for (const changed of ["combo-changed-file-marker", "combo-changed-skill-marker"]) assert.equal(JSON.stringify(f.calls).includes(changed), false);
+  const duplicate = await f.request("conversation.chat.submit", input); assert.ok(duplicate.success && duplicate.result.submissionId === submitted.result.submissionId);
+  const conflict = await f.request("conversation.chat.submit", { ...input, projectSkills: false, skillGrantId: undefined }); assert.ok(!conflict.success && conflict.error.code === "REQUEST_ID_CONFLICT");
+});
+
+test("delegated tests and skills combine only with explicit consent and fixed snapshots", { timeout: 30_000 }, async context => {
+  const f = await fixture(context);
+  const root = join(f.directory, "combo-tests"); await mkdir(root);
+  const folder = join(root, ".agents", "skills", "review"); await mkdir(folder, { recursive: true });
+  const skillText = "test-skill-body-marker\nRun the captured test.";
+  const testText = "import test from 'node:test'; import assert from 'node:assert/strict'; test('combo', () => { assert.equal(1, 1); }); // combo-test-private-marker";
+  await writeFile(join(folder, "SKILL.md"), skillText);
+  await writeFile(join(root, "combo.test.mjs"), testText);
+  const opened = await f.request("workspace.open", { path: root }); assert.ok(opened.success);
+  const workspaceId = (opened.result.workspace as { id: string }).id;
+  const allowed = await f.request("conversation.workspace.authorize", { conversationId: f.conversation.id, workspaceId }); assert.ok(allowed.success);
+  const grantId = (allowed.result.grant as { id: string }).id;
+  const test = { files: ["combo.test.mjs"], tests: ["combo.test.mjs"], format: "module" };
+  const skill = { documents: [{ name: "review" }] };
+  async function fail(args: Record<string, unknown>, consents: Record<string, unknown>) {
+    f.setTool("agent_analyze", { task: "按技能运行固定测试。", grantId, ...args });
+    const response = await f.request("conversation.chat.submit", { ...f.input("按技能运行固定测试"), analysis: true, ...consents }); assert.ok(response.success); await f.settled(response.result.submissionId);
+    assert.equal((await f.children()).length, 0);
+    return (f.calls.at(-1)?.messages as { role: string; content: string }[]).filter(message => message.role === "tool").at(-1)!.content;
+  }
+  const full = { ...f.input("按技能运行固定测试"), analysis: true, projectSkills: true, skillGrantId: grantId, analysisTests: true, analysisTestGrantId: grantId };
+  if (!canCheckSource()) {
+    f.setTool("agent_analyze", { task: "按技能运行固定测试。", grantId, files: ["README.md"], test, skill });
+    const invalid = await f.request("conversation.chat.submit", { ...f.input("按技能运行固定测试"), analysis: true, projectSkills: true, skillGrantId: grantId }); assert.ok(invalid.success); await f.settled(invalid.result.submissionId);
+    assert.equal((await f.children()).length, 0);
+    assert.match((f.calls.at(-1)?.messages as { role: string; content: string }[]).filter(message => message.role === "tool").at(-1)!.content, /Validation failed|INVALID_PARAMS/);
+    assert.equal(await fail({ test, skill }, { projectSkills: true, skillGrantId: grantId }), "WORKSPACE_TEST_NOT_ENABLED");
+    const unavailable = await f.request("conversation.chat.submit", full); assert.ok(!unavailable.success && unavailable.error.code === "CHECK_UNAVAILABLE");
+    assert.equal((await f.children()).length, 0); return;
+  }
+  assert.match(await fail({ files: ["README.md"], test, skill }, { projectSkills: true, skillGrantId: grantId, analysisTests: true, analysisTestGrantId: grantId }), /Validation failed|INVALID_PARAMS/);
+  assert.equal(await fail({ test, skill }, { projectSkills: true, skillGrantId: grantId }), "WORKSPACE_TEST_NOT_ENABLED");
+  assert.equal(await fail({ test, skill }, { analysisTests: true, analysisTestGrantId: grantId }), "SKILLS_NOT_ENABLED");
+  const baseline = f.calls.length;
+  f.setMode("slow");
+  f.setTools([{ name: "agent_analyze", args: { task: "按技能说明运行固定测试并总结。", grantId, test, skill } },
+    { name: "snapshot_skill", args: { name: "review" } }, { name: "snapshot_test", args: {} }]);
+  const submitted = await f.request("conversation.chat.submit", full); assert.ok(submitted.success);
+  const deadline = Date.now() + 5000;
+  while (f.calls.length < baseline + 4) { assert.ok(Date.now() < deadline); await new Promise(resolve => setTimeout(resolve, 10)); }
+  const [child] = await f.children(); assert.ok(child);
+  const agent = await f.host.harness.snapshot(AgentDoc, child.id, BACKGROUND_CONTEXT);
+  assert.deepEqual(agent?.tools, ["snapshot_test", "snapshot_skill"]); assert.deepEqual(agent?.extensions, ["analysis-tests", "analysis-skills"]); assert.equal(agent?.maxTurns, 3);
+  assert.equal(JSON.stringify(f.calls[baseline]?.tools).includes('"snapshot_test"'), false);
+  const first = JSON.stringify(f.calls[baseline + 1]?.messages);
+  assert.equal(first.includes("test-skill-body-marker"), false, "skill bodies are loaded only on demand");
+  assert.equal(first.includes("combo-test-private-marker"), false, "test bodies stay in the isolated runner snapshot");
+  assert.match(JSON.stringify(f.calls[baseline + 2]?.messages), /test-skill-body-marker/);
+  assert.match(JSON.stringify(f.calls[baseline + 3]?.messages), /snapshot_test/);
+  assert.equal(JSON.stringify(f.calls).includes(root), false);
+  await f.request("conversation.workspace.revoke", { conversationId: f.conversation.id, grantId });
+  await writeFile(join(folder, "SKILL.md"), "combo-changed-skill-marker");
+  await writeFile(join(root, "combo.test.mjs"), "combo-changed-test-marker");
+  f.setMode("success"); await f.reopen(); assert.equal((await f.settled(submitted.result.submissionId)).status, "done");
+  const restored = await f.host.conversation(child.id); assert.ok(restored);
+  const entries = await restored.entries({}, 20, undefined, BACKGROUND_CONTEXT);
+  assert.equal(entries.items.filter(entry => entry.kind === "studio.analysis-tests").length, 1);
+  assert.equal(entries.items.filter(entry => entry.kind === "studio.analysis-skills").length, 1);
+  assert.equal(entries.items.filter(entry => entry.kind === "studio.analysis-sources").length, 0);
+  assert.equal(entries.items.filter(entry => entry.kind === "pi.tool-result").length, 2, "saved skill and test results are not re-executed");
+  const messages = f.calls.at(-1)?.messages as { role: string; content: string }[];
+  const report = JSON.parse(messages.filter(message => message.role === "tool").at(-1)!.content) as { status: string; execution: { results: { tool: string; exitCode?: number; isError: boolean }[] }; testing: { files: { path: string; sha256: string }[]; tests: string[] }; skills: { documents: unknown[] } };
+  assert.equal(report.status, "completed");
+  assert.equal(report.execution.results.length, 1); assert.equal(report.execution.results[0]?.tool, "snapshot_test"); assert.equal(report.execution.results[0]?.exitCode, 0); assert.equal(report.execution.results[0]?.isError, false);
+  assert.deepEqual(report.testing, { tests: ["combo.test.mjs"], format: "module", files: [{ path: "combo.test.mjs", sha256: createHash("sha256").update(testText).digest("hex") }] });
+  assert.deepEqual(report.skills, { documents: [{ name: "review", path: "SKILL.md", sha256: createHash("sha256").update(skillText).digest("hex") }] });
+  for (const changed of ["combo-changed-skill-marker", "combo-changed-test-marker"]) assert.equal(JSON.stringify(f.calls).includes(changed), false);
+  const duplicate = await f.request("conversation.chat.submit", full); assert.ok(duplicate.success && duplicate.result.submissionId === submitted.result.submissionId);
+  const conflict = await f.request("conversation.chat.submit", { ...full, analysisTests: false, analysisTestGrantId: undefined }); assert.ok(!conflict.success && conflict.error.code === "REQUEST_ID_CONFLICT");
 });
 
 test("analysis worker receives only selected authorized snapshots and returns their immutable manifest", { timeout: 20_000 }, async context => {

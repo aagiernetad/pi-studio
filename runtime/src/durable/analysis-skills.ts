@@ -21,9 +21,10 @@ export const analysisSkillExtension = defineExtension({ name: "analysis-skills",
     try {
       const input = skillDocumentSelection.parse(args);
       const snapshot = await api.commit(async tx => {
-        const first = (await tx.scanEntries({ conversationId: api.conversationId, order: "ascending" }, 1)).items[0];
-        if (first?.kind !== "studio.analysis-skills") throw new RuntimeApplicationError("SKILL_NOT_CAPTURED", "No delegated skill snapshots.");
-        return SkillSnapshot.parse(first.data);
+        const entries = (await tx.scanEntries({ conversationId: api.conversationId, order: "ascending" }, 4)).items;
+        const entry = entries.find(item => item.kind === "studio.analysis-skills");
+        if (!entry) throw new RuntimeApplicationError("SKILL_NOT_CAPTURED", "No delegated skill snapshots.");
+        return SkillSnapshot.parse(entry.data);
       }, context);
       const relative = input.path ?? "SKILL.md";
       const source = snapshot.sources.find(file => file.name === input.name && file.path === relative);

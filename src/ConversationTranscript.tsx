@@ -183,7 +183,7 @@ function toolCalls(value: unknown): { code: string; language: string }[] {
         return args && typeof args === "object" && "task" in args && typeof args.task === "string" ? [{ code: args.task +
           ("files" in args && Array.isArray(args.files) ? "\n\n文件快照：\n" + args.files.filter((path: unknown) => typeof path === "string").join("\n") : "") +
           (testing && "files" in testing && Array.isArray(testing.files) ? "\n\n测试快照：\n" + testing.files.filter((path: unknown) => typeof path === "string").join("\n") : "") +
-          (references.length ? "\n\n技能快照：\n" + references.join("\n") : ""), language: testing ? "委派测试" : references.length ? "委派技能" : "委派分析" }] : [];
+          (references.length ? "\n\n技能快照：\n" + references.join("\n") : ""), language: testing && references.length ? "委派测试与技能" : testing ? "委派测试" : references.length ? "委派技能" : "委派分析" }] : [];
       }
       if (part.name === "workspace_search") {
         return args && typeof args === "object" && "query" in args && typeof args.query === "string" && (!("path" in args) || typeof args.path === "string")
