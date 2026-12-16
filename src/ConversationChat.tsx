@@ -35,7 +35,7 @@ type Status = {
   thinkingTruncated?: boolean;
 };
 export type FileContext = { grantId: string; files: string[] };
-type Input = { conversationId: number; requestId: string; providerId: string; modelId: string; content: string; thinkingLevel?: ThinkingLevel; sandbox?: boolean; analysis?: boolean; analysisCompute?: boolean; analysisRounds?: number; analysisTests?: boolean; analysisEdits?: boolean; analysisTestGrantId?: string; projectTests?: boolean; testGrantId?: string; projectCommands?: boolean; commandGrantId?: string; projectSkills?: boolean; skillGrantId?: string; toolRounds?: number; fileContext?: FileContext };
+type Input = { conversationId: number; requestId: string; providerId: string; modelId: string; content: string; thinkingLevel?: ThinkingLevel; sandbox?: boolean; analysis?: boolean; analysisCompute?: boolean; analysisRounds?: number; analysisTests?: boolean; analysisCommands?: boolean; analysisEdits?: boolean; analysisTestGrantId?: string; analysisCommandGrantId?: string; projectTests?: boolean; testGrantId?: string; projectCommands?: boolean; commandGrantId?: string; projectSkills?: boolean; skillGrantId?: string; toolRounds?: number; fileContext?: FileContext };
 type CompactInput = { conversationId: number; requestId: string };
 export type ConversationDraft = { content: string; input: Input | null; compact?: CompactInput | null; fileContext?: FileContext | null };
 export type DraftUpdate =
@@ -87,6 +87,7 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
   const [analysisCompute, setAnalysisCompute] = useState(draft?.input?.analysisCompute ?? false);
   const [analysisRounds, setAnalysisRounds] = useState(draft?.input?.analysisRounds ?? 3);
   const [analysisTestGrantId, setAnalysisTestGrantId] = useState<string | null>(draft?.input?.analysisTestGrantId ?? null);
+  const [analysisCommandGrantId, setAnalysisCommandGrantId] = useState<string | null>(draft?.input?.analysisCommandGrantId ?? null);
   const [analysisEditGrantId, setAnalysisEditGrantId] = useState<string | null>(draft?.input?.analysisEdits ? draft.input.analysisTestGrantId ?? null : null);
   const [testGrantId, setTestGrantId] = useState<string | null>(draft?.input?.testGrantId ?? null);
   const [commandGrantId, setCommandGrantId] = useState<string | null>(draft?.input?.commandGrantId ?? null);
@@ -197,6 +198,7 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
       ...(analysis && analysisRounds !== 3 ? { analysisRounds } : {}),
       ...(analysis && analysisTestGrantId && analysisTestGrantId === status.workspaceGrant?.id ? { analysisTests: true, analysisTestGrantId,
         ...(analysisEditGrantId === analysisTestGrantId ? { analysisEdits: true } : {}) } : {}),
+      ...(analysis && analysisCommandGrantId && analysisCommandGrantId === status.workspaceGrant?.id ? { analysisCommands: true, analysisCommandGrantId } : {}),
       ...(fileContext ? { fileContext } : {}),
       ...(testGrantId && testGrantId === status.workspaceGrant?.id ? { projectTests: true, testGrantId } : {}),
       ...(commandGrantId && commandGrantId === status.workspaceGrant?.id ? { projectCommands: true, commandGrantId } : {}),
@@ -352,7 +354,7 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
           <input type="checkbox" checked={sandbox} disabled={disabled} onChange={event => setSandbox(event.target.checked)} />沙箱计算
         </label>
         <label className="appearance-checkbox" title="允许向同一模型的独立助手委派分析，可附上明确选择的已授权文件快照；会额外调用模型。">
-          <input type="checkbox" checked={analysis} disabled={disabled} onChange={event => { setAnalysis(event.target.checked); if (!event.target.checked) { setAnalysisCompute(false); setAnalysisTestGrantId(null); setAnalysisEditGrantId(null); } }} />分析助手
+          <input type="checkbox" checked={analysis} disabled={disabled} onChange={event => { setAnalysis(event.target.checked); if (!event.target.checked) { setAnalysisCompute(false); setAnalysisTestGrantId(null); setAnalysisCommandGrantId(null); setAnalysisEditGrantId(null); } }} />分析助手
         </label>
         {analysis && <label className="appearance-checkbox" title="允许独立助手使用隔离 Python / JavaScript，轮次由“助手轮次”限制；不开放文件、终端或网络。">
           <input type="checkbox" checked={analysisCompute} disabled={disabled} onChange={event => setAnalysisCompute(event.target.checked)} />允许助手计算
@@ -360,6 +362,10 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
         {analysis && <label className="appearance-checkbox" title="允许独立助手运行明确选定的 JS / TS 测试快照；需当前目录授权及 Windows 隔离，不授予项目目录或命令权限。">
           <input type="checkbox" checked={Boolean(analysisTestGrantId && analysisTestGrantId === status?.workspaceGrant?.id)} disabled={disabled || !status?.workspaceGrant || !status.projectTestsAvailable}
             onChange={event => { setAnalysisTestGrantId(event.target.checked ? status?.workspaceGrant?.id ?? null : null); setAnalysisEditGrantId(null); }} />允许助手测试
+        </label>}
+        {analysis && <label className="appearance-checkbox" title="允许独立助手运行主助手明确选定的一个 JS / TS 入口脚本快照及本地数据文件；沿用 Windows 隔离与固定 3 秒 / 64 MiB 堆限制，不读取项目 package.json，不执行 Shell、npm、安装依赖或任意命令，不授予目录或文件写入权限。">
+          <input type="checkbox" checked={Boolean(analysisCommandGrantId && analysisCommandGrantId === status?.workspaceGrant?.id)} disabled={disabled || !status?.workspaceGrant || !status.projectCommandsAvailable}
+            onChange={event => setAnalysisCommandGrantId(event.target.checked ? status?.workspaceGrant?.id ?? null : null)} />允许助手脚本
         </label>}
         {analysis && analysisTestGrantId && analysisTestGrantId === status?.workspaceGrant?.id && <label className="appearance-checkbox" title="允许助手对已捕获的 JS / TS 源码提出一处或至多八处同时替换，或在已有捕获源码的目录中建议新建一个 JS / TS 文件，并在固定快照副本中测试、修订；不写入项目，仍需主助手提交差异并逐次批准。">
           <input type="checkbox" checked={analysisEditGrantId === analysisTestGrantId} disabled={disabled}
@@ -422,6 +428,7 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
       <p className="muted">分析助手使用当前模型，只接收显式任务文本及选定的文件快照；最多 4 个文件，附带文件时任务与文件内容合计限 16 KiB。它不继承历史或文件、计算、修改工具。已交付的快照会进入历史并用于恢复，撤销目录权限不会删除这些内容。每条用户消息最多一次，手动继续不会重置次数，全局最多同时两个；开启会增加模型调用，用量见对应分析结果。</p>
       <p className="muted">另行勾选“允许助手计算”后，独立助手可使用已有 Python / JavaScript 沙箱，默认三轮，可用“助手轮次”调整为 1～8 轮（含最终回答），不能继续委派、访问本机文件、写入或运行项目命令。每次计算沿用三秒及内存限制，与主助手共用执行名额；结果附上实际计算输出节选和错误状态，计算不等于项目测试通过。重新进入会话默认关闭此选项，未知发送重试保持原请求。</p>
       <p className="muted">“允许助手测试”绑定当前目录授权，默认关闭。主助手显式选择最多 12 个 JS / TS / JSON 文件和其中最多 3 个测试入口，单文件 64 KiB、合计 128 KiB；子助手只能运行交付时固定的快照，不能选择新文件或修改代码。文件正文仅保存在原生子会话供隔离执行，不自动全部注入模型；结果与诊断会进入对话。同一条委派可同时附带普通文件快照与固定测试快照，分别沿用 16 KiB 任务与文件总额及测试 128 KiB 限额，仍需各自的同意项；子助手会同时收到文件正文与测试清单 / 工具，代码片段可放入任务文本。授权撤销阻止新的快照交付，已交付副本在停止任务前仍可测试；结果针对捕获版本，不表示当前项目通过验证。子助手默认三轮，可用“助手轮次”调整为 1～8 轮，不安装依赖或执行项目命令；更换授权或重进会话需重新勾选。</p>
+      <p className="muted">“允许助手脚本”绑定当前目录授权，默认关闭，可与“允许助手测试”分别启用。主助手可显式委派一个 JS / TS 入口脚本及最多 12 个本地导入 / 数据文件快照，入口不能是 .test 文件，参数最多 8 个、每个 200 字符、合计 1000 字符；子助手只能用无参数的 snapshot_run_script 运行交付时固定的入口、参数和文件，用 snapshot_script_read 读取固定源码行窗口，不能改变入口、追加文件或传参。执行沿用同时最多两个任务、3 秒、256 MiB Job、64 MiB 堆、离线且无写入 / 子进程 / Worker / 插件 / 网络的隔离环境，不挂载正式目录，不执行 Shell、npm、安装依赖或任意命令；结果只针对捕获版本，撤销授权阻止新的快照交付，已交付副本在恢复时继续使用且已保存结果不重复执行。子助手默认三轮，可用“助手轮次”调整；更换授权或重进会话需重新勾选。</p>
       <p className="muted">开启“项目技能”后，助手可发现 .agents/skills 下的技能名称，再按需读取 SKILL.md 及同一技能 references 下指定的非隐藏文本说明（md / txt / json / yaml / yml / csv，每份限 16 KiB）。名称限 64 个英文字母、数字、连字符或下划线，首字符为字母或数字。一次最多检查 20 个候选目录，达到上限会提示。不自动载入全部引用文件、安装依赖或执行脚本。载入内容进入对话并发送给模型，撤销权限不删除已有副本；重进会话或重新授权后需重新勾选。同时开启“分析助手”后，可显式委派最多 8 份已选技能文档快照，并可与文件快照、测试快照或两者一起委派；子助手只能按需读取这些已交付内容，不能发现或读取其他技能，也不获得目录权限；正文保存在子会话，结果附捕获路径与哈希。</p>
       <p className="muted">勾选“项目脚本”后，助手可运行一个明确选择的 JS / TS 入口脚本快照，并附带最多 12 个本地导入 / 数据文件。入口必须是所选文件之一，不能是 .test 测试入口；参数最多 8 个、每个 200 字符、合计 1000 字符。固定离线 Node 执行，不读取项目 package.json，不执行 Shell、npm、安装依赖或任意可执行文件，也不挂载正式项目；.js / .ts 按所选 module / commonjs 运行，.mjs / .mts 与 .cjs / .cts 固定格式。沿用 3 秒、256 MiB Job 与 64 MiB 堆限制，写文件、子进程、Worker、插件与网络被拒绝，输出与退出码保持纯文本并最多保留 12 KiB。此功能不等于带依赖项目构建或完整 Shell 命令执行；源文件变化或撤销授权时不返回过期输出，重新进入会话或更换授权需重新勾选。</p>
       <p className="muted">“允许助手提案”需先启用助手测试，默认关闭。独立助手只能对捕获的 JS / TS 源码提出一处或最多八处同时精确替换，或在已有捕获源码的目录中建议新建一个 JS / TS 文件，不能修改测试入口或提议新目录；每处替换前后、新建内容各限 4000 字符，建议合计限 16 KiB，候选文件总数仍限 12 个 / 128 KiB。主助手转交修改建议时保留原文件哈希，版本变化会拒绝套用；新建建议转交 workspace_propose_create，附测试时把新路径加入原测试文件列表，同名路径已存在时拒绝。写入仍需现有差异审批；主助手另行开启“隔离测试”后，可在审批弹窗测试修改或新建提案。空参数快照测试仍使用原始内容；传入建议时只在固定副本中同时应用替换或临时加入新文件，不改变原快照、snapshot_read 或项目文件。候选内容哈希与建议匹配时才把测试结果关联到当前建议。</p>

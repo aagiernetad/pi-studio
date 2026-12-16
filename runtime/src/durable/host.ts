@@ -22,6 +22,7 @@ import { createAnalysisExtension } from "./analysis.js";
 import { planExtension } from "./plan.js";
 import { createProjectSkills } from "./skills.js";
 import { analysisTestExtension } from "./analysis-tests.js";
+import { analysisScriptExtension } from "./analysis-script.js";
 import { analysisSkillExtension } from "./analysis-skills.js";
 
 /**
@@ -71,6 +72,7 @@ export class DurableHost {
     registry.install(workspaceTools);
     registry.install(analysisTools);
     registry.install(analysisTestExtension);
+    registry.install(analysisScriptExtension);
     registry.install(analysisSkillExtension);
     registry.install(projectSkills);
     registry.install(planExtension);

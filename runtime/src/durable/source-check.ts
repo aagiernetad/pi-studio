@@ -50,7 +50,7 @@ async function captureSelectedSources(workspace: ReturnType<typeof createWorkspa
     const overlay = overlays.find(item => item.path === path);
     const file = overlay ?? await workspace.read({ workspaceId: grant.workspaceId, path }, signal);
     bytes += Buffer.byteLength(file.text);
-    if (bytes > 128 * 1024) throw new RuntimeApplicationError("WORKSPACE_FILE_TOO_LARGE", "Test snapshots exceed 128 KiB.");
+    if (bytes > 128 * 1024) throw new RuntimeApplicationError("WORKSPACE_FILE_TOO_LARGE", "Selected snapshots exceed 128 KiB.");
     files.push({ path, text: file.text });
   }
   workspace.authorized(conversationId, input.grantId, signal);
@@ -64,12 +64,24 @@ export async function captureTestSources(workspace: ReturnType<typeof createWork
   workspace.authorized(conversationId, input.grantId, signal);
   return { files, grant };
 }
+/** Capture the fixed run selection without executing it; callers revalidate after capture. */
+export async function captureRunSources(workspace: ReturnType<typeof createWorkspace>, conversationId: number,
+  input: z.infer<typeof runSelection> & { grantId: string }, signal: AbortSignal) {
+  const { files, grant } = await captureSelectedSources(workspace, conversationId, input, signal);
+  workspace.authorized(conversationId, input.grantId, signal);
+  return { files, grant };
+}
+/** Run immutable entry snapshots without any workspace access. */
+export async function runSources(files: { path: string; text: string }[], selection: Pick<z.infer<typeof runSelection>, "entry" | "args" | "format">, signal: AbortSignal) {
+  const report = await isolatedCheck({ files, entry: selection.entry, args: selection.args, format: selection.format }, signal);
+  if (report.exitCode === undefined) throw new RuntimeApplicationError("CHECK_FAILED", "Script runner did not report an exit code.");
+  return report;
+}
 /** Run one explicitly selected entry script on immutable snapshots; no host directory or dependencies. */
 export async function runWorkspaceScript(workspace: ReturnType<typeof createWorkspace>, conversationId: number,
   input: z.infer<typeof runSelection> & { grantId: string }, signal: AbortSignal) {
-  const { files, grant } = await captureSelectedSources(workspace, conversationId, input, signal);
-  const report = await isolatedCheck({ files, entry: input.entry, args: input.args, format: input.format }, signal);
-  if (report.exitCode === undefined) throw new RuntimeApplicationError("CHECK_FAILED", "Script runner did not report an exit code.");
+  const { files, grant } = await captureRunSources(workspace, conversationId, input, signal);
+  const report = await runSources(files, input, signal);
   for (const file of files) {
     const after = await workspace.read({ workspaceId: grant.workspaceId, path: file.path }, signal);
     if (after.text !== file.text) throw new RuntimeApplicationError("WORKSPACE_FILE_CHANGED", "Snapshot source changed during script execution.");

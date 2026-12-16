@@ -969,6 +969,54 @@ test("助手测试与修改建议独立授权，未知发送保留原范围，�
   await delegated.check(); assert.equal(await edits.isChecked(), false);
 }, true));
 
+test("分析助手脚本独立授权，未知发送保留范围，脚本执行记录按纯文本显示", async () => fixture(async page => {
+  await page.evaluate(() => { window.fixture.statuses[1].projectCommandsAvailable = true; });
+  const analysis = page.getByRole('checkbox', { name: '分析助手', exact: true });
+  const script = page.getByRole('checkbox', { name: '允许助手脚本', exact: true });
+  await analysis.check();
+  assert.equal(await script.isChecked(), false); assert.equal(await script.isDisabled(), true);
+  await page.getByRole('button', { name: '会话目录权限', exact: true }).click();
+  const directory = page.getByRole('dialog', { name: '会话目录权限', exact: true });
+  await directory.getByRole('button', { name: '选择目录', exact: true }).click();
+  await directory.getByRole('button', { name: '授权只读访问', exact: true }).click();
+  await directory.getByRole('button', { name: '关闭目录权限', exact: true }).click();
+  await page.waitForFunction(() => !Array.from(document.querySelectorAll('label')).find(label => label.textContent.trim() === '允许助手脚本')?.querySelector('input')?.disabled);
+  assert.equal(await script.isChecked(), false); assert.equal(await script.isDisabled(), false);
+  await script.check();
+  assert.equal(await page.getByRole('checkbox', { name: '隔离测试', exact: true }).isChecked(), false);
+  await page.getByLabel('消息内容').fill('把报表脚本委派给独立助手');
+  await page.evaluate(() => { window.fixture.failSubmitOnce = true; });
+  await page.getByRole('button', { name: '发送消息', exact: true }).click();
+  await page.getByRole('button', { name: '重试同一请求', exact: true }).click();
+  await page.waitForFunction(() => window.fixture.submitArgs.length === 2);
+  await page.getByRole('button', { name: '发送消息', exact: true }).waitFor();
+  const sent = await page.evaluate(() => window.fixture.submitArgs);
+  assert.deepEqual(sent[0], sent[1]); assert.equal(sent[0].analysisCommands, true); assert.equal(sent[0].analysisCommandGrantId, 'grant-1'); assert.equal(sent[0].analysisTests, undefined); assert.equal(sent[0].projectCommands, undefined);
+  await page.evaluate(() => { window.fixture.directoryGrants[1].id = 'new-analysis-script-grant'; });
+  await page.waitForFunction(() => !Array.from(document.querySelectorAll('label')).find(label => label.textContent.trim() === '允许助手脚本')?.querySelector('input').checked);
+  await script.check();
+  await page.evaluate(() => { window.fixture.entries[1] = [
+    { id: 1, kind: 'pi.assistant', data: null, model: [{ role: 'assistant', content: [{ type: 'toolCall', name: 'agent_analyze', arguments: { task: '运行报表 <script>脚本</script>', script: { files: ['scripts/report.mjs', 'data.json'], entry: 'scripts/report.mjs', args: ['a b'], format: 'module' } } }], stopReason: 'toolUse' }] },
+    { id: 2, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'agent_analyze', content: [{ type: 'text', text: JSON.stringify({ status: 'completed', answer: '<img src=x>脚本执行完成', truncated: false, execution: { results: [{ tool: 'snapshot_run_script', isError: false, exitCode: 0, text: '<hello:7>\n<img src=x>输出', truncated: true }], truncated: false, failureReason: null }, scripting: { entry: 'scripts/report.mjs', args: ['a b'], format: 'module', files: [{ path: 'scripts/report.mjs', sha256: 'a'.repeat(64) }, { path: 'data.json', sha256: 'b'.repeat(64) }] }, usage: null }) }] }] },
+    { id: 3, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'agent_analyze', isError: true, content: [{ type: 'text', text: 'WORKSPACE_COMMAND_NOT_ENABLED' }] }] },
+  ]; });
+  await page.getByRole('button', { name: '刷新历史', exact: true }).click();
+  const transcript = page.locator('.transcript-list');
+  await transcript.getByText('本条消息未授权助手脚本，请勾选后重新发送。', { exact: true }).waitFor();
+  assert.match(await transcript.innerText(), /快照脚本 · 已返回（退出码 0）/);
+  assert.match(await transcript.innerText(), /脚本快照（捕获版本）：\n入口：scripts\/report\.mjs\n参数：\["a b"\]\nscripts\/report\.mjs · a{64}\ndata\.json · b{64}/);
+  assert.match(await transcript.innerText(), /<hello:7>/); assert.match(await transcript.innerText(), /执行输出已截断/);
+  assert.equal(await transcript.locator('img').count(), 0); assert.equal(await transcript.locator('script').count(), 0);
+  await transcript.getByText('委派脚本', { exact: true }).click();
+  assert.match(await transcript.locator('.chat-notes pre').innerText(), /脚本快照：\n入口：scripts\/report\.mjs\n参数：\["a b"\]\nscripts\/report\.mjs\ndata\.json/);
+  for (const theme of ['light', 'dark']) {
+    await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, theme); await page.setViewportSize({ width: 390, height: 844 });
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true); assert.equal(await script.isVisible(), true);
+  }
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await analysis.uncheck(); await analysis.check(); assert.equal(await script.isChecked(), false);
+}, true));
+
 test("项目技能可与分析助手配合委派文档快照并按纯文本显示", async () => fixture(async page => {
   const chat = page.locator('.chat-panel');
   const skills = chat.getByRole('checkbox', { name: '项目技能', exact: true });

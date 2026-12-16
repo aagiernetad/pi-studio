@@ -70,7 +70,7 @@ function modelText(value: unknown): string | null {
           ANALYSIS_INPUT_TOO_LARGE: "分析任务与文件内容超过 16 KiB，请缩小范围或提供相关片段。", WORKSPACE_NOT_AUTHORIZED: "文件分析需要重新授权目录并重新发送消息。",
           WORKSPACE_PATH_DENIED: "分析文件路径不可用，请选择授权目录中的非隐藏文件。", WORKSPACE_FILE_CHANGED: "文件在交付分析前已变化，请重新读取后再试。",
           WORKSPACE_FILE_UNSUPPORTED: "分析只支持受限的 UTF-8 文本文件。", WORKSPACE_FILE_TOO_LARGE: "分析文件过大，请提供相关片段。", WORKSPACE_CHANGED: "工作目录已变化，请重新授权并发送消息。", INVALID_PARAMS: "分析任务或文件选择无效。",
-          WORKSPACE_TEST_NOT_ENABLED: "本条消息未授权助手测试，请勾选后重新发送。", CHECK_UNAVAILABLE: "助手测试需要可用的 Windows 隔离环境。",
+          WORKSPACE_TEST_NOT_ENABLED: "本条消息未授权助手测试，请勾选后重新发送。", WORKSPACE_COMMAND_NOT_ENABLED: "本条消息未授权助手脚本，请勾选后重新发送。", CHECK_UNAVAILABLE: "助手测试或脚本需要可用的 Windows 隔离环境。",
           SKILLS_NOT_ENABLED: "本条消息未启用项目技能，请勾选后重新发送。", SKILL_TOO_LARGE: "技能文档超过 16 KiB，请缩小范围后重新委派。", SKILL_READ_FAILED: "技能文档读取失败，请检查所选文档后重新委派。" };
         if (errors[raw]) { text.push(errors[raw]); continue; }
       }
@@ -109,6 +109,7 @@ function modelText(value: unknown): string | null {
             const execution = value.execution && typeof value.execution === "object" ? value.execution as Record<string, unknown> : null;
             const computation = execution ?? (value.computation && typeof value.computation === "object" ? value.computation as Record<string, unknown> : null);
             const testing = value.testing && typeof value.testing === "object" ? value.testing as Record<string, unknown> : null;
+            const scripting = value.scripting && typeof value.scripting === "object" ? value.scripting as Record<string, unknown> : null;
             const skills = value.skills && typeof value.skills === "object" ? value.skills as Record<string, unknown> : null;
             const proposal = value.proposal && typeof value.proposal === "object" ? value.proposal as Record<string, unknown> : null;
             const proposalTest = value.proposalTest && typeof value.proposalTest === "object" ? value.proposalTest as Record<string, unknown> : null;
@@ -126,7 +127,7 @@ function modelText(value: unknown): string | null {
             const results = computation && Array.isArray(computation.results) ? computation.results.flatMap(result => {
               if (!result || typeof result.tool !== "string" || typeof result.text !== "string") return [];
               const candidate = result.candidate && typeof result.candidate.path === "string" && typeof result.candidate.sha256 === "string" ? result.candidate : null;
-              const label = result.tool === "snapshot_test" ? candidate ? "候选测试" : "快照测试" : result.tool === "snapshot_propose_edit" ? "生成修改建议" : result.tool === "snapshot_propose_create" ? "生成新建建议" : result.tool;
+              const label = result.tool === "snapshot_test" ? candidate ? "候选测试" : "快照测试" : result.tool === "snapshot_run_script" ? "快照脚本" : result.tool === "snapshot_propose_edit" ? "生成修改建议" : result.tool === "snapshot_propose_create" ? "生成新建建议" : result.tool;
               return [`${label} · ${result.isError ? "执行失败" : "已返回"}${typeof result.exitCode === "number" ? `（退出码 ${result.exitCode}）` : ""}` +
                 (candidate ? `\n候选版本：${candidate.path} · ${candidate.sha256}` : "") + `\n${result.text}${result.truncated ? execution ? "\n（执行输出已截断）" : "\n（计算输出已截断）" : ""}`];
             }) : [];
@@ -146,6 +147,9 @@ function modelText(value: unknown): string | null {
               (typeof usage?.costUsd === "number" && usage.costUsd > 0 ? ` · 参考费用 $${usage.costUsd.toFixed(6)}` : "") +
               (Array.isArray(value.files) ? "\n文件快照：\n" + value.files.flatMap(file => file && typeof file.path === "string" && typeof file.sha256 === "string" ? [file.path + " · " + file.sha256] : []).join("\n") : "") +
               (testing && Array.isArray(testing.files) ? "\n测试快照（捕获版本）：\n" + testing.files.flatMap(file => file && typeof file.path === "string" && typeof file.sha256 === "string" ? [file.path + " · " + file.sha256] : []).join("\n") : "") +
+              (scripting && typeof scripting.entry === "string" && Array.isArray(scripting.files) ? "\n脚本快照（捕获版本）：\n入口：" + scripting.entry +
+                (Array.isArray(scripting.args) && scripting.args.length ? "\n参数：" + JSON.stringify(scripting.args.flatMap(arg => typeof arg === "string" ? [arg] : [])) : "") +
+                "\n" + scripting.files.flatMap(file => file && typeof file.path === "string" && typeof file.sha256 === "string" ? [file.path + " · " + file.sha256] : []).join("\n") : "") +
               (skills && Array.isArray(skills.documents) ? "\n技能快照（捕获版本）：\n" + skills.documents.flatMap(file => file && typeof file.name === "string" && typeof file.path === "string" && typeof file.sha256 === "string" ? [`.agents/skills/${file.name}/${file.path} · ${file.sha256}`] : []).join("\n") : "")); continue;
           }
           if (record.toolName === "workspace_search" && Array.isArray(value.matches)) {
@@ -225,16 +229,21 @@ function toolCalls(value: unknown): { code: string; language: string }[] {
       if (part.name === "agent_analyze") {
         const files = args && typeof args === "object" && "files" in args && Array.isArray(args.files) ? args.files : null;
         const testing = args && typeof args === "object" && "test" in args && args.test && typeof args.test === "object" ? args.test : null;
+        const script = args && typeof args === "object" && "script" in args && args.script && typeof args.script === "object" ? args.script : null;
+        const scriptFiles = script && "files" in script && Array.isArray(script.files) ? script.files : [];
         const skill = args && typeof args === "object" && "skill" in args && args.skill && typeof args.skill === "object" ? args.skill : null;
         const documents = skill && "documents" in skill && Array.isArray(skill.documents) ? skill.documents : [];
         const references = documents.flatMap((document: unknown) => document && typeof document === "object" && "name" in document && typeof document.name === "string"
           ? [".agents/skills/" + document.name + "/" + ("path" in document && typeof document.path === "string" ? document.path : "SKILL.md")] : []);
-        const scopes = [...(files && files.length ? ["文件"] : []), ...(testing ? ["测试"] : []), ...(references.length ? ["技能"] : [])];
+        const scopes = [...(files && files.length ? ["文件"] : []), ...(testing ? ["测试"] : []), ...(script ? ["脚本"] : []), ...(references.length ? ["技能"] : [])];
         const language = scopes.length === 0 || (scopes.length === 1 && scopes[0] === "文件") ? "委派分析"
-          : "委派" + (scopes.length === 1 ? scopes[0] : scopes.length === 2 ? scopes[0] + "与" + scopes[1] : scopes[0] + "、" + scopes[1] + "与" + scopes[2]);
+          : "委派" + (scopes.length === 1 ? scopes[0] : scopes.length === 2 ? scopes[0] + "与" + scopes[1] : scopes.slice(0, -1).join("、") + "与" + scopes[scopes.length - 1]);
+        const scriptArgs = script && "args" in script && Array.isArray(script.args) ? script.args.filter((arg: unknown) => typeof arg === "string") : [];
         return args && typeof args === "object" && "task" in args && typeof args.task === "string" ? [{ code: args.task +
           (files && files.length ? "\n\n文件快照：\n" + files.filter((path: unknown) => typeof path === "string").join("\n") : "") +
           (testing && "files" in testing && Array.isArray(testing.files) ? "\n\n测试快照：\n" + testing.files.filter((path: unknown) => typeof path === "string").join("\n") : "") +
+          (script && "entry" in script && typeof script.entry === "string" ? "\n\n脚本快照：\n入口：" + script.entry + (scriptArgs.length ? "\n参数：" + JSON.stringify(scriptArgs) : "") +
+            (scriptFiles.length ? "\n" + scriptFiles.filter((path: unknown) => typeof path === "string").join("\n") : "") : "") +
           (references.length ? "\n\n技能快照：\n" + references.join("\n") : ""), language }] : [];
       }
       if (part.name === "workspace_search") {

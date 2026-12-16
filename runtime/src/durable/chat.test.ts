@@ -119,7 +119,7 @@ async function fixture(context: TestContext) {
     finishThinking() { finishThinking(); },
     setScript(code: string, repeat = false, tool: "codemode" | "python" = "codemode") { script = code; repeatScript = repeat; scriptRounds = Infinity; scriptTool = tool; toolArguments = null; },
     setScriptRounds(code: string, rounds: number) { script = code; repeatScript = true; scriptRounds = rounds; scriptTool = "codemode"; toolArguments = null; },
-    setTool(name: "update_plan" | "agent_analyze" | "skill_list" | "skill_read" | "workspace_list" | "workspace_read" | "workspace_search" | "workspace_propose_edit" | "workspace_propose_create" | "workspace_propose_batch" | "workspace_check" | "workspace_test" | "workspace_run_script", args: Record<string, unknown>, repeat = false) { script = ""; repeatScript = repeat; scriptRounds = Infinity; scriptTool = name; toolArguments = args; },
+    setTool(name: "update_plan" | "agent_analyze" | "skill_list" | "skill_read" | "workspace_list" | "workspace_read" | "workspace_search" | "workspace_propose_edit" | "workspace_propose_create" | "workspace_propose_batch" | "workspace_check" | "workspace_test" | "workspace_run_script" | "snapshot_run_script" | "snapshot_script_read", args: Record<string, unknown>, repeat = false) { script = ""; repeatScript = repeat; scriptRounds = Infinity; scriptTool = name; toolArguments = args; },
     setTools(tools: typeof toolSequence) { toolSequence.splice(0, toolSequence.length, ...tools); script = null; },
     async pendingChange() {
       const deadline = Date.now() + 5000;
@@ -946,6 +946,123 @@ test("computation worker stops at its native turn limit, cascades cancellation a
   f.setTools([{ name: "agent_analyze", args: { task: "取消后重新计算" } }, { name: "python", args: { code: "print(42)" } }]);
   const next = await f.request("conversation.chat.submit", { ...f.input(), analysis: true, analysisCompute: true }); assert.ok(next.success); assert.equal((await f.settled(next.result.submissionId)).status, "done");
   assert.match(JSON.stringify(f.calls.at(-1)?.messages), /42/);
+});
+
+test("delegated script worker runs one fixed captured script and recovers saved results after source changes", { timeout: 30_000 }, async context => {
+  const f = await fixture(context);
+  const root = join(f.directory, "worker-script"); await mkdir(root);
+  const reportSource = "import { wrap } from '../lib/wrap.mjs'; import fs from 'node:fs'; const data = JSON.parse(fs.readFileSync(new URL('../data.json', import.meta.url), 'utf8')); console.log(wrap(process.argv[2] + ':' + data.value)); // script-body-not-in-context";
+  const wrapSource = "export const wrap = value => '<' + value + '>'; // wrap-body-not-in-context";
+  const dataSource = '{"value":7}';
+  const readmeSource = "readme-evidence-for-combined-file-snapshot";
+  await mkdir(join(root, "scripts")); await mkdir(join(root, "lib"));
+  await writeFile(join(root, "README.md"), readmeSource);
+  await writeFile(join(root, "scripts", "report.mjs"), reportSource);
+  await writeFile(join(root, "lib", "wrap.mjs"), wrapSource);
+  await writeFile(join(root, "data.json"), dataSource);
+  const opened = await f.request("workspace.open", { path: root }); assert.ok(opened.success);
+  const workspaceId = (opened.result.workspace as { id: string }).id;
+  const allowed = await f.request("conversation.workspace.authorize", { conversationId: f.conversation.id, workspaceId }); assert.ok(allowed.success);
+  const grantId = (allowed.result.grant as { id: string }).id;
+  const script = { files: ["scripts/report.mjs", "lib/wrap.mjs", "data.json"], entry: "scripts/report.mjs", args: ["hello"], format: "module" };
+  const input = { ...f.input("委派固定项目脚本"), analysis: true, analysisCommands: true, analysisCommandGrantId: grantId };
+  if (!canCheckSource()) { const unavailable = await f.request("conversation.chat.submit", input); assert.ok(!unavailable.success && unavailable.error.code === "CHECK_UNAVAILABLE"); return; }
+  f.setMode("slow"); f.setTools([{ name: "agent_analyze", args: { task: "运行选定脚本并报告实际结果。", grantId, script } }, { name: "snapshot_run_script", args: {} }]);
+  const submitted = await f.request("conversation.chat.submit", input); assert.ok(submitted.success);
+  const deadline = Date.now() + 5000;
+  while (f.calls.length < 3) { assert.ok(Date.now() < deadline, "delegated script worker reaches the fixed snapshot tool"); await new Promise(resolve => setTimeout(resolve, 10)); }
+  const [child] = await f.children(); assert.ok(child);
+  const agent = await f.host.harness.snapshot(AgentDoc, child.id, BACKGROUND_CONTEXT);
+  assert.deepEqual(agent?.tools, ["snapshot_run_script", "snapshot_script_read"]); assert.deepEqual(agent?.extensions, ["analysis-script"]); assert.equal(agent?.maxTurns, 3);
+  assert.equal(f.host.workspace.authorization(child.id), null);
+  assert.equal(JSON.stringify(f.calls[0]?.tools).includes('"snapshot_run_script"'), false); assert.equal(JSON.stringify(f.calls[0]?.tools).includes('"workspace_run_script"'), false);
+  for (const marker of ["script-body-not-in-context", "wrap-body-not-in-context", root]) assert.equal(JSON.stringify(f.calls[1]?.messages).includes(marker), false, "only a manifest is automatically offered to the child model");
+  await f.request("conversation.workspace.revoke", { conversationId: f.conversation.id, grantId });
+  await writeFile(join(root, "scripts", "report.mjs"), "changed-script-after-capture"); await rm(join(root, "data.json"));
+  f.setMode("success"); await f.reopen(); assert.equal((await f.settled(submitted.result.submissionId)).status, "done");
+  assert.deepEqual((await f.children()).map(item => item.id), [child.id]);
+  const restored = await f.host.conversation(child.id); assert.ok(restored);
+  const entries = await restored.entries({}, 20, undefined, BACKGROUND_CONTEXT);
+  assert.equal(entries.items.filter(entry => entry.kind === "pi.tool-result").length, 1, "saved script output is not executed again");
+  assert.equal(entries.items.filter(entry => entry.kind === "studio.analysis-script").length, 1);
+  function lastReport() { return JSON.parse((f.calls.at(-1)?.messages as { role: string; content: string }[]).filter(message => message.role === "tool").at(-1)!.content); }
+  const report = lastReport();
+  assert.equal(report.status, "completed");
+  assert.equal(report.execution.results.length, 1); assert.equal(report.execution.results[0].tool, "snapshot_run_script");
+  assert.equal(report.execution.results[0].exitCode, 0); assert.equal(report.execution.results[0].isError, false); assert.match(report.execution.results[0].text, /<hello:7>/);
+  assert.deepEqual(report.scripting, { entry: "scripts/report.mjs", args: ["hello"], format: "module", files: [
+    { path: "scripts/report.mjs", sha256: createHash("sha256").update(reportSource).digest("hex") },
+    { path: "lib/wrap.mjs", sha256: createHash("sha256").update(wrapSource).digest("hex") },
+    { path: "data.json", sha256: createHash("sha256").update(dataSource).digest("hex") },
+  ] });
+  assert.equal(JSON.stringify(f.calls).includes("changed-script-after-capture"), false);
+  const duplicate = await f.request("conversation.chat.submit", input); assert.ok(duplicate.success && duplicate.result.submissionId === submitted.result.submissionId);
+  const conflict = await f.request("conversation.chat.submit", { ...input, analysisCommands: false, analysisCommandGrantId: undefined }); assert.ok(!conflict.success && conflict.error.code === "REQUEST_ID_CONFLICT");
+  await writeFile(join(root, "scripts", "report.mjs"), reportSource); await writeFile(join(root, "data.json"), dataSource);
+  const reopened = await f.request("workspace.open", { path: root }); assert.ok(reopened.success);
+  const nextGrant = await f.request("conversation.workspace.authorize", { conversationId: f.conversation.id, workspaceId: (reopened.result.workspace as { id: string }).id }); assert.ok(nextGrant.success);
+  const nextId = (nextGrant.result.grant as { id: string }).id;
+  const baseline = f.calls.length;
+  f.setMode("slow"); f.setTools([
+    { name: "agent_analyze", args: { task: "结合文件证据读取固定源码并只运行该脚本。", grantId: nextId, files: ["README.md"], script } },
+    { name: "snapshot_script_read", args: { path: "scripts/report.mjs", startLine: 1, lineCount: 1 } },
+    { name: "snapshot_script_read", args: { path: "../outside.mjs" } },
+    { name: "snapshot_run_script", args: { files: ["data.json"] } },
+    { name: "snapshot_run_script", args: {} },
+  ]);
+  const inspected = await f.request("conversation.chat.submit", { ...f.input("读取并运行固定脚本"), analysis: true, analysisRounds: 6, analysisCommands: true, analysisCommandGrantId: nextId }); assert.ok(inspected.success);
+  const inspectedDeadline = Date.now() + 5000;
+  while (f.calls.length < baseline + 6 && Date.now() < inspectedDeadline) await new Promise(resolve => setTimeout(resolve, 10));
+  await f.request("conversation.workspace.revoke", { conversationId: f.conversation.id, grantId: nextId });
+  f.setMode("success"); f.setTools([]); await f.reopen(); assert.equal((await f.settled(inspected.result.submissionId)).status, "done");
+  const snapshotCalls = JSON.stringify(f.calls.slice(baseline));
+  assert.ok(snapshotCalls.includes("script-body-not-in-context"), "snapshot_script_read serves captured source lines only");
+  assert.ok(snapshotCalls.includes(readmeSource), "ordinary file evidence combines with the independent script snapshot");
+  assert.ok(snapshotCalls.includes("SNAPSHOT_NOT_CAPTURED"));
+  const inspectedReport = lastReport();
+  const scriptResults = inspectedReport.execution.results.filter((result: { tool: string }) => result.tool === "snapshot_run_script");
+  assert.equal(scriptResults.length, 2);
+  assert.ok(scriptResults.some((result: { exitCode?: number; isError: boolean }) => result.exitCode === 0 && !result.isError));
+  assert.ok(scriptResults.some((result: { isError: boolean; text: string }) => result.isError && /Validation failed|INVALID_PARAMS/.test(result.text)), "snapshot_run_script accepts no widening arguments");
+});
+
+test("delegated scripts require separate consent and reject widened capture scope", { timeout: 30_000 }, async context => {
+  const f = await fixture(context);
+  const root = join(f.directory, "worker-script-scope"); await mkdir(root);
+  const scriptSource = "console.log('scoped-script-output');";
+  const testSource = "import test from 'node:test'; import assert from 'node:assert/strict'; test('scope', () => assert.equal(1, 1));";
+  await writeFile(join(root, "report.mjs"), scriptSource); await writeFile(join(root, "data.json"), '{"value":1}'); await writeFile(join(root, "case.test.mjs"), testSource);
+  const opened = await f.request("workspace.open", { path: root }); assert.ok(opened.success);
+  const allowed = await f.request("conversation.workspace.authorize", { conversationId: f.conversation.id, workspaceId: (opened.result.workspace as { id: string }).id }); assert.ok(allowed.success);
+  const grantId = (allowed.result.grant as { id: string }).id;
+  const script = { files: ["report.mjs", "data.json"], entry: "report.mjs", args: ["one"], format: "module" };
+  for (const invalid of [
+    { ...f.input(), analysis: true, analysisCommands: true },
+    { ...f.input(), analysisCommands: true, analysisCommandGrantId: grantId, analysis: false },
+    { ...f.input(), analysis: true, analysisCommands: false, analysisCommandGrantId: grantId },
+  ]) { const response = await f.request("conversation.chat.submit", invalid); assert.ok(!response.success && response.error.code === "INVALID_PARAMS"); }
+  const stale = await f.request("conversation.chat.submit", { ...f.input(), analysis: true, analysisCommands: true, analysisCommandGrantId: randomUUID() }); assert.ok(!stale.success && stale.error.code === "WORKSPACE_NOT_AUTHORIZED");
+  if (!canCheckSource()) return;
+  const full = { ...f.input("委派脚本范围校验"), analysis: true };
+  async function fail(args: Record<string, unknown>, consents: Record<string, unknown> = {}) {
+    f.setTool("agent_analyze", { task: "按契约运行固定脚本。", grantId, ...args });
+    const response = await f.request("conversation.chat.submit", { ...full, requestId: randomUUID(), ...consents }); assert.ok(response.success); await f.settled(response.result.submissionId);
+    assert.equal((await f.children()).length, 0);
+    return (f.calls.at(-1)?.messages as { role: string; content: string }[]).filter(message => message.role === "tool").at(-1)!.content;
+  }
+  assert.equal(await fail({ script }), "WORKSPACE_COMMAND_NOT_ENABLED");
+  assert.equal(await fail({ script }, { analysisTests: true, analysisTestGrantId: grantId }), "WORKSPACE_COMMAND_NOT_ENABLED");
+  assert.equal(await fail({ script, test: { files: ["case.test.mjs"], tests: ["case.test.mjs"], format: "module" } }, { analysisCommands: true, analysisCommandGrantId: grantId }), "WORKSPACE_TEST_NOT_ENABLED");
+  assert.equal(await fail({ script, skill: { documents: [{ name: "review" }] } }, { analysisCommands: true, analysisCommandGrantId: grantId }), "SKILLS_NOT_ENABLED");
+  const consent = { analysisCommands: true, analysisCommandGrantId: grantId };
+  for (const [badScript, pattern] of [
+    [{ files: ["report.mjs", "REPORT.MJS"], entry: "report.mjs" }, /Validation failed|INVALID_PARAMS/],
+    [{ files: ["case.test.mjs"], entry: "case.test.mjs" }, /Validation failed|INVALID_PARAMS/],
+    [{ files: ["report.mjs"], entry: "data.json" }, /Validation failed|INVALID_PARAMS/],
+    [{ files: ["report.mjs"], entry: "report.mjs", args: ["bad\narg"] }, /Validation failed|INVALID_PARAMS/],
+    [{ files: ["report.mjs"], entry: "report.mjs", args: ["x".repeat(201)] }, /Validation failed|INVALID_PARAMS/],
+  ] as const) assert.match(await fail({ script: badScript }, consent), pattern);
+  assert.equal(await fail({ script: { ...script, files: ["report.mjs", "missing.mjs"] } }, consent), "ANALYSIS_FAILED");
 });
 
 test("delegated tests worker runs only captured snapshots, reports real exits and recovers saved results after source changes", { timeout: 30_000 }, async context => {

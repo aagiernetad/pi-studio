@@ -74,7 +74,7 @@ export function prepareSnapshotCreate(snapshot: z.infer<typeof TestSnapshot>, in
   return { proposal };
 }
 
-const SnapshotRead = z.object({ path: z.string().min(1).max(240),
+export const SnapshotRead = z.object({ path: z.string().min(1).max(240),
   startLine: z.number().int().min(1).default(1), lineCount: z.number().int().min(1).max(120).default(60) }).strict();
 
 function clipText(text: string, maxChars: number) {
@@ -83,10 +83,11 @@ function clipText(text: string, maxChars: number) {
   return { text: text.slice(0, end), truncated: end < text.length };
 }
 
-/** Pure read over immutable captured test sources; no workspace or current file access. */
-export function readCapturedTestFile(snapshot: z.infer<typeof TestSnapshot>, input: z.infer<typeof SnapshotRead>) {
-  const source = snapshot.sources.find(file => file.path === input.path);
-  if (!source) throw new RuntimeApplicationError("SNAPSHOT_NOT_CAPTURED", "Test file was not captured for this delegation.");
+/** Pure read over immutable captured sources; no workspace or current file access. */
+export function readCapturedSnapshotSource(sources: { path: string; text: string }[], input: z.infer<typeof SnapshotRead>,
+  missingMessage = "File was not captured for this delegation.") {
+  const source = sources.find(file => file.path === input.path);
+  if (!source) throw new RuntimeApplicationError("SNAPSHOT_NOT_CAPTURED", missingMessage);
   const lines = source.text.split(/\r\n|\n|\r/);
   if (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
   if (input.startLine > lines.length) throw new RuntimeApplicationError("INVALID_PARAMS", "Start line is past the captured file.");
@@ -105,6 +106,9 @@ export function readCapturedTestFile(snapshot: z.infer<typeof TestSnapshot>, inp
     startLine: input.startLine, endLine, totalLines: lines.length, text: selected.join("\n"),
     truncated: nextStartLine !== null || lineTruncated, lineTruncated, nextStartLine };
 }
+export function readCapturedTestFile(snapshot: z.infer<typeof TestSnapshot>, input: z.infer<typeof SnapshotRead>) {
+  return readCapturedSnapshotSource(snapshot.sources, input, "Test file was not captured for this delegation.");
+}
 
 export function describeTestSnapshot(snapshot: z.infer<typeof TestSnapshot>) {
   return { tests: snapshot.selection.tests, format: snapshot.selection.format,
@@ -121,7 +125,7 @@ export const analysisTestExtension = defineExtension({ name: "analysis-tests", t
     try {
       const input = SnapshotTest.parse(args);
       const snapshot = await api.commit(async tx => {
-        const entries = (await tx.scanEntries({ conversationId: api.conversationId, order: "ascending" }, 4)).items;
+        const entries = (await tx.scanEntries({ conversationId: api.conversationId, order: "ascending" }, 6)).items;
         const entry = entries.find(item => item.kind === "studio.analysis-tests");
         if (!entry) throw new RuntimeApplicationError("WORKSPACE_TEST_NOT_ENABLED", "No delegated test snapshots.");
         return TestSnapshot.parse(entry.data);
@@ -158,7 +162,7 @@ export const analysisTestExtension = defineExtension({ name: "analysis-tests", t
     try {
       const input = SnapshotRead.parse(args);
       const snapshot = await api.commit(async tx => {
-        const entries = (await tx.scanEntries({ conversationId: api.conversationId, order: "ascending" }, 4)).items;
+        const entries = (await tx.scanEntries({ conversationId: api.conversationId, order: "ascending" }, 6)).items;
         const entry = entries.find(item => item.kind === "studio.analysis-tests");
         if (!entry) throw new RuntimeApplicationError("SNAPSHOT_NOT_CAPTURED", "No delegated test snapshots.");
         return TestSnapshot.parse(entry.data);
@@ -178,7 +182,7 @@ export const analysisTestExtension = defineExtension({ name: "analysis-tests", t
     try {
       const input = SnapshotCreate.parse(args);
       const snapshot = await api.commit(async tx => {
-        const entries = (await tx.scanEntries({ conversationId: api.conversationId, order: "ascending" }, 4)).items;
+        const entries = (await tx.scanEntries({ conversationId: api.conversationId, order: "ascending" }, 6)).items;
         const entry = entries.find(item => item.kind === "studio.analysis-tests");
         const saved = entry ? TestSnapshot.parse(entry.data) : undefined;
         if (!saved?.allowEdits) throw new RuntimeApplicationError("ANALYSIS_EDITS_NOT_ENABLED", "Proposal consent is required.");
@@ -201,7 +205,7 @@ export const analysisTestExtension = defineExtension({ name: "analysis-tests", t
     try {
       const input = SnapshotEdit.parse(args);
       const snapshot = await api.commit(async tx => {
-        const entries = (await tx.scanEntries({ conversationId: api.conversationId, order: "ascending" }, 4)).items;
+        const entries = (await tx.scanEntries({ conversationId: api.conversationId, order: "ascending" }, 6)).items;
         const entry = entries.find(item => item.kind === "studio.analysis-tests");
         const saved = entry ? TestSnapshot.parse(entry.data) : undefined;
         if (!saved?.allowEdits) throw new RuntimeApplicationError("ANALYSIS_EDITS_NOT_ENABLED", "Proposal consent is required.");
