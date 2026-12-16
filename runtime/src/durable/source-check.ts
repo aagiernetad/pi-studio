@@ -77,18 +77,31 @@ export async function runSources(files: { path: string; text: string }[], select
   if (report.exitCode === undefined) throw new RuntimeApplicationError("CHECK_FAILED", "Script runner did not report an exit code.");
   return report;
 }
-/** Run one explicitly selected entry script on immutable snapshots; no host directory or dependencies. */
-export async function runWorkspaceScript(workspace: ReturnType<typeof createWorkspace>, conversationId: number,
-  input: z.infer<typeof runSelection> & { grantId: string }, signal: AbortSignal) {
-  const { files, grant } = await captureRunSources(workspace, conversationId, input, signal);
+/** Revalidate an approved capture, execute it once, then verify the source files did not change. */
+export async function runCapturedWorkspaceScript(workspace: ReturnType<typeof createWorkspace>, conversationId: number,
+  input: z.infer<typeof runSelection> & { grantId: string }, files: { path: string; text: string }[], signal: AbortSignal) {
+  const grant = workspace.authorized(conversationId, input.grantId, signal);
+  for (const file of files) {
+    workspace.authorized(conversationId, input.grantId, signal);
+    const before = await workspace.read({ workspaceId: grant.workspaceId, path: file.path }, signal);
+    if (before.text !== file.text) throw new RuntimeApplicationError("WORKSPACE_FILE_CHANGED", "Snapshot source changed before script execution.");
+  }
+  workspace.authorized(conversationId, input.grantId, signal);
   const report = await runSources(files, input, signal);
   for (const file of files) {
+    workspace.authorized(conversationId, input.grantId, signal);
     const after = await workspace.read({ workspaceId: grant.workspaceId, path: file.path }, signal);
     if (after.text !== file.text) throw new RuntimeApplicationError("WORKSPACE_FILE_CHANGED", "Snapshot source changed during script execution.");
   }
   workspace.authorized(conversationId, input.grantId, signal);
   return { entry: input.entry, args: input.args, format: input.format,
     files: files.map(file => ({ path: file.path, sha256: createHash("sha256").update(file.text).digest("hex") })), ...report, exitCode: report.exitCode };
+}
+/** Run one explicitly selected entry script on immutable snapshots; no host directory or dependencies. */
+export async function runWorkspaceScript(workspace: ReturnType<typeof createWorkspace>, conversationId: number,
+  input: z.infer<typeof runSelection> & { grantId: string }, signal: AbortSignal) {
+  const { files } = await captureRunSources(workspace, conversationId, input, signal);
+  return runCapturedWorkspaceScript(workspace, conversationId, input, files, signal);
 }
 /** Read and revalidate the same bounded snapshots for model tests and proposal review. */
 export async function testWorkspace(workspace: ReturnType<typeof createWorkspace>, conversationId: number,

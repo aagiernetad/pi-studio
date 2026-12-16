@@ -465,11 +465,14 @@ pre,code,kbd { font-family:var(--mono-font); }
 .chat-file-references > .error { width:100%; font-size:12px; }
 .chat-file-manifest > div { display:flex; flex-direction:column; gap:3px; margin-top:8px; overflow-wrap:anywhere; }
 .chat-file-manifest code { color:var(--muted); font-size:10px; }
-.file-change { display:flex; flex-wrap:wrap; align-items:center; gap:8px; padding:6px 0 10px; font-size:12px; }
-.file-change-path { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:50%; color:var(--accent); }
+.file-change, .script-approval { display:flex; flex-wrap:wrap; align-items:center; gap:8px; padding:6px 0 10px; font-size:12px; }
+.file-change-path, .script-approval-entry { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:50%; color:var(--accent); }
 .file-change-dialog { inset:0; margin:auto; width:800px; max-height:calc(100vh - 24px); }
 .file-change-dialog header strong { overflow-wrap:anywhere; min-width:0; }
 .file-change-dialog footer { flex-wrap:wrap; align-items:center; }
+.script-approval-preview dd { overflow-wrap:anywhere; }
+.script-approval-preview .chat-notes { margin-top:8px; min-width:0; }
+.script-approval-preview .transcript-content { max-height:32vh; overflow:auto; }
 .batch-file-diffs { display:grid; gap:12px; }
 .batch-file-diff { border-top:1px solid var(--border); padding-top:10px; min-width:0; }
 .batch-file-diff h4 { margin:0 0 6px; overflow-wrap:anywhere; }

@@ -22,7 +22,7 @@ import { createAnalysisExtension } from "./analysis.js";
 import { planExtension } from "./plan.js";
 import { createProjectSkills } from "./skills.js";
 import { analysisTestExtension } from "./analysis-tests.js";
-import { analysisScriptExtension } from "./analysis-script.js";
+import { createAnalysisScriptExtension } from "./analysis-script.js";
 import { analysisSkillExtension } from "./analysis-skills.js";
 
 /**
@@ -65,7 +65,8 @@ export class DurableHost {
     const sandbox = createSandbox();
     const workspace = createWorkspace();
     const workspaceTools = createWorkspaceTools(workspace);
-    const analysisTools = createAnalysisExtension(workspace, sandbox.extension);
+    const analysisScriptExtension = createAnalysisScriptExtension(workspace);
+    const analysisTools = createAnalysisExtension(workspace, sandbox.extension, analysisScriptExtension);
     const projectSkills = createProjectSkills(workspace);
     const registry = createRegistry();
     registry.install(sandbox.extension);

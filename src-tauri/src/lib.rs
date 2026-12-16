@@ -439,6 +439,32 @@ async fn conversation_workspace_decide(
 }
 
 #[tauri::command]
+async fn conversation_workspace_command(
+    state: State<'_, RuntimeState>,
+    input: Value,
+) -> Result<Value, String> {
+    call_runtime(
+        state.client.clone(),
+        "conversation.workspace.command",
+        input,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn conversation_workspace_command_decide(
+    state: State<'_, RuntimeState>,
+    input: Value,
+) -> Result<Value, String> {
+    call_runtime(
+        state.client.clone(),
+        "conversation.workspace.command.decide",
+        input,
+    )
+    .await
+}
+
+#[tauri::command]
 async fn conversation_chat_submit(
     state: State<'_, RuntimeState>,
     input: Value,
@@ -603,6 +629,8 @@ pub fn run() {
             conversation_workspace_change,
             conversation_workspace_check,
             conversation_workspace_decide,
+            conversation_workspace_command,
+            conversation_workspace_command_decide,
             conversation_chat_resume,
             conversation_context_compact,
             conversation_context_reset,

@@ -47,6 +47,8 @@ const DecideParams = ChangeParams.extend({
   approved: z.boolean(),
   feedback: z.string().trim().min(1).max(1000).regex(/^[^\x00-\x08\x0b\x0c\x0e-\x1f\x7f]*$/).optional(),
 }).refine(input => !input.approved || input.feedback === undefined);
+const CommandParams = ConversationParams.extend({ commandId: z.uuid() });
+const DecideCommandParams = CommandParams.extend({ approved: z.boolean() });
 const ActivityParams = z.object({ conversationIds: z.array(z.number().int().positive()).min(1).max(100)
   .refine(ids => new Set(ids).size === ids.length) }).strict();
 
@@ -133,6 +135,18 @@ export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: Dur
     const input = params(DecideParams, request.params);
     const conversation = await visible(input.conversationId);
     const result = host.workspace.decideChange(conversation.id, input.changeId, input.approved, context.signal, input.feedback);
+    context.emit("conversation.workspace.changed", { conversationId: conversation.id });
+    return result;
+  });
+  registry.register("conversation.workspace.command", async (request, context) => {
+    const input = params(CommandParams, request.params);
+    const conversation = await visible(input.conversationId);
+    return host.workspace.runPreview(conversation.id, input.commandId, context.signal);
+  });
+  registry.register("conversation.workspace.command.decide", async (request, context) => {
+    const input = params(DecideCommandParams, request.params);
+    const conversation = await visible(input.conversationId);
+    const result = host.workspace.decideRunApproval(conversation.id, input.commandId, input.approved, context.signal);
     context.emit("conversation.workspace.changed", { conversationId: conversation.id });
     return result;
   });
@@ -370,7 +384,7 @@ export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: Dur
       const items = [];
       for (const id of conversationIds) {
         context.signal.throwIfAborted();
-        const state = await readChatState(tx, id as ConversationId, host.workspace.changeState(id));
+        const state = await readChatState(tx, id as ConversationId, host.workspace.changeState(id), host.workspace.runApprovalState(id));
         items.push(state.activity);
       }
       return { items };
@@ -382,7 +396,8 @@ export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: Dur
     const conversation = await visible(conversationId);
     return host.harness.commit(async (tx) => {
       const fileChange = host.workspace.changeState(conversation.id);
-      const { activity, live, content, compaction, latest, contextReset } = await readChatState(tx, conversation.id, fileChange);
+      const scriptApproval = host.workspace.runApprovalState(conversation.id);
+      const { activity, live, content, compaction, latest, contextReset } = await readChatState(tx, conversation.id, fileChange, scriptApproval);
       const agent = await tx.doc(AgentDoc, conversation.id);
       const toolsEnabled = Array.isArray(agent.tools) && agent.tools.length > 0;
       const plan = await tx.doc(PlanDoc, conversation.id);
@@ -404,6 +419,7 @@ export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: Dur
         workspace: host.workspace.state().workspace,
         workspaceGrant: host.workspace.authorization(conversation.id),
         fileChange,
+        scriptApproval,
         contextReset,
         partialThinking: thinking.slice(-12000),
         thinkingTruncated: thinking.length > 12000,

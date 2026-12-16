@@ -5,7 +5,7 @@ export const resumableReasons = new Set(["aborted", "model_error", "interrupted"
 type Phase = "waiting" | "thinking" | "responding" | "computing" | "reading" | "searching" | "checking" | "testing" | "scripting" | "analyzing" | "compacting" | "approval" | null;
 
 /** Shared read projection; Durable remains the sole owner of execution state. */
-export async function readChatState(tx: Tx, conversationId: ConversationId, fileChange: { status: string } | null) {
+export async function readChatState(tx: Tx, conversationId: ConversationId, fileChange: { status: string } | null, scriptApproval: { status: string } | null = null) {
   const latest = await tx.latestEntryId(conversationId);
   const contextReset = Boolean(latest && (await tx.entry(latest))?.kind === ResetEntry.kind);
   const live = await tx.doc(LiveDoc, conversationId);
@@ -18,7 +18,7 @@ export async function readChatState(tx: Tx, conversationId: ConversationId, file
   }
   const pendingTool = live.tools?.find(tool => tool.status !== "done");
   if (live.run && pendingTool) phase = pendingTool.name === "update_plan" ? "responding" : pendingTool.name === "agent_analyze" ? "analyzing" : pendingTool.name === "workspace_test" ? "testing" : pendingTool.name === "workspace_run_script" ? "scripting" : pendingTool.name === "workspace_check" ? "checking" : pendingTool.name === "workspace_search" ? "searching" : pendingTool.name.startsWith("workspace_") || pendingTool.name.startsWith("skill_") ? "reading" : "computing";
-  if (live.run && fileChange?.status === "pending") phase = "approval";
+  if (live.run && (fileChange?.status === "pending" || scriptApproval?.status === "pending")) phase = "approval";
   const activity = {
     conversationId, running: Boolean(live.run || compaction?.status === "running"), phase,
     failureReason: contextReset ? null : live.runFailure?.reason ?? null,

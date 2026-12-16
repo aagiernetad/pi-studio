@@ -65,6 +65,12 @@ function modelText(value: unknown): string | null {
       if (record.toolName === "workspace_propose_edit" && raw === "WORKSPACE_FILE_CHANGED") {
         text.push("文件已变化，修改提案未写入，请重新读取后再试。"); continue;
       }
+      if (record.toolName === "workspace_run_script") {
+        const errors: Record<string, string> = { WORKSPACE_COMMAND_REJECTED: "用户已拒绝本次脚本执行，未运行任何代码。",
+          WORKSPACE_COMMAND_NOT_ENABLED: "本条消息未启用项目脚本，请勾选并授权后重新发送。", WORKSPACE_COMMAND_BUSY: "已有其他脚本或文件修改等待处理，请先完成当前审批。",
+          WORKSPACE_COMMAND_DECIDED: "本次脚本审批已处理，不能再次更改决定。", WORKSPACE_COMMAND_EXPIRED: "脚本审批已失效，请重新发起。" };
+        if (errors[raw]) { text.push(errors[raw]); continue; }
+      }
       if (record.toolName === "agent_analyze") {
         const errors: Record<string, string> = { ANALYSIS_LIMIT: "本条消息已使用分析助手，可由主助手继续处理。", ANALYSIS_BUSY: "分析助手正在处理其他任务，请稍后再试。", ANALYSIS_FAILED: "分析助手调用未完成。", ANALYSIS_UNAVAILABLE: "分析助手当前不可用。",
           ANALYSIS_INPUT_TOO_LARGE: "分析任务与文件内容超过 16 KiB，请缩小范围或提供相关片段。", WORKSPACE_NOT_AUTHORIZED: "文件分析需要重新授权目录并重新发送消息。",
@@ -128,8 +134,10 @@ function modelText(value: unknown): string | null {
               if (!result || typeof result.tool !== "string" || typeof result.text !== "string") return [];
               const candidate = result.candidate && typeof result.candidate.path === "string" && typeof result.candidate.sha256 === "string" ? result.candidate : null;
               const label = result.tool === "snapshot_test" ? candidate ? "候选测试" : "快照测试" : result.tool === "snapshot_run_script" ? "快照脚本" : result.tool === "snapshot_propose_edit" ? "生成修改建议" : result.tool === "snapshot_propose_create" ? "生成新建建议" : result.tool;
+              const detail = result.tool === "snapshot_run_script" && result.text === "WORKSPACE_COMMAND_NOT_ENABLED" ? "本条消息未授权助手脚本，请勾选后重新发送。" :
+                result.tool === "snapshot_run_script" && result.text === "WORKSPACE_COMMAND_REJECTED" ? "用户已拒绝本次助手脚本执行，未运行任何代码。" : result.text;
               return [`${label} · ${result.isError ? "执行失败" : "已返回"}${typeof result.exitCode === "number" ? `（退出码 ${result.exitCode}）` : ""}` +
-                (candidate ? `\n候选版本：${candidate.path} · ${candidate.sha256}` : "") + `\n${result.text}${result.truncated ? execution ? "\n（执行输出已截断）" : "\n（计算输出已截断）" : ""}`];
+                (candidate ? `\n候选版本：${candidate.path} · ${candidate.sha256}` : "") + `\n${detail}${result.truncated ? execution ? "\n（执行输出已截断）" : "\n（计算输出已截断）" : ""}`];
             }) : [];
             text.push((value.status === "completed" ? value.answer || "分析助手未返回文本。" : "分析助手未完成。") + (value.truncated ? "\n（分析结果已截断）" : "") +
               (computation ? (execution ? "\n助手执行记录：\n" : "\n助手计算记录：\n") + (results.join("\n\n") || (execution ? "未返回执行结果。" : "未返回计算结果。")) + (computation.truncated ? execution ? "\n（仅展示部分执行记录）" : "\n（仅展示部分计算记录）" : "") : "") +

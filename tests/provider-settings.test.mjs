@@ -136,7 +136,7 @@ async function fixture(run, withChat = false) {
             const result = { items: ids.map(id => {
               const status = chatStatus(id);
               return structuredClone({ conversationId: id, running: status.running,
-                phase: status.running && state.fileChanges[id]?.status === 'pending' ? 'approval' : status.running ? status.phase ?? 'waiting' : null,
+                phase: status.running && (state.fileChanges[id]?.status === 'pending' || state.scriptApprovals?.[id]?.status === 'pending') ? 'approval' : status.running ? status.phase ?? 'waiting' : null,
                 failureReason: status.failureReason, canResume: status.canResume });
             }) };
             if (state.failActivity) throw 'IPC_TIMEOUT: synthetic-activity-private';
@@ -145,7 +145,8 @@ async function fixture(run, withChat = false) {
           }
           if (command === "conversation_chat_status") {
             const result = structuredClone({ ...chatStatus(args.conversationId), workspace: state.workspace ?? null,
-              workspaceGrant: state.directoryGrants?.[args.conversationId] ?? null, fileChange: state.fileChanges[args.conversationId] ?? null });
+              workspaceGrant: state.directoryGrants?.[args.conversationId] ?? null, fileChange: state.fileChanges[args.conversationId] ?? null,
+              scriptApproval: state.scriptApprovals?.[args.conversationId] ?? null });
             if (state.holdStatus === args.conversationId) await new Promise(resolve => { state.releaseStatus = resolve; });
             return result;
           }
@@ -162,6 +163,7 @@ async function fixture(run, withChat = false) {
             state.directoryRevokeArgs ??= []; state.directoryRevokeArgs.push(structuredClone(args.input));
             delete state.directoryGrants[args.input.conversationId];
             delete state.fileChanges[args.input.conversationId];
+            delete state.scriptApprovals?.[args.input.conversationId];
             if (state.loseDirectoryRevokeReply) { state.loseDirectoryRevokeReply = false; throw 'IPC_TIMEOUT: synthetic-directory-private'; }
             return { revoked: true };
           }
@@ -169,6 +171,24 @@ async function fixture(run, withChat = false) {
             const result = structuredClone({ ...state.fileChanges[args.input.conversationId], ...state.filePreviews[args.input.changeId] });
             if (state.failFilePreview) throw 'WORKSPACE_CHANGE_NOT_FOUND: synthetic-file-private';
             if (state.holdFilePreview) await new Promise(resolve => { state.releaseFilePreview = resolve; });
+            return result;
+          }
+          if (command === "conversation_workspace_command") {
+            state.scriptPreviewArgs ??= []; state.scriptPreviewArgs.push(structuredClone(args.input));
+            if (state.failScriptPreview) throw 'WORKSPACE_COMMAND_NOT_FOUND: synthetic-script-private';
+            const result = structuredClone({ ...state.scriptApprovals?.[args.input.conversationId], ...state.scriptPreviews?.[args.input.commandId] });
+            if (state.holdScriptPreview) await new Promise(resolve => { state.releaseScriptPreview = resolve; });
+            return result;
+          }
+          if (command === "conversation_workspace_command_decide") {
+            state.scriptDecisionArgs ??= []; state.scriptDecisionArgs.push(structuredClone(args.input));
+            const approval = state.scriptApprovals?.[args.input.conversationId];
+            if (!approval || approval.id !== args.input.commandId) throw 'WORKSPACE_COMMAND_NOT_FOUND: synthetic-script-private';
+            approval.status = args.input.approved ? 'approved' : 'rejected';
+            const result = { approval: structuredClone(approval) };
+            Object.assign(chatStatus(args.input.conversationId), { running: false, phase: null });
+            if (state.holdScriptDecisionReply) await new Promise(resolve => { state.releaseScriptDecision = resolve; });
+            if (state.loseScriptDecisionReply) { state.loseScriptDecisionReply = false; throw 'IPC_TIMEOUT: synthetic-script-private'; }
             return result;
           }
           if (command === "conversation_workspace_check") {
@@ -728,6 +748,61 @@ test("项目脚本按目录显式启用，未知提交沿用原授权，结果�
   assert.equal(await checkbox.isChecked(), false); assert.equal(await page.getByLabel('消息内容').inputValue(), '');
   await page.getByRole('button', { name: /会话甲/ }).click();
   assert.equal(await page.getByLabel('消息内容').inputValue(), '保留脚本草稿');
+}, true));
+
+test("项目脚本与分析助手脚本逐次人工审批，展示入口源码快照并支持拒绝", async () => fixture(async page => {
+  const chat = page.getByLabel('模型对话', { exact: true });
+  await page.evaluate(() => {
+    window.fixture.scriptApprovals = { 1: { id: 'script-command-1', status: 'pending', origin: 'project', entry: 'scripts/report.mjs', args: ['a b', 'x"y'], format: 'module',
+      files: [{ path: 'scripts/report.mjs', sha256: 'a'.repeat(64) }, { path: 'data.json', sha256: 'b'.repeat(64) }] } };
+    window.fixture.scriptPreviews = { 'script-command-1': { files: [
+      { path: 'scripts/report.mjs', sha256: 'a'.repeat(64), text: 'console.log("<img src=x>入口源码");\n' },
+      { path: 'data.json', sha256: 'b'.repeat(64), text: '{"value":"<img src=x>"}' },
+    ] } };
+    Object.assign(window.fixture.statuses[1], { running: true, phase: 'scripting' });
+  });
+  const entry = chat.getByLabel('脚本执行审批', { exact: true });
+  await entry.waitFor();
+  assert.match(await entry.innerText(), /项目脚本 · scripts\/report\.mjs/);
+  await entry.getByRole('button', { name: '查看脚本', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: '审阅脚本执行', exact: true });
+  await dialog.getByText('脚本执行审批 · 主助手请求', { exact: true }).waitFor();
+  const approve = dialog.getByRole('button', { name: '批准并运行', exact: true });
+  await page.waitForFunction(() => ![...document.querySelectorAll('dialog button')].find(button => button.textContent === '批准并运行')?.disabled);
+  assert.equal(JSON.parse(await dialog.getByLabel('脚本文本参数').innerText()).join('|'), 'a b|x"y');
+  const previewText = await dialog.innerText();
+  assert.match(previewText, /ES module/); assert.match(previewText, /scripts\/report\.mjs · a{64}/); assert.match(previewText, /data\.json · b{64}/);
+  assert.match(previewText, /console\.log\("<img src=x>入口源码"\)/);
+  assert.equal(await dialog.locator('img').count(), 0);
+  assert.equal(await page.evaluate(() => window.fixture.scriptPreviewArgs[0].commandId), 'script-command-1');
+  for (const theme of ['light', 'dark']) {
+    await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, theme);
+    await page.setViewportSize({ width: 390, height: 844 });
+    const box = await dialog.boundingBox(); assert.ok(box.x >= 0 && box.x + box.width <= 390 && box.y >= 0 && box.y + box.height <= 844);
+    assert.equal(await approve.isEnabled(), true);
+  }
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await approve.click();
+  await page.waitForFunction(() => window.fixture.scriptDecisionArgs?.length === 1);
+  assert.deepEqual(await page.evaluate(() => window.fixture.scriptDecisionArgs[0]), { conversationId: 1, commandId: 'script-command-1', approved: true });
+  await page.waitForFunction(() => ![...document.querySelectorAll('button')].find(button => button.textContent === '查看脚本'));
+  await page.evaluate(() => {
+    window.fixture.scriptApprovals[1] = { id: 'script-command-2', status: 'pending', origin: 'assistant', entry: 'report.mjs', args: [], format: 'commonjs',
+      files: [{ path: 'report.mjs', sha256: 'c'.repeat(64) }] };
+    window.fixture.scriptPreviews['script-command-2'] = { files: [{ path: 'report.mjs', sha256: 'c'.repeat(64), text: 'console.log("assistant-script")' }] };
+    Object.assign(window.fixture.statuses[1], { running: true, phase: 'analyzing' });
+  });
+  await chat.getByRole('button', { name: '查看脚本', exact: true }).waitFor();
+  assert.match(await chat.getByLabel('脚本执行审批', { exact: true }).innerText(), /助手脚本 · report\.mjs/);
+  await chat.getByRole('button', { name: '查看脚本', exact: true }).click();
+  const nextDialog = page.getByRole('dialog', { name: '审阅脚本执行', exact: true });
+  await nextDialog.getByText('脚本执行审批 · 分析助手请求', { exact: true }).waitFor();
+  await nextDialog.getByText('无参数', { exact: true }).waitFor();
+  assert.match(await nextDialog.innerText(), /CommonJS/); assert.match(await nextDialog.innerText(), /console\.log\("assistant-script"\)/);
+  await nextDialog.getByRole('button', { name: '拒绝', exact: true }).click();
+  await page.waitForFunction(() => window.fixture.scriptDecisionArgs?.length === 2);
+  assert.deepEqual(await page.evaluate(() => window.fixture.scriptDecisionArgs[1]), { conversationId: 1, commandId: 'script-command-2', approved: false });
+  await page.waitForFunction(() => ![...document.querySelectorAll('button')].find(button => button.textContent === '查看脚本'));
 }, true));
 
 test("分析助手默认关闭，未知提交保留开关，独立结果与用量保持纯文本", async () => fixture(async page => {

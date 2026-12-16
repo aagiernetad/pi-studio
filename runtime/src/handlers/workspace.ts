@@ -30,6 +30,12 @@ type Change = {
 };
 type ProposalFile = { operation: "edit"; path: string; baseSha256?: string; edits: { oldText: string; newText: string }[] }
   | { operation: "create"; path: string; content: string };
+type RunApproval = {
+  id: string; grantId: string; origin: "project" | "assistant"; entry: string; args: string[]; format: "module" | "commonjs";
+  files: { path: string; text: string; sha256: string }[];
+  status: "pending" | "approved" | "rejected" | "expired";
+  decide: (approved: boolean) => void;
+};
 function checkChangeContent(after: string) {
   if (Buffer.byteLength(after) > WORKSPACE_FILE_LIMIT || Buffer.from(after).toString("utf8") !== after || /[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(after)) fail("WORKSPACE_FILE_UNSUPPORTED");
 }
@@ -71,9 +77,15 @@ export function createWorkspace() {
   let selection = 0;
   const grants = new Map<number, { id: string; workspaceId: string }>();
   const changes = new Map<number, Change>();
+  const runApprovals = new Map<number, RunApproval>();
   function discardChanges() {
     for (const change of changes.values()) change.decide(false);
     changes.clear();
+    for (const approval of runApprovals.values()) {
+      if (approval.status === "pending") approval.status = "expired";
+      approval.decide(false);
+    }
+    runApprovals.clear();
   }
   const publicWorkspace = () => selected ? { id: selected.id, name: basename(selected.root) || selected.root } : null;
   function current(id: string, signal: AbortSignal): Workspace {
@@ -209,6 +221,43 @@ export function createWorkspace() {
         ...(file.editCount !== undefined ? { editCount: file.editCount } : {}) })) } : {}),
       ...(change.feedback !== undefined ? { feedback: change.feedback } : {}),
       ...(change.files.length === 1 && first.editCount !== undefined ? { editCount: first.editCount } : {}) };
+  }
+  function runApprovalState(conversationId: number) {
+    const approval = runApprovals.get(conversationId);
+    if (!approval) return null;
+    return { id: approval.id, status: approval.status, origin: approval.origin, entry: approval.entry, args: [...approval.args], format: approval.format,
+      files: approval.files.map(file => ({ path: file.path, sha256: file.sha256 })) };
+  }
+  async function requestRunApproval(conversationId: number, input: { grantId: string; origin: "project" | "assistant"; entry: string; args: string[];
+    format: "module" | "commonjs"; files: { path: string; text: string }[] }, signal: AbortSignal) {
+    const grant = authorized(conversationId, input.grantId, signal);
+    const activeChange = changes.get(conversationId);
+    if (activeChange && (activeChange.status === "pending" || activeChange.status === "applying")) fail("WORKSPACE_COMMAND_BUSY");
+    if (runApprovals.get(conversationId)?.status === "pending") fail("WORKSPACE_COMMAND_BUSY");
+    if (!input.files.length) fail("INVALID_PARAMS");
+    let decide: (approved: boolean) => void = () => {};
+    const decision = new Promise<boolean>(resolve => { decide = resolve; });
+    const approval: RunApproval = { id: randomUUID(), grantId: grant.id, origin: input.origin, entry: input.entry, args: [...input.args], format: input.format,
+      files: input.files.map(file => ({ path: file.path, text: file.text, sha256: createHash("sha256").update(file.text).digest("hex") })),
+      status: "pending", decide };
+    runApprovals.set(conversationId, approval);
+    const abort = () => { if (approval.status === "pending") approval.status = "expired"; decide(false); };
+    signal.addEventListener("abort", abort, { once: true });
+    try {
+      const approved = await decision;
+      signal.throwIfAborted();
+      authorized(conversationId, input.grantId, signal);
+      if (runApprovals.get(conversationId) !== approval || approval.status === "expired") fail("WORKSPACE_COMMAND_EXPIRED");
+      if (!approved) {
+        if (approval.status === "pending") approval.status = "rejected";
+        return { approved: false, commandId: approval.id };
+      }
+      if (approval.status !== "approved") fail("WORKSPACE_COMMAND_DECIDED");
+      return { approved: true, commandId: approval.id };
+    } finally {
+      signal.removeEventListener("abort", abort);
+      if (approval.status === "pending") approval.status = "rejected";
+    }
   }
   async function creationTarget(workspace: Workspace, path: string, signal: AbortSignal) {
     const segments = parts(path);
@@ -362,7 +411,24 @@ export function createWorkspace() {
     return openChange(conversationId, grant, prepared, input.test, false, signal);
   }
   return {
-    state, choose, close, list, read, authorization, authorized, propose, proposeBatch, changeState,
+    state, choose, close, list, read, authorization, authorized, propose, proposeBatch, changeState, requestRunApproval,
+    runApprovalState,
+    runPreview(conversationId: number, commandId: string, signal: AbortSignal) {
+      const approval = runApprovals.get(conversationId);
+      if (!approval || approval.id !== commandId) fail("WORKSPACE_COMMAND_NOT_FOUND");
+      authorized(conversationId, approval.grantId, signal);
+      return { ...runApprovalState(conversationId)!, files: approval.files.map(file => ({ ...file })) };
+    },
+    decideRunApproval(conversationId: number, commandId: string, approved: boolean, signal: AbortSignal) {
+      const approval = runApprovals.get(conversationId);
+      if (!approval || approval.id !== commandId) fail("WORKSPACE_COMMAND_NOT_FOUND");
+      authorized(conversationId, approval.grantId, signal);
+      if (approval.status === "pending") {
+        approval.status = approved ? "approved" : "rejected";
+        approval.decide(approved);
+      } else if ((approved && approval.status !== "approved") || (!approved && approval.status !== "rejected")) fail("WORKSPACE_COMMAND_DECIDED");
+      return { approval: runApprovalState(conversationId) };
+    },
     changePreview(conversationId: number, changeId: string, signal: AbortSignal) {
       const change = changes.get(conversationId);
       if (!change || change.id !== changeId) fail("WORKSPACE_CHANGE_NOT_FOUND");
@@ -418,6 +484,12 @@ export function createWorkspace() {
       grants.delete(conversationId);
       changes.get(conversationId)?.decide(false);
       changes.delete(conversationId);
+      const approval = runApprovals.get(conversationId);
+      if (approval) {
+        if (approval.status === "pending") approval.status = "expired";
+        approval.decide(false);
+        runApprovals.delete(conversationId);
+      }
       return { revoked: true };
     },
   };

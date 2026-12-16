@@ -1,0 +1,81 @@
+import { useEffect, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+
+export type ScriptApproval = {
+  id: string; status: "pending" | "approved" | "rejected" | "expired"; origin: "project" | "assistant";
+  entry: string; args: string[]; format: "module" | "commonjs"; files: { path: string; sha256: string }[];
+};
+type Preview = Omit<ScriptApproval, "files"> & { files: { path: string; sha256: string; text: string }[] };
+
+export default function ConversationScriptApproval({ conversationId, approval, locked, onBusy, onChange }: {
+  conversationId: number; approval: ScriptApproval; locked: boolean; onBusy: (busy: boolean) => void; onChange: (approval: ScriptApproval) => void;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const mounted = useRef(false);
+  const working = useRef(false);
+  const version = useRef(0);
+  const [preview, setPreview] = useState<Preview | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [acting, setActing] = useState(false);
+  const [error, setError] = useState("");
+  useEffect(() => { mounted.current = true; return () => {
+    mounted.current = false; dialog.current?.close();
+    if (working.current) onBusy(false);
+  }; }, []);
+  async function load() {
+    const current = ++version.current;
+    setLoading(true); setError("");
+    try {
+      const result = await invoke<Preview>("conversation_workspace_command", { input: { conversationId, commandId: approval.id } });
+      if (mounted.current && current === version.current && result.id === approval.id) setPreview(result);
+    } catch { if (mounted.current && current === version.current) setError("脚本快照读取失败，请刷新；授权失效后不能批准执行。"); }
+    finally { if (mounted.current && current === version.current) setLoading(false); }
+  }
+  async function decide(approved: boolean) {
+    if (working.current || locked || acting || loading || approval.status !== "pending" || (approved && !preview)) return;
+    working.current = true; setActing(true); setError(""); onBusy(true);
+    try {
+      const result = await invoke<{ approval: ScriptApproval }>("conversation_workspace_command_decide", { input: { conversationId, commandId: approval.id, approved } });
+      if (mounted.current && result.approval.id === approval.id) onChange(result.approval);
+    } catch {
+      try {
+        const result = await invoke<{ scriptApproval: ScriptApproval | null }>("conversation_chat_status", { conversationId });
+        if (mounted.current) {
+          if (result.scriptApproval?.id === approval.id) {
+            onChange(result.scriptApproval);
+            if (result.scriptApproval.status === "pending") setError("决定尚未确认，可重试同一审批。");
+          } else setError("审批已失效，请检查最新历史。");
+        }
+      } catch { if (mounted.current) setError("决定结果尚未确认，请等待状态恢复；不要重复创建脚本执行。"); }
+    } finally { working.current = false; if (mounted.current) { setActing(false); onBusy(false); } }
+  }
+  return <div className="script-approval" aria-label="脚本执行审批">
+    <span className="script-approval-entry" title={approval.entry}>{approval.origin === "assistant" ? "助手脚本" : "项目脚本"} · {approval.entry}</span><span>待批准</span>
+    <button ref={trigger} type="button" onClick={() => { dialog.current?.showModal(); if (!preview) void load(); }}>查看脚本</button>
+    <dialog ref={dialog} className="context-usage-dialog file-change-dialog script-approval-dialog" aria-label="审阅脚本执行" onClose={() => trigger.current?.focus()}>
+      <header><strong>脚本执行审批 · {approval.origin === "assistant" ? "分析助手请求" : "主助手请求"}</strong><button type="button" aria-label="关闭脚本审批" onClick={() => dialog.current?.close()}>×</button></header>
+      {loading && <p role="status">正在读取脚本快照...</p>}
+      {preview && <div className="script-approval-preview">
+        <dl>
+          <div><dt>入口</dt><dd>{preview.entry}</dd></div>
+          <div><dt>格式</dt><dd>{preview.format === "module" ? "ES module" : "CommonJS"}</dd></div>
+        </dl>
+        <p>参数：</p>
+        <pre className="transcript-content" aria-label="脚本文本参数">{preview.args.length ? JSON.stringify(preview.args) : "无参数"}</pre>
+        <p>文件快照（捕获版本）：</p>
+        <pre className="transcript-content">{preview.files.map(file => `${file.path} · ${file.sha256}`).join("\n")}</pre>
+        {preview.files.map(file => <details key={file.path} className="chat-notes" open={file.path === preview.entry}>
+          <summary>{file.path}</summary><pre className="transcript-content">{file.text}</pre>
+        </details>)}
+      </div>}
+      <p className="context-basis muted">仅批准这一次固定快照执行：批准后会在隔离环境运行一次，不读取其他文件或依赖。拒绝、目录授权撤销或主助手脚本源文件变化都会阻止执行；每次新的脚本调用都需要重新批准。</p>
+      <footer><span role="status">{approval.status === "pending" ? "待批准" : approval.status === "approved" ? "已批准" : approval.status === "rejected" ? "已拒绝" : "已失效"}</span><div className="provider-actions">
+        <button type="button" disabled={locked || acting || loading} onClick={() => void decide(false)}>拒绝</button>
+        <button type="button" className="primary" disabled={locked || acting || loading || !preview} onClick={() => void decide(true)}>批准并运行</button>
+        {!preview && !loading && <button type="button" onClick={() => void load()}>刷新脚本</button>}
+      </div></footer>
+      {error && <p className="error" role="alert">{error}</p>}
+    </dialog>
+  </div>;
+}

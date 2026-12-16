@@ -132,6 +132,37 @@ async function fixture(context: TestContext) {
         await new Promise(resolve => setTimeout(resolve, 10));
       }
     },
+    async pendingScript() {
+      const deadline = Date.now() + 5000;
+      while (true) {
+        const status = await request("conversation.chat.status", { conversationId: conversation.id });
+        assert.ok(status.success);
+        const approval = status.result.scriptApproval as { id: string; status: string; origin: string; entry: string; args: string[]; format: string; files: { path: string; sha256: string }[] } | null;
+        if (approval?.status === "pending") { assert.equal(status.result.phase, "approval"); return approval; }
+        assert.ok(Date.now() < deadline, "the script tool reaches human approval: " + JSON.stringify(status.result));
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+    },
+    async settleScripts(id: unknown, decision: boolean | ((approval: { id: string; status: string; origin: string; entry: string; args: string[]; format: string; files: { path: string; sha256: string }[] }) => boolean) = true) {
+      const submission = await host.harness.submission(id as SubmissionId, BACKGROUND_CONTEXT);
+      assert.ok(submission);
+      let finished = false;
+      const completion = submission.wait(BACKGROUND_CONTEXT).then(value => { finished = true; return value; }, cause => { finished = true; throw cause; });
+      const decided = new Set<string>();
+      const deadline = Date.now() + 10_000;
+      while (!finished) {
+        assert.ok(Date.now() < deadline, "script submission settles after approval");
+        const status = await request("conversation.chat.status", { conversationId: conversation.id }); assert.ok(status.success);
+        const approval = status.result.scriptApproval as { id: string; status: string; origin: string; entry: string; args: string[]; format: string; files: { path: string; sha256: string }[] } | null;
+        if (approval?.status === "pending" && !decided.has(approval.id)) {
+          decided.add(approval.id);
+          const approved = typeof decision === "function" ? decision(approval) : decision;
+          const result = await request("conversation.workspace.command.decide", { conversationId: conversation.id, commandId: approval.id, approved }); assert.ok(result.success);
+        }
+        await Promise.race([completion.then(() => undefined, () => undefined), new Promise(resolve => setTimeout(resolve, 10))]);
+      }
+      return completion;
+    },
     input(content = "你好") { return { conversationId: conversation.id, requestId: randomUUID(), providerId: config.id, modelId: config.modelId, content }; },
     children(id = conversation.id) { return host.harness.commit(async tx => (await tx.scanConversations({ ownerConversationId: id as ConversationId }, 20)).items, BACKGROUND_CONTEXT); },
     async reopen() { await host.close(); host = await DurableHost.open(directory, credentials); },
@@ -508,14 +539,32 @@ console.log(wrap(process.argv.slice(2).join("|") + ":" + data.value));\n`;
   if (!canCheckSource()) {
     const unavailable = await f.request("conversation.chat.submit", optIn); assert.ok(!unavailable.success && unavailable.error.code === "CHECK_UNAVAILABLE"); return;
   }
-  async function run(toolArgs: Record<string, unknown>, input = { ...f.input("运行项目脚本"), projectCommands: true, commandGrantId: grantId }) {
+  const defaultInput = () => ({ ...f.input("运行项目脚本"), projectCommands: true, commandGrantId: grantId });
+  async function run(toolArgs: Record<string, unknown>, input = defaultInput(), decision: boolean | ((approval: Awaited<ReturnType<typeof f.pendingScript>>) => boolean) = true) {
     f.setTool("workspace_run_script", toolArgs);
     const submitted = await f.request("conversation.chat.submit", input); assert.ok(submitted.success);
-    assert.equal((await f.settled(submitted.result.submissionId)).status, "done");
+    assert.equal((await f.settleScripts(submitted.result.submissionId, decision)).status, "done");
     const messages = f.calls.at(-1)?.messages as { role: string; content: string }[];
     return messages.filter(message => message.role === "tool").at(-1)!.content;
   }
-  const output = JSON.parse(await run(selection)) as { entry: string; args: string[]; format: string; exitCode: number; valid: boolean; diagnostic: string; truncated: boolean; files: { path: string; sha256: string }[] };
+  f.setTool("workspace_run_script", selection);
+  const waiting = await f.request("conversation.chat.submit", defaultInput()); assert.ok(waiting.success);
+  const pending = await f.pendingScript();
+  assert.equal(pending.origin, "project"); assert.equal(pending.entry, "scripts/report.mjs"); assert.deepEqual(pending.args, ["a b", 'x"y']);
+  assert.equal(pending.files.length, 3); assert.equal(pending.files.find(file => file.path === "scripts/report.mjs")?.sha256, createHash("sha256").update(reportSource).digest("hex"));
+  const preview = await f.request("conversation.workspace.command", { conversationId: f.conversation.id, commandId: pending.id }); assert.ok(preview.success);
+  const previewResult = preview.result as { entry: string; files: { path: string; text: string }[] };
+  assert.equal(previewResult.entry, "scripts/report.mjs"); assert.equal(previewResult.files.find(file => file.path === "scripts/report.mjs")!.text, reportSource);
+  assert.equal(JSON.stringify(f.calls).includes("a b|x"), false, "capturing a snapshot does not execute it before approval");
+  const refused = await f.request("conversation.workspace.command.decide", { conversationId: f.conversation.id, commandId: pending.id, approved: false }); assert.ok(refused.success && (refused.result as { approval: { status: string } }).approval.status === "rejected");
+  const refusedAgain = await f.request("conversation.workspace.command.decide", { conversationId: f.conversation.id, commandId: pending.id, approved: false }); assert.ok(refusedAgain.success);
+  const contradicted = await f.request("conversation.workspace.command.decide", { conversationId: f.conversation.id, commandId: pending.id, approved: true }); assert.ok(!contradicted.success && contradicted.error.code === "WORKSPACE_COMMAND_DECIDED");
+  assert.equal((await f.settled(waiting.result.submissionId)).status, "done");
+  assert.equal((f.calls.at(-1)?.messages as { role: string; content: string }[]).filter(message => message.role === "tool").at(-1)!.content, "WORKSPACE_COMMAND_REJECTED");
+  assert.equal(await readFile(join(root, "data.json"), "utf8"), dataSource);
+  let approvedId = "";
+  const output = JSON.parse(await run(selection, defaultInput(), approval => { approvedId = approval.id; return true; })) as { entry: string; args: string[]; format: string; exitCode: number; valid: boolean; diagnostic: string; truncated: boolean; files: { path: string; sha256: string }[] };
+  assert.notEqual(approvedId, pending.id, "every script run needs a fresh human approval");
   assert.equal(output.entry, "scripts/report.mjs"); assert.deepEqual(output.args, ["a b", 'x"y']); assert.equal(output.format, "module");
   assert.equal(output.exitCode, 0); assert.equal(output.valid, true); assert.equal(output.truncated, false);
   assert.equal(output.diagnostic.trim(), '<a b|x"y:7>'); assert.equal(output.diagnostic.includes("PiStudio.Check."), false);
@@ -562,11 +611,51 @@ console.log(wrap(process.argv.slice(2).join("|") + ":" + data.value));\n`;
   const nextId = (reopened.result.grant as { id: string }).id;
   const verify = { ...f.input("重复脚本验证"), projectCommands: true, commandGrantId: nextId };
   f.setTool("workspace_run_script", { ...selection, grantId: nextId });
-  const first = await f.request("conversation.chat.submit", verify); assert.ok(first.success); await f.settled(first.result.submissionId);
+  const first = await f.request("conversation.chat.submit", verify); assert.ok(first.success); await f.settleScripts(first.result.submissionId);
   const conflict = await f.request("conversation.chat.submit", { ...verify, projectCommands: false, commandGrantId: undefined }); assert.ok(!conflict.success && conflict.error.code === "REQUEST_ID_CONFLICT");
   await f.reopen();
   const repeated = await f.request("conversation.chat.submit", verify); assert.ok(repeated.success && repeated.result.submissionId === first.result.submissionId);
   const stale = await f.request("conversation.chat.submit", { ...verify, requestId: randomUUID() }); assert.ok(!stale.success && stale.error.code === "WORKSPACE_NOT_AUTHORIZED");
+});
+
+test("pending script approvals expire on revocation, abort and workspace close without executing snapshots", { timeout: 30_000 }, async context => {
+  const f = await fixture(context);
+  const root = join(f.directory, "pending-script-approvals"); await mkdir(root);
+  await writeFile(join(root, "run.mjs"), "console.log('secret-pending-script-output');");
+  const opened = await f.request("workspace.open", { path: root }); assert.ok(opened.success);
+  const workspaceId = (opened.result.workspace as { id: string }).id;
+  const allowed = await f.request("conversation.workspace.authorize", { conversationId: f.conversation.id, workspaceId }); assert.ok(allowed.success);
+  const grantId = (allowed.result.grant as { id: string }).id;
+  const input = () => ({ ...f.input("运行待审批脚本"), projectCommands: true, commandGrantId: grantId });
+  const toolArgs = { grantId, files: ["run.mjs"], entry: "run.mjs" };
+  f.setTool("workspace_run_script", toolArgs);
+  const first = await f.request("conversation.chat.submit", input()); assert.ok(first.success);
+  await f.pendingScript();
+  assert.ok((await f.request("conversation.workspace.revoke", { conversationId: f.conversation.id, grantId })).success);
+  await f.settled(first.result.submissionId);
+  assert.equal((f.calls.at(-1)?.messages as { role: string; content: string }[]).filter(message => message.role === "tool").at(-1)!.content, "WORKSPACE_NOT_AUTHORIZED");
+  assert.equal(JSON.stringify(f.calls).includes("secret-pending-script-output"), false);
+  const statusAfterRevoke = await f.request("conversation.chat.status", { conversationId: f.conversation.id }); assert.ok(statusAfterRevoke.success);
+  assert.equal((statusAfterRevoke.result as { scriptApproval: unknown }).scriptApproval, null);
+  const reauthorized = await f.request("conversation.workspace.authorize", { conversationId: f.conversation.id, workspaceId }); assert.ok(reauthorized.success);
+  const nextGrant = (reauthorized.result.grant as { id: string }).id;
+  f.setTool("workspace_run_script", { ...toolArgs, grantId: nextGrant });
+  const second = await f.request("conversation.chat.submit", { ...f.input("中止待审批脚本"), projectCommands: true, commandGrantId: nextGrant }); assert.ok(second.success);
+  await f.pendingScript();
+  assert.ok((await f.request("conversation.chat.abort", { conversationId: f.conversation.id })).success);
+  await f.settled(second.result.submissionId);
+  assert.equal(JSON.stringify(f.calls).includes("secret-pending-script-output"), false);
+  const statusAfterAbort = await f.request("conversation.chat.status", { conversationId: f.conversation.id }); assert.ok(statusAfterAbort.success);
+  assert.equal((statusAfterAbort.result as { scriptApproval: { status: string } | null }).scriptApproval?.status, "expired");
+  f.setTool("workspace_run_script", { ...toolArgs, grantId: nextGrant });
+  const third = await f.request("conversation.chat.submit", { ...f.input("关闭工作区待审批脚本"), projectCommands: true, commandGrantId: nextGrant }); assert.ok(third.success);
+  await f.pendingScript();
+  assert.ok((await f.request("workspace.close", { workspaceId })).success);
+  await f.settled(third.result.submissionId);
+  assert.equal((f.calls.at(-1)?.messages as { role: string; content: string }[]).filter(message => message.role === "tool").at(-1)!.content, "WORKSPACE_NOT_AUTHORIZED");
+  assert.equal(JSON.stringify(f.calls).includes("secret-pending-script-output"), false);
+  const statusAfterClose = await f.request("conversation.chat.status", { conversationId: f.conversation.id }); assert.ok(statusAfterClose.success);
+  assert.equal((statusAfterClose.result as { scriptApproval: unknown }).scriptApproval, null);
 });
 
 test("proposal snapshot tests verify edits and new files before approval without writing them", { timeout: 30_000 }, async context => {
@@ -970,7 +1059,15 @@ test("delegated script worker runs one fixed captured script and recovers saved 
   f.setMode("slow"); f.setTools([{ name: "agent_analyze", args: { task: "运行选定脚本并报告实际结果。", grantId, script } }, { name: "snapshot_run_script", args: {} }]);
   const submitted = await f.request("conversation.chat.submit", input); assert.ok(submitted.success);
   const deadline = Date.now() + 5000;
-  while (f.calls.length < 3) { assert.ok(Date.now() < deadline, "delegated script worker reaches the fixed snapshot tool"); await new Promise(resolve => setTimeout(resolve, 10)); }
+  while (f.calls.length < 2) { assert.ok(Date.now() < deadline, "delegated script worker reaches the fixed snapshot tool"); await new Promise(resolve => setTimeout(resolve, 10)); }
+  const delegatedApproval = await f.pendingScript();
+  assert.equal(delegatedApproval.origin, "assistant"); assert.equal(delegatedApproval.entry, "scripts/report.mjs"); assert.deepEqual(delegatedApproval.args, ["hello"]);
+  const delegatedPreview = await f.request("conversation.workspace.command", { conversationId: f.conversation.id, commandId: delegatedApproval.id }); assert.ok(delegatedPreview.success);
+  assert.equal((delegatedPreview.result as { files: { path: string; text: string }[] }).files.find(file => file.path === "scripts/report.mjs")!.text, reportSource);
+  assert.equal(JSON.stringify(f.calls).includes("<hello:7>"), false, "delegated script waits for human approval before execution");
+  const approved = await f.request("conversation.workspace.command.decide", { conversationId: f.conversation.id, commandId: delegatedApproval.id, approved: true }); assert.ok(approved.success && (approved.result as { approval: { status: string } }).approval.status === "approved");
+  while (f.calls.length < 3 && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.ok(f.calls.length >= 3, "approved delegated script executes once and returns to the child model");
   const [child] = await f.children(); assert.ok(child);
   const agent = await f.host.harness.snapshot(AgentDoc, child.id, BACKGROUND_CONTEXT);
   assert.deepEqual(agent?.tools, ["snapshot_run_script", "snapshot_script_read"]); assert.deepEqual(agent?.extensions, ["analysis-script"]); assert.equal(agent?.maxTurns, 3);
@@ -1011,6 +1108,9 @@ test("delegated script worker runs one fixed captured script and recovers saved 
     { name: "snapshot_run_script", args: {} },
   ]);
   const inspected = await f.request("conversation.chat.submit", { ...f.input("读取并运行固定脚本"), analysis: true, analysisRounds: 6, analysisCommands: true, analysisCommandGrantId: nextId }); assert.ok(inspected.success);
+  const inspectedApproval = await f.pendingScript();
+  assert.equal(inspectedApproval.origin, "assistant"); assert.equal(inspectedApproval.entry, "scripts/report.mjs");
+  const inspectedDecision = await f.request("conversation.workspace.command.decide", { conversationId: f.conversation.id, commandId: inspectedApproval.id, approved: true }); assert.ok(inspectedDecision.success);
   const inspectedDeadline = Date.now() + 5000;
   while (f.calls.length < baseline + 6 && Date.now() < inspectedDeadline) await new Promise(resolve => setTimeout(resolve, 10));
   await f.request("conversation.workspace.revoke", { conversationId: f.conversation.id, grantId: nextId });
