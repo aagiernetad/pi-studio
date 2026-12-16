@@ -204,6 +204,7 @@ async function fixture(run, withChat = false) {
             current.analysis = input.analysis ?? false;
             current.analysisCompute = input.analysisCompute ?? false;
             current.projectTests = input.projectTests ?? false;
+            current.projectCommands = input.projectCommands ?? false;
             current.projectSkills = input.projectSkills ?? false;
             current.toolRounds = current.sandbox || current.analysis || state.directoryGrants?.[input.conversationId] ? input.toolRounds ?? 3 : 3;
             if (state.nextContextUsage) { state.contextUsages ??= {}; state.contextUsages[input.conversationId] = { ...structuredClone(state.nextContextUsage), conversationId: input.conversationId, latestEntryId: id * 2 }; }
@@ -676,6 +677,57 @@ test("隔离测试按目录显式启用，未知提交沿用原授权，结果�
   assert.equal(await checkbox.isChecked(), false); assert.equal(await page.getByLabel('消息内容').inputValue(), '');
   await page.getByRole('button', { name: /会话甲/ }).click();
   assert.equal(await page.getByLabel('消息内容').inputValue(), '保留草稿');
+}, true));
+
+test("项目脚本按目录显式启用，未知提交沿用原授权，结果保持纯文本", async () => fixture(async page => {
+  const chat = page.getByLabel('模型对话', { exact: true });
+  const checkbox = chat.getByRole('checkbox', { name: '项目脚本', exact: true });
+  assert.equal(await checkbox.isChecked(), false); assert.equal(await checkbox.isDisabled(), true);
+  await page.evaluate(() => {
+    window.fixture.workspace = { id: 'workspace-script', name: '脚本项目' };
+    window.fixture.directoryGrants = { 1: { id: 'script-grant-one', workspaceId: 'workspace-script', name: '脚本项目' } };
+    window.fixture.statuses[1].projectCommandsAvailable = true;
+  });
+  await page.waitForFunction(() => ![...document.querySelectorAll('label')].find(label => label.textContent.trim() === '项目脚本')?.querySelector('input')?.disabled);
+  await checkbox.check();
+  await page.getByLabel('消息内容').fill('运行报表脚本');
+  await page.evaluate(() => { window.fixture.failSubmitOnce = true; });
+  await chat.getByRole('button', { name: '发送消息', exact: true }).click();
+  await chat.getByRole('button', { name: '重试同一请求', exact: true }).click();
+  await page.waitForFunction(() => window.fixture.submitArgs.length === 2);
+  const inputs = await page.evaluate(() => window.fixture.submitArgs);
+  assert.deepEqual(inputs[0], inputs[1]); assert.equal(inputs[0].projectCommands, true); assert.equal(inputs[0].commandGrantId, 'script-grant-one');
+  assert.equal(inputs[0].projectTests, undefined);
+  await page.waitForFunction(() => !document.querySelector('textarea[aria-label="消息内容"]').disabled);
+  await page.evaluate(() => {
+    window.fixture.directoryGrants[1] = { id: 'script-grant-two', workspaceId: 'workspace-script', name: '重新授权的项目' };
+    window.fixture.entries[1] = [
+      { id: 5, kind: 'pi.assistant', data: null, model: [{ role: 'assistant', content: [{ type: 'toolCall', name: 'workspace_run_script', arguments: { files: ['scripts/report.mjs', 'data.json'], entry: 'scripts/report.mjs', args: ['a b', 'x"y'] } }], stopReason: 'toolUse' }] },
+      { id: 6, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'workspace_run_script', content: [{ type: 'text', text: JSON.stringify({ entry: 'scripts/report.mjs', args: ['a b', 'x"y'], format: 'module', exitCode: 0, valid: true, diagnostic: '<img src=x>脚本输出\n**纯文本**', truncated: true, files: [{ path: 'scripts/report.mjs', sha256: 'abc123' }] }) }] }] },
+    ];
+  });
+  await page.waitForFunction(() => ![...document.querySelectorAll('label')].find(label => label.textContent.trim() === '项目脚本')?.querySelector('input')?.checked);
+  await page.getByRole('button', { name: '刷新历史', exact: true }).click();
+  await page.getByText('隔离脚本', { exact: true }).waitFor();
+  const transcript = page.locator('.transcript-list');
+  assert.match(await transcript.innerText(), /隔离脚本已退出（退出码 0）/);
+  assert.match(await transcript.innerText(), /入口：scripts\/report\.mjs/);
+  assert.match(await transcript.innerText(), /参数：\["a b","x\\"y"\]/);
+  assert.match(await transcript.innerText(), /scripts\/report\.mjs · abc123/); assert.match(await transcript.innerText(), /输出已截断/);
+  assert.equal(await transcript.locator('img').count(), 0);
+  await page.getByLabel('消息内容').fill('保留脚本草稿');
+  await page.evaluate(() => { Object.assign(window.fixture.statuses[1], { running: true, phase: 'scripting' }); });
+  await chat.getByText('正在隔离运行脚本...', { exact: true }).waitFor();
+  for (const theme of ['light', 'dark']) {
+    await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, theme);
+    await page.setViewportSize({ width: 390, height: 844 });
+    assert.ok((await chat.getByRole('button', { name: '停止生成', exact: true }).boundingBox()).width > 0);
+  }
+  await page.setViewportSize({ width: 1280, height: 850 });
+  await page.getByRole('button', { name: /会话乙/ }).click();
+  assert.equal(await checkbox.isChecked(), false); assert.equal(await page.getByLabel('消息内容').inputValue(), '');
+  await page.getByRole('button', { name: /会话甲/ }).click();
+  assert.equal(await page.getByLabel('消息内容').inputValue(), '保留脚本草稿');
 }, true));
 
 test("分析助手默认关闭，未知提交保留开关，独立结果与用量保持纯文本", async () => fixture(async page => {

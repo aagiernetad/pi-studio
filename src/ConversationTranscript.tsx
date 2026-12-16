@@ -57,7 +57,7 @@ function modelText(value: unknown): string | null {
     const record: Record<string, unknown> = item;
     if (record.role !== "user" && record.role !== "assistant" && record.role !== "toolResult") continue;
     if (record.stopReason === "error") { text.push("模型请求失败，请检查凭据、模型权限或网络。"); continue; }
-    if (record.role === "toolResult" && ["update_plan", "agent_analyze", "skill_list", "skill_read", "workspace_list", "workspace_read", "workspace_search", "workspace_propose_edit", "workspace_propose_create", "workspace_propose_batch", "workspace_check", "workspace_test"].includes(String(record.toolName)) && Array.isArray(record.content)) {
+    if (record.role === "toolResult" && ["update_plan", "agent_analyze", "skill_list", "skill_read", "workspace_list", "workspace_read", "workspace_search", "workspace_propose_edit", "workspace_propose_create", "workspace_propose_batch", "workspace_check", "workspace_test", "workspace_run_script"].includes(String(record.toolName)) && Array.isArray(record.content)) {
       const raw = record.content.filter(part => part?.type === "text").map(part => part.text).join("\n");
       if (record.toolName === "update_plan" && ["PLAN_STALE", "PLAN_UNAVAILABLE", "PLAN_FAILED", "INVALID_PARAMS"].includes(raw)) {
         text.push(raw === "PLAN_STALE" ? "计划已变化，旧更新未覆盖当前步骤。" : "计划未更新，请检查任务步骤或稍后重试。"); continue;
@@ -89,6 +89,14 @@ function modelText(value: unknown): string | null {
           }
           if (record.toolName === "skill_read" && typeof value.path === "string" && typeof value.text === "string" && typeof value.sha256 === "string") {
             text.push(value.path + " · " + value.sha256 + "\n\n" + value.text); continue;
+          }
+          if (record.toolName === "workspace_run_script" && typeof value.exitCode === "number") {
+            const entry = typeof value.entry === "string" ? value.entry : "";
+            const scriptArgs = Array.isArray(value.args) ? value.args.filter((arg): arg is string => typeof arg === "string") : [];
+            text.push(`隔离脚本已退出（退出码 ${value.exitCode}）。` +
+              (entry ? "\n入口：" + entry + (scriptArgs.length ? "\n参数：" + JSON.stringify(scriptArgs) : "") : "") +
+              (typeof value.diagnostic === "string" && value.diagnostic ? "\n" + value.diagnostic : "") + (value.truncated ? "\n（输出已截断）" : "") +
+              (Array.isArray(value.files) ? "\n文件快照：\n" + value.files.flatMap(file => file && typeof file.path === "string" && typeof file.sha256 === "string" ? [file.path + " · " + file.sha256] : []).join("\n") : "")); continue;
           }
           if (record.toolName === "workspace_test" && typeof value.exitCode === "number") {
             text.push(`隔离测试进程已退出（退出码 ${value.exitCode}）。` +
@@ -191,13 +199,18 @@ function toolCalls(value: unknown): { code: string; language: string }[] {
   return value.flatMap(message => message?.role === "assistant" && Array.isArray(message.content)
     ? message.content.flatMap((part: unknown) => {
       if (!part || typeof part !== "object" || !("type" in part) || part.type !== "toolCall" ||
-        !("name" in part) || !["codemode", "python", "update_plan", "agent_analyze", "skill_list", "skill_read", "workspace_list", "workspace_read", "workspace_search", "workspace_propose_edit", "workspace_propose_create", "workspace_propose_batch", "workspace_check", "workspace_test"].includes(String(part.name)) || !("arguments" in part)) return [];
+        !("name" in part) || !["codemode", "python", "update_plan", "agent_analyze", "skill_list", "skill_read", "workspace_list", "workspace_read", "workspace_search", "workspace_propose_edit", "workspace_propose_create", "workspace_propose_batch", "workspace_check", "workspace_test", "workspace_run_script"].includes(String(part.name)) || !("arguments" in part)) return [];
       const args = part.arguments;
       if (part.name === "skill_list") return [{ code: ".agents/skills", language: "发现项目技能" }];
       if (part.name === "skill_read") {
         if (!args || typeof args !== "object" || !("name" in args) || typeof args.name !== "string") return [];
         const reference = "path" in args && typeof args.path === "string" && args.path !== "SKILL.md" ? args.path : null;
         return [{ code: args.name + (reference ? "/" + reference : ""), language: reference ? "载入技能参考" : "载入项目技能" }];
+      }
+      if (part.name === "workspace_run_script") {
+        if (!args || typeof args !== "object" || !("entry" in args) || typeof args.entry !== "string") return [];
+        const scriptArgs = "args" in args && Array.isArray(args.args) ? args.args.filter((arg: unknown): arg is string => typeof arg === "string") : [];
+        return [{ code: args.entry + (scriptArgs.length ? "\n" + JSON.stringify(scriptArgs) : ""), language: "隔离脚本" }];
       }
       if (part.name === "workspace_test") {
         return args && typeof args === "object" && "tests" in args && Array.isArray(args.tests) ? [{ code: args.tests.filter(path => typeof path === "string").join("\n"), language: "隔离项目测试" }] : [];

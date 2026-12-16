@@ -26,7 +26,7 @@ type ConversationCreateResult = {
 type Activity = { conversationId: number; running: boolean; phase: string | null; failureReason: string | null; canResume: boolean };
 function activityLabel(value: Activity | undefined) {
   if (!value) return null;
-  if (value.running) return { text: ({ approval: "待批准", thinking: "思考中", responding: "回复中", computing: "计算中", reading: "读取文件", searching: "搜索文件", checking: "检查语法", testing: "隔离测试", analyzing: "分析中", compacting: "整理上下文" } as Record<string, string>)[value.phase ?? ""] ?? "生成中", tone: value.phase === "approval" ? "attention" : "running" };
+  if (value.running) return { text: ({ approval: "待批准", thinking: "思考中", responding: "回复中", computing: "计算中", reading: "读取文件", searching: "搜索文件", checking: "检查语法", testing: "隔离测试", scripting: "隔离脚本", analyzing: "分析中", compacting: "整理上下文" } as Record<string, string>)[value.phase ?? ""] ?? "生成中", tone: value.phase === "approval" ? "attention" : "running" };
   if (value.failureReason === "aborted") return { text: "已停止", tone: "attention" };
   if (value.failureReason === "turn_limit") return { text: "待继续", tone: "attention" };
   if (value.failureReason) return { text: "请求未完成", tone: "attention" };

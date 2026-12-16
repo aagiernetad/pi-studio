@@ -8,6 +8,11 @@ import { RuntimeApplicationError } from "../protocol/errors.js";
 export const testSelection = z.object({ files: z.array(z.string().min(1).max(240)).min(1).max(12),
   tests: z.array(z.string().min(1).max(240)).min(1).max(3), format: z.enum(["module", "commonjs"]).default("module") }).strict()
   .refine(input => new Set(input.files.map(path => path.toLowerCase())).size === input.files.length && new Set(input.tests).size === input.tests.length && input.tests.every(path => input.files.includes(path)));
+export const runSelection = z.object({ files: z.array(z.string().min(1).max(240)).min(1).max(12),
+  entry: z.string().min(1).max(240), args: z.array(z.string().max(200).regex(/^[^\x00-\x1f\x7f]*$/)).max(8).default([]),
+  format: z.enum(["module", "commonjs"]).default("module") }).strict()
+  .refine(input => new Set(input.files.map(path => path.toLowerCase())).size === input.files.length && input.files.includes(input.entry) &&
+    /\.(?:[mc]?[jt]s)$/i.test(input.entry) && !/\.test\.[mc]?[jt]s$/i.test(input.entry) && input.args.reduce((sum, arg) => sum + arg.length, 0) <= 1000);
 
 const Report = z.object({ valid: z.boolean(), diagnostic: z.string().max(16000), truncated: z.boolean(), exitCode: z.number().int().nonnegative().optional() }).strict();
 const Reply = z.discriminatedUnion("ok", [
@@ -32,9 +37,9 @@ export async function testSources(files: { path: string; text: string }[], tests
   if (report.exitCode === undefined) throw new RuntimeApplicationError("CHECK_FAILED", "Test runner did not report an exit code.");
   return { ...report, exitCode: report.exitCode };
 }
-/** Capture the existing bounded test selection; callers revalidate after capture or execution. */
-export async function captureTestSources(workspace: ReturnType<typeof createWorkspace>, conversationId: number,
-  input: z.infer<typeof testSelection> & { grantId: string }, signal: AbortSignal, overlays: { path: string; text: string }[] = []) {
+/** Capture selected snapshots without granting additional paths or running code. */
+async function captureSelectedSources(workspace: ReturnType<typeof createWorkspace>, conversationId: number,
+  input: { grantId: string; files: string[] }, signal: AbortSignal, overlays: { path: string; text: string }[] = []) {
   const grant = workspace.authorized(conversationId, input.grantId, signal);
   const files: { path: string; text: string }[] = [];
   let bytes = 0;
@@ -48,9 +53,30 @@ export async function captureTestSources(workspace: ReturnType<typeof createWork
     if (bytes > 128 * 1024) throw new RuntimeApplicationError("WORKSPACE_FILE_TOO_LARGE", "Test snapshots exceed 128 KiB.");
     files.push({ path, text: file.text });
   }
+  workspace.authorized(conversationId, input.grantId, signal);
+  return { files, grant };
+}
+/** Capture the existing bounded test selection; callers revalidate after capture or execution. */
+export async function captureTestSources(workspace: ReturnType<typeof createWorkspace>, conversationId: number,
+  input: z.infer<typeof testSelection> & { grantId: string }, signal: AbortSignal, overlays: { path: string; text: string }[] = []) {
+  const { files, grant } = await captureSelectedSources(workspace, conversationId, input, signal, overlays);
   if (!input.tests.every(path => /\.test\.[mc]?[jt]s$/.test(path))) throw new RuntimeApplicationError("INVALID_PARAMS", "Select explicit .test JavaScript or TypeScript files.");
   workspace.authorized(conversationId, input.grantId, signal);
   return { files, grant };
+}
+/** Run one explicitly selected entry script on immutable snapshots; no host directory or dependencies. */
+export async function runWorkspaceScript(workspace: ReturnType<typeof createWorkspace>, conversationId: number,
+  input: z.infer<typeof runSelection> & { grantId: string }, signal: AbortSignal) {
+  const { files, grant } = await captureSelectedSources(workspace, conversationId, input, signal);
+  const report = await isolatedCheck({ files, entry: input.entry, args: input.args, format: input.format }, signal);
+  if (report.exitCode === undefined) throw new RuntimeApplicationError("CHECK_FAILED", "Script runner did not report an exit code.");
+  for (const file of files) {
+    const after = await workspace.read({ workspaceId: grant.workspaceId, path: file.path }, signal);
+    if (after.text !== file.text) throw new RuntimeApplicationError("WORKSPACE_FILE_CHANGED", "Snapshot source changed during script execution.");
+  }
+  workspace.authorized(conversationId, input.grantId, signal);
+  return { entry: input.entry, args: input.args, format: input.format,
+    files: files.map(file => ({ path: file.path, sha256: createHash("sha256").update(file.text).digest("hex") })), ...report, exitCode: report.exitCode };
 }
 /** Read and revalidate the same bounded snapshots for model tests and proposal review. */
 export async function testWorkspace(workspace: ReturnType<typeof createWorkspace>, conversationId: number,

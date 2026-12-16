@@ -2,7 +2,7 @@ import { LiveDoc, ResetEntry, type ConversationId, type Tx } from "@earendil-wor
 import { compactionState } from "./compaction.js";
 
 export const resumableReasons = new Set(["aborted", "model_error", "interrupted", "restart_limit", "no_model", "turn_limit"]);
-type Phase = "waiting" | "thinking" | "responding" | "computing" | "reading" | "searching" | "checking" | "testing" | "analyzing" | "compacting" | "approval" | null;
+type Phase = "waiting" | "thinking" | "responding" | "computing" | "reading" | "searching" | "checking" | "testing" | "scripting" | "analyzing" | "compacting" | "approval" | null;
 
 /** Shared read projection; Durable remains the sole owner of execution state. */
 export async function readChatState(tx: Tx, conversationId: ConversationId, fileChange: { status: string } | null) {
@@ -17,7 +17,7 @@ export async function readChatState(tx: Tx, conversationId: ConversationId, file
     if (item.type === "text" && item.text) phase = "responding";
   }
   const pendingTool = live.tools?.find(tool => tool.status !== "done");
-  if (live.run && pendingTool) phase = pendingTool.name === "update_plan" ? "responding" : pendingTool.name === "agent_analyze" ? "analyzing" : pendingTool.name === "workspace_test" ? "testing" : pendingTool.name === "workspace_check" ? "checking" : pendingTool.name === "workspace_search" ? "searching" : pendingTool.name.startsWith("workspace_") || pendingTool.name.startsWith("skill_") ? "reading" : "computing";
+  if (live.run && pendingTool) phase = pendingTool.name === "update_plan" ? "responding" : pendingTool.name === "agent_analyze" ? "analyzing" : pendingTool.name === "workspace_test" ? "testing" : pendingTool.name === "workspace_run_script" ? "scripting" : pendingTool.name === "workspace_check" ? "checking" : pendingTool.name === "workspace_search" ? "searching" : pendingTool.name.startsWith("workspace_") || pendingTool.name.startsWith("skill_") ? "reading" : "computing";
   if (live.run && fileChange?.status === "pending") phase = "approval";
   const activity = {
     conversationId, running: Boolean(live.run || compaction?.status === "running"), phase,
