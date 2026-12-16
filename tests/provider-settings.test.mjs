@@ -930,6 +930,8 @@ test("项目技能可与分析助手配合委派文档快照并按纯文本显�
       { id: 4, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'agent_analyze', isError: true, content: [{ type: 'text', text: 'SKILL_TOO_LARGE' }] }] },
       { id: 5, kind: 'pi.assistant', data: null, model: [{ role: 'assistant', content: [{ type: 'toolCall', name: 'agent_analyze', arguments: { task: '按技能运行固定测试', test: { files: ['combo.test.mjs'], tests: ['combo.test.mjs'], format: 'module' }, skill: { documents: [{ name: 'review' }] } } }], stopReason: 'toolUse' }] },
       { id: 6, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'agent_analyze', content: [{ type: 'text', text: JSON.stringify({ status: 'completed', answer: '组合委派 <b>完成</b>', truncated: false, execution: { results: [{ tool: 'snapshot_test', exitCode: 0, isError: false, text: 'TAP 通过', truncated: false }], truncated: false, failureReason: null }, testing: { tests: ['combo.test.mjs'], format: 'module', files: [{ path: 'combo.test.mjs', sha256: 'c'.repeat(64) }] }, skills: { documents: [{ name: 'review', path: 'SKILL.md', sha256: 'd'.repeat(64) }] }, usage: null }) }] }] },
+      { id: 7, kind: 'pi.assistant', data: null, model: [{ role: 'assistant', content: [{ type: 'toolCall', name: 'agent_analyze', arguments: { task: '结合文件与测试审查 <b>边界</b>', files: ['impl.ts'], test: { files: ['combo.test.mjs'], tests: ['combo.test.mjs'], format: 'module' } } }], stopReason: 'toolUse' }] },
+      { id: 8, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'agent_analyze', content: [{ type: 'text', text: JSON.stringify({ status: 'completed', answer: '组合文件与测试 <i>完成</i>', truncated: false, execution: { results: [{ tool: 'snapshot_test', exitCode: 0, isError: false, text: 'TAP 通过', truncated: false }], truncated: false, failureReason: null }, files: [{ path: 'impl.ts', sha256: 'e'.repeat(64) }], testing: { tests: ['combo.test.mjs'], format: 'module', files: [{ path: 'combo.test.mjs', sha256: 'f'.repeat(64) }] }, usage: null }) }] }] },
     ];
   });
   await page.getByRole('button', { name: '刷新历史', exact: true }).click();
@@ -948,7 +950,13 @@ test("项目技能可与分析助手配合委派文档快照并按纯文本显�
   await transcript.getByText('委派技能', { exact: true }).click();
   assert.match(await transcript.locator('.chat-notes pre').first().innerText(), /技能快照：\n\.agents\/skills\/review\/SKILL\.md\n\.agents\/skills\/review\/references\/rules\/边界\.md/);
   await transcript.getByText('委派测试与技能', { exact: true }).click();
-  assert.match(await transcript.locator('.chat-notes pre').last().innerText(), /测试快照：\ncombo\.test\.mjs\n\n技能快照：\n\.agents\/skills\/review\/SKILL\.md/);
+  assert.match(await transcript.locator('.chat-notes pre').nth(1).innerText(), /测试快照：\ncombo\.test\.mjs\n\n技能快照：\n\.agents\/skills\/review\/SKILL\.md/);
+  await transcript.getByText('委派文件与测试', { exact: true }).click();
+  assert.match(await transcript.locator('.chat-notes pre').last().innerText(), /文件快照：\nimpl\.ts\n\n测试快照：\ncombo\.test\.mjs/);
+  assert.match(await transcript.innerText(), /文件快照：\nimpl\.ts · e{64}/);
+  assert.match(await transcript.innerText(), /测试快照（捕获版本）：\ncombo\.test\.mjs · f{64}/);
+  assert.match(await transcript.innerText(), /组合文件与测试 <i>完成<\/i>/);
+  assert.equal(await transcript.locator('img').count(), 0);
   for (const theme of ['dark', 'light']) {
     await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, theme);
     await page.setViewportSize({ width: 390, height: 844 });

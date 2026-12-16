@@ -192,15 +192,19 @@ function toolCalls(value: unknown): { code: string; language: string }[] {
         return [{ code: lines.join("\n"), language: "更新计划" }];
       }
       if (part.name === "agent_analyze") {
+        const files = args && typeof args === "object" && "files" in args && Array.isArray(args.files) ? args.files : null;
         const testing = args && typeof args === "object" && "test" in args && args.test && typeof args.test === "object" ? args.test : null;
         const skill = args && typeof args === "object" && "skill" in args && args.skill && typeof args.skill === "object" ? args.skill : null;
         const documents = skill && "documents" in skill && Array.isArray(skill.documents) ? skill.documents : [];
         const references = documents.flatMap((document: unknown) => document && typeof document === "object" && "name" in document && typeof document.name === "string"
           ? [".agents/skills/" + document.name + "/" + ("path" in document && typeof document.path === "string" ? document.path : "SKILL.md")] : []);
+        const scopes = [...(files && files.length ? ["文件"] : []), ...(testing ? ["测试"] : []), ...(references.length ? ["技能"] : [])];
+        const language = scopes.length === 0 || (scopes.length === 1 && scopes[0] === "文件") ? "委派分析"
+          : "委派" + (scopes.length === 1 ? scopes[0] : scopes.length === 2 ? scopes[0] + "与" + scopes[1] : scopes[0] + "、" + scopes[1] + "与" + scopes[2]);
         return args && typeof args === "object" && "task" in args && typeof args.task === "string" ? [{ code: args.task +
-          ("files" in args && Array.isArray(args.files) ? "\n\n文件快照：\n" + args.files.filter((path: unknown) => typeof path === "string").join("\n") : "") +
+          (files && files.length ? "\n\n文件快照：\n" + files.filter((path: unknown) => typeof path === "string").join("\n") : "") +
           (testing && "files" in testing && Array.isArray(testing.files) ? "\n\n测试快照：\n" + testing.files.filter((path: unknown) => typeof path === "string").join("\n") : "") +
-          (references.length ? "\n\n技能快照：\n" + references.join("\n") : ""), language: testing && references.length ? "委派测试与技能" : testing ? "委派测试" : references.length ? "委派技能" : "委派分析" }] : [];
+          (references.length ? "\n\n技能快照：\n" + references.join("\n") : ""), language }] : [];
       }
       if (part.name === "workspace_search") {
         return args && typeof args === "object" && "query" in args && typeof args.query === "string" && (!("path" in args) || typeof args.path === "string")

@@ -933,7 +933,7 @@ test("delegated tests worker rejects implicit consent, scope changes and paramet
     return (f.calls.at(-1)?.messages as { role: string; content: string }[]).filter(message => message.role === "tool").at(-1)!.content;
   }
   assert.equal(await run({ grantId, test }, false), "WORKSPACE_TEST_NOT_ENABLED");
-  for (const args of [{ test }, { grantId, test, files: ["check.test.mjs"] }, { grantId, test: { ...test, files: [] } }, { grantId, test: { ...test, tests: ["other.test.mjs"] } }]) assert.match(await run(args), /Validation failed|INVALID_PARAMS/);
+  for (const args of [{ test }, { grantId, test, files: [] }, { grantId, test: { ...test, files: ["check.test.mjs", "check.test.mjs"] } }, { grantId, test: { ...test, files: [] } }, { grantId, test: { ...test, tests: ["other.test.mjs"] } }]) assert.match(await run(args), /Validation failed|INVALID_PARAMS/);
   const other = await createUserConversation(f.host.harness, randomUUID(), "其他测试");
   const foreign = f.host.workspace.authorize(other.id, workspaceId, new AbortController().signal)!;
   assert.equal(await run({ grantId: foreign.id, test }), "WORKSPACE_NOT_AUTHORIZED");
@@ -1124,6 +1124,72 @@ test("delegated files and skills share one worker and recover both captured snap
   const conflict = await f.request("conversation.chat.submit", { ...input, projectSkills: false, skillGrantId: undefined }); assert.ok(!conflict.success && conflict.error.code === "REQUEST_ID_CONFLICT");
 });
 
+test("delegated files and tests share one worker only with their own consents and fixed snapshots", { timeout: 30_000 }, async context => {
+  const f = await fixture(context);
+  const root = join(f.directory, "combo-files-tests"); await mkdir(root);
+  const source = "export const add=(a,b)=>a+b;\nconst comboFileMarker='combo-file-body-marker';";
+  const note = "# Notes\ncombo-note-marker";
+  const testText = "import test from 'node:test'; import assert from 'node:assert/strict'; import {add} from './impl.mjs'; test('combined',()=>assert.equal(add(2,3),5)); // combo-test-body-marker";
+  await writeFile(join(root, "impl.mjs"), source);
+  await writeFile(join(root, "notes.md"), note);
+  await writeFile(join(root, "impl.test.mjs"), testText);
+  await writeFile(join(root, "unused.md"), "combo-unused-file-marker");
+  const opened = await f.request("workspace.open", { path: root }); assert.ok(opened.success);
+  const allowed = await f.request("conversation.workspace.authorize", { conversationId: f.conversation.id, workspaceId: (opened.result.workspace as { id: string }).id }); assert.ok(allowed.success);
+  const grantId = (allowed.result.grant as { id: string }).id;
+  const files = ["impl.mjs", "notes.md"];
+  const test = { files: ["impl.mjs", "impl.test.mjs"], tests: ["impl.test.mjs"], format: "module" };
+  const input = { ...f.input("结合文件和测试审查"), analysis: true, analysisTests: true, analysisTestGrantId: grantId };
+  if (!canCheckSource()) {
+    const unavailable = await f.request("conversation.chat.submit", input);
+    assert.ok(!unavailable.success && unavailable.error.code === "CHECK_UNAVAILABLE");
+    assert.equal((await f.children()).length, 0); return;
+  }
+  f.setTool("agent_analyze", { task: "结合文件与测试审查。", grantId, files, test });
+  const missingConsent = await f.request("conversation.chat.submit", { ...f.input("缺少测试同意"), analysis: true }); assert.ok(missingConsent.success); await f.settled(missingConsent.result.submissionId);
+  assert.equal((await f.children()).length, 0);
+  assert.equal((f.calls.at(-1)?.messages as { role: string; content: string }[]).filter(message => message.role === "tool").at(-1)!.content, "WORKSPACE_TEST_NOT_ENABLED");
+  const baseline = f.calls.length;
+  f.setMode("slow");
+  f.setTools([{ name: "agent_analyze", args: { task: "结合文件快照和固定测试审查并总结。", grantId, files, test } },
+    { name: "snapshot_read", args: { path: "impl.mjs", startLine: 2, lineCount: 1 } },
+    { name: "snapshot_test", args: {} }]);
+  const submitted = await f.request("conversation.chat.submit", input); assert.ok(submitted.success);
+  const deadline = Date.now() + 5000;
+  while (f.calls.length < baseline + 4) { assert.ok(Date.now() < deadline); await new Promise(resolve => setTimeout(resolve, 10)); }
+  const [child] = await f.children(); assert.ok(child);
+  const agent = await f.host.harness.snapshot(AgentDoc, child.id, BACKGROUND_CONTEXT);
+  assert.deepEqual(agent?.tools, ["snapshot_test", "snapshot_read"]); assert.deepEqual(agent?.extensions, ["analysis-tests"]); assert.equal(agent?.maxTurns, 3);
+  assert.equal(f.host.workspace.authorization(child.id), null);
+  assert.equal(JSON.stringify(f.calls[baseline]?.tools).includes('"snapshot_test"'), false);
+  const first = JSON.stringify(f.calls[baseline + 1]?.messages);
+  for (const marker of ["combo-file-body-marker", "combo-note-marker"]) assert.ok(first.includes(marker), "explicit file snapshots are provided to the child");
+  assert.equal(first.includes("combo-test-body-marker"), false, "test bodies stay only in the isolated snapshot entry");
+  assert.equal(first.includes("combo-unused-file-marker"), false); assert.equal(first.includes(root), false);
+  assert.match(JSON.stringify(f.calls[baseline + 2]?.messages), /combo-file-body-marker/);
+  assert.match(JSON.stringify(f.calls[baseline + 3]?.messages), /TAP version 13/);
+  await f.request("conversation.workspace.revoke", { conversationId: f.conversation.id, grantId });
+  await writeFile(join(root, "impl.mjs"), "combo-changed-file-marker");
+  await writeFile(join(root, "notes.md"), "combo-changed-note-marker");
+  await rm(join(root, "impl.test.mjs"));
+  f.setMode("success"); await f.reopen(); assert.equal((await f.settled(submitted.result.submissionId)).status, "done");
+  const restored = await f.host.conversation(child.id); assert.ok(restored);
+  const entries = await restored.entries({}, 20, undefined, BACKGROUND_CONTEXT);
+  assert.equal(entries.items.filter(entry => entry.kind === "studio.analysis-sources").length, 1);
+  assert.equal(entries.items.filter(entry => entry.kind === "studio.analysis-tests").length, 1);
+  assert.equal(entries.items.filter(entry => entry.kind === "studio.analysis-skills").length, 0);
+  assert.equal(entries.items.filter(entry => entry.kind === "pi.tool-result").length, 2, "saved snapshot read and fixed test are not re-executed");
+  const messages = f.calls.at(-1)?.messages as { role: string; content: string }[];
+  const report = JSON.parse(messages.filter(message => message.role === "tool").at(-1)!.content) as { status: string; files: unknown; testing: { files: { path: string; sha256: string }[]; tests: string[]; format: string }; execution: { results: { tool: string; exitCode?: number; isError: boolean }[] } };
+  assert.equal(report.status, "completed");
+  assert.deepEqual(report.files, [{ path: "impl.mjs", sha256: createHash("sha256").update(source).digest("hex") }, { path: "notes.md", sha256: createHash("sha256").update(note).digest("hex") }]);
+  assert.deepEqual(report.testing, { tests: ["impl.test.mjs"], format: "module", files: [{ path: "impl.mjs", sha256: createHash("sha256").update(source).digest("hex") }, { path: "impl.test.mjs", sha256: createHash("sha256").update(testText).digest("hex") }] });
+  assert.equal(report.execution.results.length, 1); assert.equal(report.execution.results[0]?.tool, "snapshot_test"); assert.equal(report.execution.results[0]?.exitCode, 0); assert.equal(report.execution.results[0]?.isError, false);
+  for (const changed of ["combo-changed-file-marker", "combo-changed-note-marker"]) assert.equal(JSON.stringify(f.calls).includes(changed), false);
+  const duplicate = await f.request("conversation.chat.submit", input); assert.ok(duplicate.success && duplicate.result.submissionId === submitted.result.submissionId);
+  const conflict = await f.request("conversation.chat.submit", { ...input, analysisTests: false, analysisTestGrantId: undefined }); assert.ok(!conflict.success && conflict.error.code === "REQUEST_ID_CONFLICT");
+});
+
 test("delegated tests and skills combine only with explicit consent and fixed snapshots", { timeout: 30_000 }, async context => {
   const f = await fixture(context);
   const root = join(f.directory, "combo-tests"); await mkdir(root);
@@ -1146,15 +1212,15 @@ test("delegated tests and skills combine only with explicit consent and fixed sn
   }
   const full = { ...f.input("按技能运行固定测试"), analysis: true, analysisRounds: 4, projectSkills: true, skillGrantId: grantId, analysisTests: true, analysisTestGrantId: grantId };
   if (!canCheckSource()) {
-    f.setTool("agent_analyze", { task: "按技能运行固定测试。", grantId, files: ["README.md"], test, skill });
-    const invalid = await f.request("conversation.chat.submit", { ...f.input("按技能运行固定测试"), analysis: true, projectSkills: true, skillGrantId: grantId }); assert.ok(invalid.success); await f.settled(invalid.result.submissionId);
+    f.setTool("agent_analyze", { task: "按技能运行固定测试。", grantId, test: { ...test, files: ["combo.test.mjs", "combo.test.mjs"] }, skill });
+    const invalid = await f.request("conversation.chat.submit", { ...full, requestId: randomUUID() }); assert.ok(invalid.success); await f.settled(invalid.result.submissionId);
     assert.equal((await f.children()).length, 0);
     assert.match((f.calls.at(-1)?.messages as { role: string; content: string }[]).filter(message => message.role === "tool").at(-1)!.content, /Validation failed|INVALID_PARAMS/);
     assert.equal(await fail({ test, skill }, { projectSkills: true, skillGrantId: grantId }), "WORKSPACE_TEST_NOT_ENABLED");
     const unavailable = await f.request("conversation.chat.submit", full); assert.ok(!unavailable.success && unavailable.error.code === "CHECK_UNAVAILABLE");
     assert.equal((await f.children()).length, 0); return;
   }
-  assert.match(await fail({ files: ["README.md"], test, skill }, { projectSkills: true, skillGrantId: grantId, analysisTests: true, analysisTestGrantId: grantId }), /Validation failed|INVALID_PARAMS/);
+  assert.equal(await fail({ files: ["README.md"], test, skill }, { projectSkills: true, skillGrantId: grantId }), "WORKSPACE_TEST_NOT_ENABLED");
   assert.equal(await fail({ test, skill }, { projectSkills: true, skillGrantId: grantId }), "WORKSPACE_TEST_NOT_ENABLED");
   assert.equal(await fail({ test, skill }, { analysisTests: true, analysisTestGrantId: grantId }), "SKILLS_NOT_ENABLED");
   const baseline = f.calls.length;
