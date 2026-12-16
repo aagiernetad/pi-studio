@@ -877,6 +877,11 @@ test("助手测试与修改建议独立授权，未知发送保留原范围，�
     const multi = { ...report, proposal: { path: 'add.ts', baseSha256: 'a'.repeat(64), edits: [{ oldText: 'a-b', newText: '<img src=x>a+b' }, { oldText: 'const y = 1;', newText: 'const y = 2;' }] } };
     delete multi.proposalTest;
     window.fixture.entries[1].push({ id: 8, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'agent_analyze', content: [{ type: 'text', text: JSON.stringify(multi) }] }] });
+    const createdCandidate = { path: 'helper.ts', created: true, sha256: 'e'.repeat(64) };
+    const created = { ...report, proposal: { path: 'helper.ts', content: 'export const <img src=x> = 1;' }, proposalTest: { passed: true, exitCode: 0, candidate: createdCandidate },
+      execution: { ...report.execution, results: [...report.execution.results, { tool: 'snapshot_propose_create', isError: false, text: 'helper.ts · 新建', truncated: false },
+        { tool: 'snapshot_test', isError: false, exitCode: 0, candidate: createdCandidate, text: 'ok 1 - created helper', truncated: false }] } };
+    window.fixture.entries[1].push({ id: 9, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'agent_analyze', content: [{ type: 'text', text: JSON.stringify(created) }] }] });
   });
   await page.getByRole('button', { name: '刷新历史', exact: true }).click();
   const transcript = page.locator('.transcript-list');
@@ -885,7 +890,9 @@ test("助手测试与修改建议独立授权，未知发送保留原范围，�
   assert.match(await transcript.innerText(), /共 2 处替换：/); assert.match(await transcript.innerText(), /第 1 处替换前：\na-b\n第 1 处替换后：\n<img src=x>a\+b/);
   assert.match(await transcript.innerText(), /第 2 处替换前：\nconst y = 1;\n第 2 处替换后：\nconst y = 2;/);
   assert.match(await transcript.innerText(), /生成修改建议 · 已返回/);
-  assert.match(await transcript.innerText(), /候选测试 · 已返回（退出码 0）/); assert.match(await transcript.innerText(), /候选版本：add.ts · c{64}/);
+  assert.match(await transcript.innerText(), /助手新建建议：\nhelper\.ts\n内容：\nexport const <img src=x> = 1;\n当前建议候选测试：通过（退出码 0）\n候选版本：e{64}/);
+  assert.match(await transcript.innerText(), /生成新建建议 · 已返回/);
+  assert.match(await transcript.innerText(), /候选测试 · 已返回（退出码 0）/); assert.match(await transcript.innerText(), /候选版本：add.ts · c{64}/); assert.match(await transcript.innerText(), /候选版本：helper\.ts · e{64}/);
   assert.match(await transcript.innerText(), /当前建议候选测试：通过（退出码 0）/);
   assert.match(await transcript.innerText(), /当前建议候选测试：未通过（退出码 1）/);
   assert.match(await transcript.innerText(), /当前建议候选测试：未记录/);

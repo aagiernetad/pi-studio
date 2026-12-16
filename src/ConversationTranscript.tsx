@@ -105,8 +105,10 @@ function modelText(value: unknown): string | null {
             const proposal = value.proposal && typeof value.proposal === "object" ? value.proposal as Record<string, unknown> : null;
             const proposalTest = value.proposalTest && typeof value.proposalTest === "object" ? value.proposalTest as Record<string, unknown> : null;
             const testedVersion = proposalTest?.candidate && typeof proposalTest.candidate === "object" ? proposalTest.candidate as Record<string, unknown> : null;
-            const tested = proposal && testedVersion?.path === proposal.path && testedVersion?.baseSha256 === proposal.baseSha256 && typeof testedVersion?.sha256 === "string" &&
+            const tested = proposal && testedVersion?.path === proposal.path && typeof testedVersion?.sha256 === "string" &&
+              (typeof proposal.content === "string" ? testedVersion?.created === true : testedVersion?.baseSha256 === proposal.baseSha256) &&
               typeof proposalTest?.passed === "boolean" && typeof proposalTest.exitCode === "number" && Number.isInteger(proposalTest.exitCode) && proposalTest.exitCode >= 0;
+            const proposalCreate = proposal && typeof proposal.path === "string" && typeof proposal.content === "string" && typeof proposal.oldText !== "string" && !Array.isArray(proposal.edits) ? proposal.content : null;
             const proposalEdits = proposal && Array.isArray(proposal.edits)
               ? proposal.edits.flatMap(item => item && typeof item === "object" && typeof (item as Record<string, unknown>).oldText === "string" && typeof (item as Record<string, unknown>).newText === "string"
                 ? [{ oldText: (item as Record<string, unknown>).oldText as string, newText: (item as Record<string, unknown>).newText as string }] : [])
@@ -116,14 +118,17 @@ function modelText(value: unknown): string | null {
             const results = computation && Array.isArray(computation.results) ? computation.results.flatMap(result => {
               if (!result || typeof result.tool !== "string" || typeof result.text !== "string") return [];
               const candidate = result.candidate && typeof result.candidate.path === "string" && typeof result.candidate.sha256 === "string" ? result.candidate : null;
-              const label = result.tool === "snapshot_test" ? candidate ? "候选测试" : "快照测试" : result.tool === "snapshot_propose_edit" ? "生成修改建议" : result.tool;
+              const label = result.tool === "snapshot_test" ? candidate ? "候选测试" : "快照测试" : result.tool === "snapshot_propose_edit" ? "生成修改建议" : result.tool === "snapshot_propose_create" ? "生成新建建议" : result.tool;
               return [`${label} · ${result.isError ? "执行失败" : "已返回"}${typeof result.exitCode === "number" ? `（退出码 ${result.exitCode}）` : ""}` +
                 (candidate ? `\n候选版本：${candidate.path} · ${candidate.sha256}` : "") + `\n${result.text}${result.truncated ? execution ? "\n（执行输出已截断）" : "\n（计算输出已截断）" : ""}`];
             }) : [];
             text.push((value.status === "completed" ? value.answer || "分析助手未返回文本。" : "分析助手未完成。") + (value.truncated ? "\n（分析结果已截断）" : "") +
               (computation ? (execution ? "\n助手执行记录：\n" : "\n助手计算记录：\n") + (results.join("\n\n") || (execution ? "未返回执行结果。" : "未返回计算结果。")) + (computation.truncated ? execution ? "\n（仅展示部分执行记录）" : "\n（仅展示部分计算记录）" : "") : "") +
               ((value.failureReason ?? computation?.failureReason) === "turn_limit" ? `\n助手已达到 ${turnLimit} 轮模型请求上限，未自动继续。` : "") +
-              (proposal && typeof proposal.path === "string" && typeof proposal.baseSha256 === "string" && proposalEdits && proposalEdits.length && (Array.isArray(proposal.edits) || typeof proposal.oldText === "string") ?
+              (proposal && proposalCreate !== null ?
+                `\n助手新建建议：\n${proposal.path as string}\n内容：\n${proposalCreate}` +
+                  (tested ? `\n当前建议候选测试：${proposalTest!.passed && proposalTest!.exitCode === 0 ? "通过" : "未通过"}（退出码 ${proposalTest!.exitCode}）\n候选版本：${testedVersion!.sha256}` : "\n当前建议候选测试：未记录") :
+                proposal && typeof proposal.path === "string" && typeof proposal.baseSha256 === "string" && proposalEdits && proposalEdits.length && (Array.isArray(proposal.edits) || typeof proposal.oldText === "string") ?
                 `\n助手修改建议：\n${proposal.path} · ${proposal.baseSha256}` +
                 (Array.isArray(proposal.edits)
                   ? `\n共 ${proposalEdits.length} 处替换：\n` + proposalEdits.map((edit, index) => `第 ${index + 1} 处替换前：\n${edit.oldText}\n第 ${index + 1} 处替换后：\n${edit.newText}`).join("\n")

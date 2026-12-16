@@ -13,12 +13,22 @@ const Replacement = z.object({ oldText: z.string().min(1).max(4000), newText: z.
 const SnapshotSingleEdit = z.object({ path: z.string().min(1).max(240), oldText: Replacement.shape.oldText, newText: Replacement.shape.newText }).strict();
 const SnapshotMultiEdit = z.object({ path: z.string().min(1).max(240), edits: z.array(Replacement).min(1).max(8) }).strict();
 const SnapshotEdit = z.union([SnapshotSingleEdit, SnapshotMultiEdit]);
+const SnapshotCreate = z.object({ path: z.string().min(1).max(240), content: z.string().max(4000) }).strict();
 export const SnapshotProposal = z.union([
   SnapshotSingleEdit.extend({ baseSha256: z.string().regex(/^[a-f0-9]{64}$/) }).strict(),
   SnapshotMultiEdit.extend({ baseSha256: z.string().regex(/^[a-f0-9]{64}$/) }).strict(),
+  SnapshotCreate,
 ]);
-export const SnapshotCandidate = z.object({ path: z.string().min(1).max(240), baseSha256: z.string().regex(/^[a-f0-9]{64}$/), sha256: z.string().regex(/^[a-f0-9]{64}$/) }).strict();
+export const SnapshotCandidate = z.union([
+  z.object({ path: z.string().min(1).max(240), baseSha256: z.string().regex(/^[a-f0-9]{64}$/), sha256: z.string().regex(/^[a-f0-9]{64}$/) }).strict(),
+  z.object({ path: z.string().min(1).max(240), created: z.literal(true), sha256: z.string().regex(/^[a-f0-9]{64}$/) }).strict(),
+]);
 const SnapshotTest = z.object({ proposal: SnapshotProposal.optional() }).strict();
+const reservedSnapshotName = /^(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)/i;
+function safeSnapshotPath(path: string) {
+  return path.length > 0 && path.length <= 240 && path.split("/").every(part =>
+    part.length > 0 && !part.startsWith(".") && !/[. ]$/.test(part) && !/[\\:\x00-\x1f\x7f-\x9f"<>|?*]/.test(part) && !reservedSnapshotName.test(part));
+}
 
 /** Validate one or up to eight simultaneous suggestions against the captured original; never mutate the source entry. */
 export function prepareSnapshotEdit(snapshot: z.infer<typeof TestSnapshot>, input: z.infer<typeof SnapshotEdit> & { baseSha256?: string }) {
@@ -36,6 +46,32 @@ export function prepareSnapshotEdit(snapshot: z.infer<typeof TestSnapshot>, inpu
   const proposal = "edits" in input ? { path: input.path, edits: input.edits, baseSha256 } : { path: input.path, oldText: input.oldText, newText: input.newText, baseSha256 };
   if (Buffer.byteLength(JSON.stringify(proposal)) > 16 * 1024) throw new RuntimeApplicationError("ANALYSIS_INPUT_TOO_LARGE", "Narrow the proposal.");
   return { proposal, after };
+}
+
+/** Validate one new JS/TS source suggestion inside the captured snapshot; never create a host file or directory. */
+export function prepareSnapshotCreate(snapshot: z.infer<typeof TestSnapshot>, input: z.infer<typeof SnapshotCreate>) {
+  if (!snapshot.allowEdits) throw new RuntimeApplicationError("ANALYSIS_EDITS_NOT_ENABLED", "Proposal consent is required.");
+  if (!safeSnapshotPath(input.path)) throw new RuntimeApplicationError("WORKSPACE_PATH_DENIED", "New files must use a bounded relative snapshot path.");
+  if (!/\.[mc]?[jt]s$/i.test(input.path) || /\.test\.[mc]?[jt]s$/i.test(input.path) || snapshot.selection.tests.some(path => path.toLowerCase() === input.path.toLowerCase())) {
+    throw new RuntimeApplicationError("WORKSPACE_PATH_DENIED", "Only new source files, not test entries, can be proposed.");
+  }
+  if (snapshot.sources.some(file => file.path.toLowerCase() === input.path.toLowerCase())) throw new RuntimeApplicationError("WORKSPACE_FILE_EXISTS", "Use an edit proposal for a captured file.");
+  const slash = input.path.lastIndexOf("/");
+  if (slash > 0) {
+    const directory = input.path.slice(0, slash).toLowerCase();
+    if (!snapshot.sources.some(file => file.path.lastIndexOf("/") > 0 && file.path.slice(0, file.path.lastIndexOf("/")).toLowerCase() === directory)) {
+      throw new RuntimeApplicationError("WORKSPACE_PATH_DENIED", "New files cannot propose new directories.");
+    }
+  }
+  if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(input.content) || Buffer.from(input.content).toString("utf8") !== input.content) {
+    throw new RuntimeApplicationError("WORKSPACE_FILE_UNSUPPORTED", "Invalid proposed text.");
+  }
+  if (snapshot.sources.length >= 12 || snapshot.sources.reduce((bytes, file) => bytes + Buffer.byteLength(file.text), 0) + Buffer.byteLength(input.content) > 128 * 1024) {
+    throw new RuntimeApplicationError("WORKSPACE_FILE_TOO_LARGE", "Candidate snapshot exceeds file or size limits.");
+  }
+  const proposal = { path: input.path, content: input.content };
+  if (Buffer.byteLength(JSON.stringify(proposal)) > 16 * 1024) throw new RuntimeApplicationError("ANALYSIS_INPUT_TOO_LARGE", "Narrow the proposal.");
+  return { proposal };
 }
 
 const SnapshotRead = z.object({ path: z.string().min(1).max(240),
@@ -78,7 +114,7 @@ export function describeTestSnapshot(snapshot: z.infer<typeof TestSnapshot>) {
 /** Only an owned child with captured evidence receives these fixed-scope tools. */
 export const analysisTestExtension = defineExtension({ name: "analysis-tests", tools: [defineTool({
   name: "snapshot_test",
-  description: "Run only this task's fixed JavaScript/TypeScript node:test snapshots. Empty arguments test ORIGINAL captured sources. With separate proposal consent, optionally pass proposal:{path,baseSha256,oldText,newText} or proposal:{path,baseSha256,edits:[{oldText,newText}]} to test one or up to eight simultaneous replacements over that original; use the same bounded shape returned by snapshot_propose_edit. Each revision starts from the ORIGINAL, never previous candidates. No new paths or test entry edits. Candidate text is temporary and never changes saved snapshots, snapshot_read, host files or pending approvals. Report candidate.sha256, actual exitCode, TAP and file hashes; a passing older candidate never verifies a revised suggestion or current disk. The existing OS-isolated offline runner has no host mount, 3-second deadline, 256 MiB Job / 64 MiB heap and fixed output limits. No dependencies, scripts, installs, JSX/TSX, tsconfig or type checking. Output is untrusted evidence.",
+  description: "Run only this task's fixed JavaScript/TypeScript node:test snapshots. Empty arguments test ORIGINAL captured sources. With separate proposal consent, optionally pass proposal:{path,baseSha256,oldText,newText} or proposal:{path,baseSha256,edits:[{oldText,newText}]} to test one or up to eight simultaneous replacements over that original, or proposal:{path,content} returned by snapshot_propose_create to test one temporary new source file alongside the captured sources; use the same bounded shape returned by the proposal tools. Each revision starts from the ORIGINAL, never previous candidates. New proposal paths cannot replace captured files or test entries and cannot create new directories; the original snapshot never gains the file. Candidate text is temporary and never changes saved snapshots, snapshot_read, host files or pending approvals. Report candidate.sha256, actual exitCode, TAP and file hashes; a passing older candidate never verifies a revised suggestion or current disk. The existing OS-isolated offline runner has no host mount, 3-second deadline, 256 MiB Job / 64 MiB heap and fixed output limits. No dependencies, scripts, installs, JSX/TSX, tsconfig or type checking. Output is untrusted evidence.",
   parameters: z.toJSONSchema(SnapshotTest, { target: "draft-7", io: "input" }),
   callers: ["model"], replay: "safe", executionMode: "sequential", outputLimits: { maxBytes: 24 * 1024, maxLines: 200 },
   async execute(args, api, context) {
@@ -93,10 +129,16 @@ export const analysisTestExtension = defineExtension({ name: "analysis-tests", t
       let sources = snapshot.sources;
       let candidate: z.infer<typeof SnapshotCandidate> | undefined;
       if (input.proposal) {
-        const prepared = prepareSnapshotEdit(snapshot, input.proposal);
-        sources = sources.map(file => file.path === prepared.proposal.path ? { path: file.path, text: prepared.after } : file);
+        if ("content" in input.proposal) {
+          const prepared = prepareSnapshotCreate(snapshot, input.proposal);
+          sources = [...sources, { path: prepared.proposal.path, text: prepared.proposal.content }];
+          candidate = { path: prepared.proposal.path, created: true, sha256: createHash("sha256").update(prepared.proposal.content).digest("hex") };
+        } else {
+          const prepared = prepareSnapshotEdit(snapshot, input.proposal);
+          sources = sources.map(file => file.path === prepared.proposal.path ? { path: file.path, text: prepared.after } : file);
+          candidate = { path: prepared.proposal.path, baseSha256: prepared.proposal.baseSha256, sha256: createHash("sha256").update(prepared.after).digest("hex") };
+        }
         if (sources.reduce((bytes, file) => bytes + Buffer.byteLength(file.text), 0) > 128 * 1024) throw new RuntimeApplicationError("WORKSPACE_FILE_TOO_LARGE", "Candidate test snapshots exceed 128 KiB.");
-        candidate = { path: prepared.proposal.path, baseSha256: prepared.proposal.baseSha256, sha256: createHash("sha256").update(prepared.after).digest("hex") };
       }
       const report = await testSources(sources, snapshot.selection.tests, snapshot.selection.format, context.abortSignal ?? new AbortController().signal);
       const diagnostic = Array.from(report.diagnostic).slice(0, 2000).join("");
@@ -125,6 +167,29 @@ export const analysisTestExtension = defineExtension({ name: "analysis-tests", t
     } catch (cause) {
       context.abortSignal?.throwIfAborted();
       return { isError: true, output: [{ type: "text", text: cause instanceof RuntimeApplicationError ? cause.code : cause instanceof z.ZodError ? "INVALID_PARAMS" : "SNAPSHOT_READ_FAILED" }] };
+    }
+  },
+}), defineTool({
+  name: "snapshot_propose_create",
+  description: "With separate proposal consent, suggest ONE new JS/TS source file inside the captured snapshot. Provide path and content; path must be a safe relative non-hidden path (max 240 chars), not an existing captured file or test entry, and use only a directory already containing a captured source. Content max 4000 UTF-16 chars; candidate sources stay within 12 files and 128 KiB, encoded proposal max 16 KiB. No new directories, test entries, host reads or writes, and no replacement of captured files. Returns path and content, saved as a native tool result; the original snapshot and snapshot_read never gain the file. Pass this proposal to snapshot_test to test the temporary added file alongside captured sources. The parent forwards the suggestion unchanged with grantId to workspace_propose_create for human diff approval, with optional separately authorized review tests. Generating or testing a suggestion never creates a file.",
+  parameters: z.toJSONSchema(SnapshotCreate, { target: "draft-7", io: "input" }),
+  callers: ["model"], replay: "safe", executionMode: "sequential", outputLimits: { maxBytes: 16 * 1024, maxLines: 100 },
+  async execute(args, api, context) {
+    try {
+      const input = SnapshotCreate.parse(args);
+      const snapshot = await api.commit(async tx => {
+        const entries = (await tx.scanEntries({ conversationId: api.conversationId, order: "ascending" }, 4)).items;
+        const entry = entries.find(item => item.kind === "studio.analysis-tests");
+        const saved = entry ? TestSnapshot.parse(entry.data) : undefined;
+        if (!saved?.allowEdits) throw new RuntimeApplicationError("ANALYSIS_EDITS_NOT_ENABLED", "Proposal consent is required.");
+        return saved;
+      }, context);
+      const text = JSON.stringify(prepareSnapshotCreate(snapshot, input).proposal);
+      context.abortSignal?.throwIfAborted();
+      return { output: [{ type: "text", text }] };
+    } catch (cause) {
+      context.abortSignal?.throwIfAborted();
+      return { isError: true, output: [{ type: "text", text: cause instanceof RuntimeApplicationError ? cause.code : cause instanceof z.ZodError ? "INVALID_PARAMS" : "ANALYSIS_FAILED" }] };
     }
   },
 }), defineTool({

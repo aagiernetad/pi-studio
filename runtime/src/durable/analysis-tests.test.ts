@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
-import { prepareSnapshotEdit, readCapturedTestFile, SnapshotProposal, TestSnapshot } from "./analysis-tests.js";
+import { prepareSnapshotCreate, prepareSnapshotEdit, readCapturedTestFile, SnapshotProposal, TestSnapshot } from "./analysis-tests.js";
 
 test("captured test snapshot reader serves bounded line windows only", () => {
   const text = ["line-one", "line-two", "line-three", "line-four"].join("\n") + "\n";
@@ -55,4 +55,42 @@ test("captured snapshot proposals apply simultaneous replacements to the origina
   assert.equal(SnapshotProposal.safeParse({ ...single.proposal, edits }).success, false, "both proposal forms cannot be combined");
   assert.equal(SnapshotProposal.safeParse({ path: "add.mjs", baseSha256,
     edits: Array.from({ length: 9 }, (_, index) => ({ oldText: `line-${index}`, newText: `changed-${index}` })) }).success, false);
+});
+
+test("captured snapshot create proposals stay bounded and never mutate captured sources", () => {
+  const testText = "import test from 'node:test';";
+  const snapshot = TestSnapshot.parse({ selection: { files: ["add.mjs", "add.test.mjs"], tests: ["add.test.mjs"], format: "module" },
+    allowEdits: true, sources: [{ path: "add.mjs", text: "export const add=(a,b)=>a-b;" }, { path: "add.test.mjs", text: testText }] });
+  const prepared = prepareSnapshotCreate(snapshot, { path: "helper.mjs", content: "export const add=(a,b)=>a+b;\n" });
+  assert.deepEqual(prepared.proposal, { path: "helper.mjs", content: "export const add=(a,b)=>a+b;\n" });
+  assert.deepEqual(SnapshotProposal.parse(prepared.proposal), prepared.proposal);
+  assert.deepEqual(snapshot.sources.map(file => file.path), ["add.mjs", "add.test.mjs"], "create proposals never append to the captured original");
+  const nested = TestSnapshot.parse({ selection: { files: ["src/add.mjs", "src/add.test.mjs"], tests: ["src/add.test.mjs"], format: "module" },
+    allowEdits: true, sources: [{ path: "src/add.mjs", text: "export const value = 1;" }, { path: "src/add.test.mjs", text: testText }] });
+  assert.deepEqual(prepareSnapshotCreate(nested, { path: "src/helper.mjs", content: "export const helper = 2;" }).proposal,
+    { path: "src/helper.mjs", content: "export const helper = 2;" });
+  assert.throws(() => prepareSnapshotCreate(nested, { path: "lib/helper.mjs", content: "" }), { code: "WORKSPACE_PATH_DENIED" });
+  for (const [input, code] of [
+    [{ path: "add.mjs", content: "changed" }, "WORKSPACE_FILE_EXISTS"],
+    [{ path: "ADD.MJS", content: "changed" }, "WORKSPACE_FILE_EXISTS"],
+    [{ path: "new.test.mjs", content: "" }, "WORKSPACE_PATH_DENIED"],
+    [{ path: "../escape.mjs", content: "" }, "WORKSPACE_PATH_DENIED"],
+    [{ path: ".hidden.mjs", content: "" }, "WORKSPACE_PATH_DENIED"],
+    [{ path: "CON.mjs", content: "" }, "WORKSPACE_PATH_DENIED"],
+    [{ path: "notes.md", content: "" }, "WORKSPACE_PATH_DENIED"],
+    [{ path: "helper.mjs", content: "\u0000" }, "WORKSPACE_FILE_UNSUPPORTED"],
+    [{ path: "helper.mjs", content: "\ud800" }, "WORKSPACE_FILE_UNSUPPORTED"],
+  ] as const) {
+    assert.throws(() => prepareSnapshotCreate(snapshot, input as { path: string; content: string }), { code });
+  }
+  assert.equal(SnapshotProposal.safeParse({ path: "helper.mjs", content: "x".repeat(4001) }).success, false);
+  const noConsent = TestSnapshot.parse({ ...snapshot, allowEdits: false });
+  assert.throws(() => prepareSnapshotCreate(noConsent, { path: "helper.mjs", content: "" }), { code: "ANALYSIS_EDITS_NOT_ENABLED" });
+  const full = TestSnapshot.parse({ selection: { files: Array.from({ length: 12 }, (_, index) => index === 0 ? "f.test.mjs" : `f${index}.mjs`),
+    tests: ["f.test.mjs"], format: "module" }, allowEdits: true,
+    sources: Array.from({ length: 12 }, (_, index) => ({ path: index === 0 ? "f.test.mjs" : `f${index}.mjs`, text: "export {};" })) });
+  assert.throws(() => prepareSnapshotCreate(full, { path: "helper.mjs", content: "" }), { code: "WORKSPACE_FILE_TOO_LARGE" });
+  const large = TestSnapshot.parse({ selection: { files: ["a.mjs", "b.test.mjs"], tests: ["b.test.mjs"], format: "module" }, allowEdits: true,
+    sources: [{ path: "a.mjs", text: "a".repeat(64 * 1024) }, { path: "b.test.mjs", text: "b".repeat(64 * 1024) }] });
+  assert.throws(() => prepareSnapshotCreate(large, { path: "helper.mjs", content: "x" }), { code: "WORKSPACE_FILE_TOO_LARGE" });
 });

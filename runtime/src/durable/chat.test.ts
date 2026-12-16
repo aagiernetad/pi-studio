@@ -1286,7 +1286,7 @@ test("delegated edit proposals flow through existing candidate tests and approva
   const submitted = await f.request("conversation.chat.submit", input); assert.ok(submitted.success);
   const pending = await f.pendingChange();
   const [child] = await f.children(); assert.ok(child);
-  assert.deepEqual((await f.host.harness.snapshot(AgentDoc, child.id, BACKGROUND_CONTEXT))?.tools, ["snapshot_test", "snapshot_read", "snapshot_propose_edit"]);
+  assert.deepEqual((await f.host.harness.snapshot(AgentDoc, child.id, BACKGROUND_CONTEXT))?.tools, ["snapshot_test", "snapshot_read", "snapshot_propose_create", "snapshot_propose_edit"]);
   assert.equal(f.host.workspace.authorization(child.id), null);
   function lastReport() { return JSON.parse((f.calls.at(-1)?.messages as { role: string; content: string }[]).filter(message => message.role === "tool").at(-1)!.content); }
   const report = lastReport(); assert.deepEqual(report.proposal, proposal);
@@ -1364,6 +1364,51 @@ test("delegated multi-edit proposals apply simultaneous replacements in candidat
   assert.equal(await readFile(join(root, "add.mjs"), "utf8"), after);
 });
 
+test("delegated create proposals test a temporary new source and forward to human creation approval", { timeout: 30_000 }, async context => {
+  const f = await fixture(context);
+  const root = join(f.directory, "worker-create-proposals"); await mkdir(root);
+  const testText = "import test from 'node:test'; import assert from 'node:assert/strict'; import {add} from './helper.mjs'; test('addition',()=>assert.equal(add(2,3),5));";
+  await writeFile(join(root, "add.test.mjs"), testText);
+  const opened = await f.request("workspace.open", { path: root }); assert.ok(opened.success);
+  const allowed = await f.request("conversation.workspace.authorize", { conversationId: f.conversation.id, workspaceId: (opened.result.workspace as { id: string }).id }); assert.ok(allowed.success);
+  const grantId = (allowed.result.grant as { id: string }).id;
+  const consent = { analysis: true, analysisTests: true, analysisEdits: true, analysisTestGrantId: grantId };
+  if (!canCheckSource()) { const unavailable = await f.request("conversation.chat.submit", { ...f.input(), ...consent }); assert.ok(!unavailable.success && unavailable.error.code === "CHECK_UNAVAILABLE"); return; }
+  const test = { files: ["add.test.mjs"], tests: ["add.test.mjs"], format: "module" };
+  const content = "export const add=(a,b)=>a+b;\n";
+  const proposal = { path: "helper.mjs", content };
+  const parentTest = { files: ["helper.mjs", "add.test.mjs"], tests: ["add.test.mjs"], format: "module" };
+  f.setTools([{ name: "agent_analyze", args: { task: "检查测试缺少的模块并提出新建源码。", grantId, test } },
+    { name: "snapshot_test", args: {} }, { name: "snapshot_propose_create", args: proposal }, { name: "snapshot_test", args: { proposal } },
+    { name: "workspace_propose_create", args: { grantId, ...proposal, test: parentTest } }]);
+  const input = { ...f.input(), ...consent, analysisRounds: 4, projectTests: true, testGrantId: grantId };
+  const submitted = await f.request("conversation.chat.submit", input); assert.ok(submitted.success);
+  const pending = await f.pendingChange();
+  const [child] = await f.children(); assert.ok(child);
+  assert.deepEqual((await f.host.harness.snapshot(AgentDoc, child.id, BACKGROUND_CONTEXT))?.tools,
+    ["snapshot_test", "snapshot_read", "snapshot_propose_create", "snapshot_propose_edit"]);
+  function lastReport() { return JSON.parse((f.calls.at(-1)?.messages as { role: string; content: string }[]).filter(message => message.role === "tool").at(-1)!.content); }
+  const report = lastReport(); assert.deepEqual(report.proposal, proposal);
+  assert.equal(report.testing.files.length, 1); assert.equal(report.testing.files[0].path, "add.test.mjs", "captured test manifest never gains the proposed file");
+  assert.equal(report.execution.results[0].tool, "snapshot_test"); assert.equal(report.execution.results[0].exitCode, 1); assert.equal(report.execution.results[0].candidate, undefined);
+  assert.equal(report.execution.results[1].tool, "snapshot_propose_create"); assert.equal(report.execution.results[1].text, "helper.mjs · 新建");
+  assert.equal(report.execution.results[2].tool, "snapshot_test"); assert.equal(report.execution.results[2].exitCode, 0);
+  const sha256 = createHash("sha256").update(content).digest("hex");
+  assert.deepEqual(report.execution.results[2].candidate, { path: "helper.mjs", created: true, sha256 });
+  assert.deepEqual(report.proposalTest, { passed: true, exitCode: 0, candidate: { path: "helper.mjs", created: true, sha256 } });
+  await assert.rejects(readFile(join(root, "helper.mjs"), "utf8"), { code: "ENOENT" });
+  const preview = await f.request("conversation.workspace.change", { conversationId: f.conversation.id, changeId: pending.id });
+  assert.ok(preview.success); assert.equal(preview.result.operation, "create"); assert.equal(preview.result.path, "helper.mjs");
+  assert.equal(preview.result.before, ""); assert.equal(preview.result.after, content); assert.equal(preview.result.testsAvailable, true);
+  const checked = await f.request("conversation.workspace.check", { conversationId: f.conversation.id, changeId: pending.id, mode: "tests" });
+  assert.ok(checked.success); const checkResult = checked.result as { exitCode: number; files: { path: string; sha256: string }[] };
+  assert.equal(checkResult.exitCode, 0); assert.equal(checkResult.files[0]!.path, "helper.mjs"); assert.equal(checkResult.files[0]!.sha256, sha256);
+  await assert.rejects(readFile(join(root, "helper.mjs"), "utf8"), { code: "ENOENT" });
+  assert.ok((await f.request("conversation.workspace.decide", { conversationId: f.conversation.id, changeId: pending.id, approved: true })).success);
+  assert.equal((await f.settled(submitted.result.submissionId)).status, "done");
+  assert.equal(await readFile(join(root, "helper.mjs"), "utf8"), content);
+});
+
 test("delegated edit proposals require separate consent and reject tests, uncaptured paths and invalid replacements", { timeout: 30_000 }, async context => {
   const f = await fixture(context);
   for (const permissions of [{ analysisEdits: true }, { analysis: true, analysisEdits: true }]) {
@@ -1398,6 +1443,20 @@ test("delegated edit proposals require separate consent and reject tests, uncapt
     [{ path: "large.mjs", oldText: "中".repeat(4000), newText: "文".repeat(4000) }, /ANALYSIS_INPUT_TOO_LARGE/],
   ] as const) {
     f.setTools([delegate, { name: "snapshot_propose_edit", args }]);
+    const response = await f.request("conversation.chat.submit", { ...f.input(), ...consent, analysisEdits: true }); assert.ok(response.success); await f.settled(response.result.submissionId);
+    const report = JSON.parse((f.calls.at(-1)?.messages as { role: string; content: string }[]).filter(message => message.role === "tool").at(-1)!.content);
+    assert.equal(report.proposal, undefined); assert.equal(report.execution.results[0].isError, true); assert.match(report.execution.results[0].text, error);
+    assert.equal(f.host.workspace.changeState(f.conversation.id), null);
+  }
+  for (const [args, error] of [
+    [{ path: "add.mjs", content: "changed" }, /WORKSPACE_FILE_EXISTS/],
+    [{ path: "new.test.mjs", content: "" }, /WORKSPACE_PATH_DENIED/],
+    [{ path: "../escape.mjs", content: "" }, /WORKSPACE_PATH_DENIED/],
+    [{ path: "lib/helper.mjs", content: "" }, /WORKSPACE_PATH_DENIED/],
+    [{ path: "helper.mjs", content: "x".repeat(4001) }, /Validation failed/],
+    [{ path: "helper.mjs", content: "\u0000" }, /WORKSPACE_FILE_UNSUPPORTED/],
+  ] as const) {
+    f.setTools([delegate, { name: "snapshot_propose_create", args }]);
     const response = await f.request("conversation.chat.submit", { ...f.input(), ...consent, analysisEdits: true }); assert.ok(response.success); await f.settled(response.result.submissionId);
     const report = JSON.parse((f.calls.at(-1)?.messages as { role: string; content: string }[]).filter(message => message.role === "tool").at(-1)!.content);
     assert.equal(report.proposal, undefined); assert.equal(report.execution.results[0].isError, true); assert.match(report.execution.results[0].text, error);
