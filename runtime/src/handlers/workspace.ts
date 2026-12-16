@@ -18,14 +18,21 @@ const Selected = z.object({ workspaceId: z.uuid() }).strict();
 const Location = Selected.extend({ path: z.string().max(1024).default("") });
 const Open = z.object({ path: z.string().min(1).max(4096) }).strict();
 type Workspace = { id: string; root: string; identity: BigIntStats };
+type ChangeFile = {
+  path: string; before: string; after: string; operation: "edit" | "create"; editCount?: number;
+};
 type Change = {
-  id: string; grantId: string; path: string; before: string; after: string; operation: "edit" | "create";
+  id: string; grantId: string; files: ChangeFile[];
   status: "pending" | "applying" | "applied" | "rejected" | "failed";
   feedback?: string;
-  editCount?: number;
   test?: { files: string[]; tests: string[]; format: "module" | "commonjs" };
   decide: (approved: boolean) => void;
 };
+type ProposalFile = { operation: "edit"; path: string; baseSha256?: string; edits: { oldText: string; newText: string }[] }
+  | { operation: "create"; path: string; content: string };
+function checkChangeContent(after: string) {
+  if (Buffer.byteLength(after) > WORKSPACE_FILE_LIMIT || Buffer.from(after).toString("utf8") !== after || /[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(after)) fail("WORKSPACE_FILE_UNSUPPORTED");
+}
 function fail(code: string): never { throw new RuntimeApplicationError(code, "Workspace operation could not be completed."); }
 /** Exact, simultaneous replacements over one immutable text version. */
 export function applyWorkspaceEdits(before: string, replacements: { oldText: string; newText: string }[]) {
@@ -195,9 +202,13 @@ export function createWorkspace() {
   }
   function changeState(conversationId: number) {
     const change = changes.get(conversationId);
-    return change ? { id: change.id, path: change.path, status: change.status, operation: change.operation,
+    if (!change) return null;
+    const first = change.files[0]!;
+    return { id: change.id, path: first.path, status: change.status, operation: first.operation,
+      ...(change.files.length > 1 ? { fileCount: change.files.length, files: change.files.map(file => ({ path: file.path, operation: file.operation,
+        ...(file.editCount !== undefined ? { editCount: file.editCount } : {}) })) } : {}),
       ...(change.feedback !== undefined ? { feedback: change.feedback } : {}),
-      ...(change.editCount !== undefined ? { editCount: change.editCount } : {}) } : null;
+      ...(change.files.length === 1 && first.editCount !== undefined ? { editCount: first.editCount } : {}) };
   }
   async function creationTarget(workspace: Workspace, path: string, signal: AbortSignal) {
     const segments = parts(path);
@@ -213,83 +224,159 @@ export function createWorkspace() {
     }
     fail("WORKSPACE_FILE_EXISTS");
   }
-  async function propose(conversationId: number, input: { grantId: string; path: string; test?: Change["test"]; baseSha256?: string } & ({ edits: { oldText: string; newText: string }[] } | { content: string }), signal: AbortSignal) {
-    const grant = authorized(conversationId, input.grantId, signal);
-    if (input.path.split("/").some(part => part.startsWith("."))) fail("WORKSPACE_PATH_DENIED");
-    const previous = changes.get(conversationId);
-    if (previous && (previous.status === "pending" || previous.status === "applying")) fail("WORKSPACE_CHANGE_BUSY");
-    const workspace = current(grant.workspaceId, signal);
-    const creating = "content" in input;
-    const count = creating ? 1 : input.edits.length;
-    const editCount = count > 1 ? { editCount: count } : {};
-    let before = "", after: string, original: { target: string; info: BigIntStats };
-    if (creating) {
-      original = await creationTarget(workspace, input.path, signal);
-      after = input.content;
-    } else {
-      const file = await readVerified({ workspaceId: grant.workspaceId, path: input.path }, signal);
-      before = file.text;
-      if (input.baseSha256 && createHash("sha256").update(before).digest("hex") !== input.baseSha256) fail("WORKSPACE_FILE_CHANGED");
-      after = applyWorkspaceEdits(before, input.edits);
-      original = await resolve(workspace, input.path, signal);
-      if (!unchanged(file.identity, original.info)) fail("WORKSPACE_FILE_CHANGED");
-      if (original.info.nlink !== 1n) fail("WORKSPACE_PATH_DENIED");
+  async function prepareFile(workspace: Workspace, grant: { workspaceId: string }, item: ProposalFile, signal: AbortSignal) {
+    if (item.path.split("/").some(part => part.startsWith("."))) fail("WORKSPACE_PATH_DENIED");
+    if (item.operation === "create") {
+      const original = await creationTarget(workspace, item.path, signal);
+      checkChangeContent(item.content);
+      return { file: { path: item.path, before: "", after: item.content, operation: "create" as const }, original };
     }
-    if (Buffer.byteLength(after) > WORKSPACE_FILE_LIMIT || Buffer.from(after).toString("utf8") !== after || /[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(after)) fail("WORKSPACE_FILE_UNSUPPORTED");
+    const file = await readVerified({ workspaceId: grant.workspaceId, path: item.path }, signal);
+    if (item.baseSha256 && createHash("sha256").update(file.text).digest("hex") !== item.baseSha256) fail("WORKSPACE_FILE_CHANGED");
+    const after = applyWorkspaceEdits(file.text, item.edits);
+    const original = await resolve(workspace, item.path, signal);
+    if (!unchanged(file.identity, original.info)) fail("WORKSPACE_FILE_CHANGED");
+    if (original.info.nlink !== 1n) fail("WORKSPACE_PATH_DENIED");
+    checkChangeContent(after);
+    return { file: { path: item.path, before: file.text, after, operation: "edit" as const,
+      ...(item.edits.length > 1 ? { editCount: item.edits.length } : {}) }, original };
+  }
+  async function openChange(conversationId: number, grant: { id: string; workspaceId: string }, prepared: { file: ChangeFile; original: { target: string; info: BigIntStats } }[],
+    test: Change["test"], single: boolean, signal: AbortSignal) {
     authorized(conversationId, grant.id, signal);
     let decide = (_approved: boolean) => {};
     const decision = new Promise<boolean>(resolve => { decide = resolve; });
-    const change: Change = { id: randomUUID(), grantId: grant.id, path: input.path, before, after, operation: creating ? "create" : "edit", status: "pending", decide, ...editCount,
-      ...(input.test ? { test: structuredClone(input.test) } : {}) };
+    const change: Change = { id: randomUUID(), grantId: grant.id, files: prepared.map(entry => entry.file), status: "pending", decide,
+      ...(test ? { test: structuredClone(test) } : {}) };
     changes.set(conversationId, change);
+    const summary = () => {
+      if (single) {
+        const file = change.files[0]!;
+        return { changeId: change.id, path: file.path, operation: file.operation, status: change.status,
+          ...(change.feedback !== undefined ? { feedback: change.feedback } : {}),
+          ...(file.editCount !== undefined ? { editCount: file.editCount } : {}) };
+      }
+      return { changeId: change.id, status: change.status,
+        files: change.files.map(file => ({ path: file.path, operation: file.operation, ...(file.editCount !== undefined ? { editCount: file.editCount } : {}) })),
+        ...(change.feedback !== undefined ? { feedback: change.feedback } : {}) };
+    };
     const abort = () => decide(false);
     signal.addEventListener("abort", abort, { once: true });
-    let temporary: string | undefined;
+    const staged: { entry: typeof prepared[number]; checked: { target: string; info: BigIntStats }; finalTarget?: string; temporary?: string; backup?: string; created: boolean }[] = [];
     try {
       if (!await decision) {
         signal.throwIfAborted();
         authorized(conversationId, grant.id, signal);
         change.status = "rejected";
-        return { changeId: change.id, path: input.path, operation: change.operation, status: change.status,
-          ...(change.feedback !== undefined ? { feedback: change.feedback } : {}), ...editCount };
+        return summary();
       }
       change.status = "applying";
       authorized(conversationId, grant.id, signal);
-      const checked = creating ? await creationTarget(workspace, input.path, signal) : await resolve(workspace, input.path, signal);
-      if (creating) {
-        if (!same(original.info, checked.info)) fail("WORKSPACE_FILE_CHANGED");
-      } else {
-        const latest = await readVerified({ workspaceId: grant.workspaceId, path: input.path }, signal);
-        if (latest.text !== change.before || !unchanged(original.info, checked.info) || !unchanged(latest.identity, checked.info) || checked.info.nlink !== 1n) fail("WORKSPACE_FILE_CHANGED");
+      const workspace = current(grant.workspaceId, signal);
+      // Preflight every file before staging or publishing any content.
+      for (const entry of prepared) {
+        const file = entry.file;
+        const checked = file.operation === "create" ? await creationTarget(workspace, file.path, signal) : await resolve(workspace, file.path, signal);
+        if (file.operation === "create") {
+          if (!same(entry.original.info, checked.info)) fail("WORKSPACE_FILE_CHANGED");
+        } else {
+          const latest = await readVerified({ workspaceId: grant.workspaceId, path: file.path }, signal);
+          if (latest.text !== file.before || !unchanged(entry.original.info, checked.info) || !unchanged(latest.identity, checked.info) || checked.info.nlink !== 1n) fail("WORKSPACE_FILE_CHANGED");
+        }
+        staged.push({ entry, checked, created: false });
       }
-      const temporaryPath = join(dirname(checked.target), ".pi-studio-" + randomUUID() + ".tmp");
-      const handle = await open(temporaryPath, "wx", 0o600);
-      temporary = temporaryPath;
-      try { await handle.writeFile(change.after, "utf8"); if (!creating) await handle.chmod(Number(checked.info.mode & 0o777n)); await handle.sync(); }
-      finally { await handle.close(); }
-      const final = creating ? await creationTarget(workspace, input.path, signal) : await resolve(workspace, input.path, signal);
-      if (creating ? !same(checked.info, final.info) : !unchanged(checked.info, final.info) || final.info.nlink !== 1n) fail("WORKSPACE_FILE_CHANGED");
+      for (const target of staged) {
+        const temporaryPath = join(dirname(target.checked.target), ".pi-studio-" + randomUUID() + ".tmp");
+        const handle = await open(temporaryPath, "wx", 0o600);
+        target.temporary = temporaryPath;
+        try { await handle.writeFile(target.entry.file.after, "utf8"); if (target.entry.file.operation !== "create") await handle.chmod(Number(target.checked.info.mode & 0o777n)); await handle.sync(); }
+        finally { await handle.close(); }
+      }
+      for (const target of staged) {
+        const final = target.entry.file.operation === "create" ? await creationTarget(workspace, target.entry.file.path, signal) : await resolve(workspace, target.entry.file.path, signal);
+        if (target.entry.file.operation === "create" ? !same(target.checked.info, final.info) : !unchanged(target.checked.info, final.info) || final.info.nlink !== 1n) fail("WORKSPACE_FILE_CHANGED");
+        target.finalTarget = final.target;
+      }
       authorized(conversationId, grant.id, signal);
-      // Hard-link publication refuses an occupied target atomically; rename is only for approved replacements.
-      if (creating) {
-        try { await link(temporary, final.target); }
-        catch (cause) { if (cause instanceof Error && "code" in cause && cause.code === "EEXIST") fail("WORKSPACE_FILE_EXISTS"); throw cause; }
-      } else { await rename(temporary, final.target); temporary = undefined; }
+      try {
+        for (const target of staged) {
+          const file = target.entry.file;
+          if (file.operation === "create") {
+            // Hard-link publication refuses an occupied target atomically.
+            try { await link(target.temporary!, target.finalTarget!); }
+            catch (cause) { if (cause instanceof Error && "code" in cause && cause.code === "EEXIST") fail("WORKSPACE_FILE_EXISTS"); throw cause; }
+            target.created = true;
+          } else {
+            const backupPath = join(dirname(target.finalTarget!), ".pi-studio-" + randomUUID() + ".bak");
+            await link(target.finalTarget!, backupPath);
+            target.backup = backupPath;
+            const backupInfo = await lstat(backupPath, { bigint: true });
+            if (!same(backupInfo, target.checked.info)) { await unlink(backupPath).catch(() => {}); target.backup = undefined; fail("WORKSPACE_FILE_CHANGED"); }
+            await rename(target.temporary!, target.finalTarget!);
+            target.temporary = undefined;
+          }
+        }
+      } catch (cause) {
+        const rollbackErrors: unknown[] = [];
+        for (let index = staged.length - 1; index >= 0; index--) {
+          const target = staged[index]!;
+          try {
+            if (target.created) { await unlink(target.finalTarget!); target.created = false; }
+            if (target.backup) {
+              try { await rename(target.backup, target.finalTarget!); }
+              catch { await unlink(target.finalTarget!); await rename(target.backup, target.finalTarget!); }
+              target.backup = undefined;
+            }
+          } catch (rollbackCause) { rollbackErrors.push(rollbackCause); }
+        }
+        if (rollbackErrors.length) throw new RuntimeApplicationError("WORKSPACE_ROLLBACK_FAILED", "Linked proposal write failed and rollback was incomplete.");
+        throw cause;
+      }
+      for (const target of staged) if (target.backup) { await unlink(target.backup).catch(() => {}); target.backup = undefined; }
       change.status = "applied";
-      return { changeId: change.id, path: input.path, operation: change.operation, status: change.status, ...editCount };
+      return summary();
     } catch (cause) { change.status = "failed"; throw cause; }
     finally {
       signal.removeEventListener("abort", abort);
-      if (temporary) await unlink(temporary).catch(() => {});
+      for (const target of staged) if (target.temporary) await unlink(target.temporary).catch(() => {});
     }
   }
+  async function propose(conversationId: number, input: { grantId: string; path: string; test?: Change["test"]; baseSha256?: string } & ({ edits: { oldText: string; newText: string }[] } | { content: string }), signal: AbortSignal) {
+    const grant = authorized(conversationId, input.grantId, signal);
+    const previous = changes.get(conversationId);
+    if (previous && (previous.status === "pending" || previous.status === "applying")) fail("WORKSPACE_CHANGE_BUSY");
+    const workspace = current(grant.workspaceId, signal);
+    const item: ProposalFile = "content" in input ? { operation: "create", path: input.path, content: input.content }
+      : { operation: "edit", path: input.path, edits: input.edits, ...(input.baseSha256 ? { baseSha256: input.baseSha256 } : {}) };
+    const prepared = [await prepareFile(workspace, grant, item, signal)];
+    return openChange(conversationId, grant, prepared, input.test, true, signal);
+  }
+  async function proposeBatch(conversationId: number, input: { grantId: string; files: ProposalFile[]; test?: Change["test"] }, signal: AbortSignal) {
+    const grant = authorized(conversationId, input.grantId, signal);
+    if (!input.files.length || input.files.length > 4 || new Set(input.files.map(file => file.path.toLowerCase())).size !== input.files.length) fail("INVALID_PARAMS");
+    const previous = changes.get(conversationId);
+    if (previous && (previous.status === "pending" || previous.status === "applying")) fail("WORKSPACE_CHANGE_BUSY");
+    const workspace = current(grant.workspaceId, signal);
+    const prepared = [];
+    for (const item of input.files) prepared.push(await prepareFile(workspace, grant, item, signal));
+    return openChange(conversationId, grant, prepared, input.test, false, signal);
+  }
   return {
-    state, choose, close, list, read, authorization, authorized, propose, changeState,
+    state, choose, close, list, read, authorization, authorized, propose, proposeBatch, changeState,
     changePreview(conversationId: number, changeId: string, signal: AbortSignal) {
       const change = changes.get(conversationId);
       if (!change || change.id !== changeId) fail("WORKSPACE_CHANGE_NOT_FOUND");
       authorized(conversationId, change.grantId, signal);
-      return { ...changeState(conversationId)!, before: change.before, after: change.after, ...(change.test ? { test: structuredClone(change.test) } : {}) };
+      if (change.files.length === 1) {
+        const file = change.files[0]!;
+        return { id: change.id, path: file.path, status: change.status, operation: file.operation,
+          ...(file.editCount !== undefined ? { editCount: file.editCount } : {}),
+          ...(change.feedback !== undefined ? { feedback: change.feedback } : {}),
+          before: file.before, after: file.after, ...(change.test ? { test: structuredClone(change.test) } : {}) };
+      }
+      return { id: change.id, path: change.files[0]!.path, status: change.status, operation: change.files[0]!.operation,
+        fileCount: change.files.length, files: change.files.map(file => ({ ...file })),
+        ...(change.feedback !== undefined ? { feedback: change.feedback } : {}), ...(change.test ? { test: structuredClone(change.test) } : {}) };
     },
     async validateChange(conversationId: number, changeId: string, signal: AbortSignal) {
       const change = changes.get(conversationId);
@@ -297,10 +384,12 @@ export function createWorkspace() {
       const grant = authorized(conversationId, change.grantId, signal);
       const pending = () => { if (change.status !== "pending") fail("WORKSPACE_CHANGE_DECIDED"); };
       pending();
-      if (change.operation === "create") await creationTarget(current(grant.workspaceId, signal), change.path, signal);
-      else {
-        const file = await readVerified({ workspaceId: grant.workspaceId, path: change.path }, signal);
-        if (file.text !== change.before) fail("WORKSPACE_FILE_CHANGED");
+      for (const file of change.files) {
+        if (file.operation === "create") await creationTarget(current(grant.workspaceId, signal), file.path, signal);
+        else {
+          const latest = await readVerified({ workspaceId: grant.workspaceId, path: file.path }, signal);
+          if (latest.text !== file.before) fail("WORKSPACE_FILE_CHANGED");
+        }
       }
       authorized(conversationId, change.grantId, signal);
       pending();

@@ -1,10 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 
-export type FileChange = { id: string; path: string; operation?: "edit" | "create"; status: "pending" | "applying" | "applied" | "rejected" | "failed"; feedback?: string; editCount?: number };
-type Preview = FileChange & { before: string; after: string; checkAvailable?: boolean; testsAvailable?: boolean; test?: { files: string[]; tests: string[]; format: "module" | "commonjs" } };
-type Check = { changeId: string; format: "module" | "commonjs"; language?: "javascript" | "typescript"; valid: boolean; diagnostic: string; truncated: boolean;
-  mode?: "tests"; exitCode?: number; files?: { path: string; sha256: string }[] };
+export type FileChange = { id: string; path: string; operation?: "edit" | "create"; status: "pending" | "applying" | "applied" | "rejected" | "failed"; feedback?: string; editCount?: number;
+  fileCount?: number; files?: { path: string; operation?: "edit" | "create"; editCount?: number }[] };
+type PreviewFile = { path: string; before: string; after: string; operation: "edit" | "create"; editCount?: number };
+type Preview = Omit<FileChange, "files"> & { before?: string; after?: string; files?: PreviewFile[]; checkAvailable?: boolean; testsAvailable?: boolean; test?: { files: string[]; tests: string[]; format: "module" | "commonjs" } };
+type CheckResult = { path: string; format: "module" | "commonjs"; language?: "javascript" | "typescript"; valid: boolean; diagnostic: string; truncated: boolean };
+type Check = { changeId: string; format?: "module" | "commonjs"; language?: "javascript" | "typescript"; valid: boolean; diagnostic?: string; truncated?: boolean;
+  mode?: "tests" | "syntax"; exitCode?: number; files?: { path: string; sha256: string }[]; results?: CheckResult[] };
 const labels = { pending: "待批准", applying: "写入中", applied: "已写入", rejected: "已拒绝", failed: "未完成，请检查文件与历史" };
 
 function diagnosticFeedback(check: Check) {
@@ -103,19 +106,25 @@ export default function ConversationFileChange({ conversationId, change, locked,
     setRequestChanges(true);
   }
   const statusLabel = change.status === "rejected" && change.feedback ? "已退回修改" : labels[change.status];
+  const batch = Boolean(change.fileCount && change.fileCount > 1);
+  const proposedPaths = preview?.files ? preview.files.map(file => file.path) : [change.path];
   return <div className="file-change" aria-label="文件修改提案">
-    <span className="file-change-path" title={change.path}>{change.path}</span><span>{statusLabel}</span>
+    <span className="file-change-path" title={change.files?.map(file => file.path).join("、") || change.path}>{batch ? `${change.fileCount} 个文件联动提案` : change.path}</span><span>{statusLabel}</span>
     <button ref={trigger} type="button" onClick={() => { dialog.current?.showModal(); if (!preview) void load(); }}>查看差异</button>
     <dialog ref={dialog} className="context-usage-dialog file-change-dialog" aria-label="审阅文件修改" onClose={() => trigger.current?.focus()}>
-      <header><strong>{change.operation === "create" ? "新建 · " : ""}{change.path}{change.editCount && change.editCount > 1 ? ` · ${change.editCount} 处修改` : ""}</strong><button type="button" aria-label="关闭文件差异" onClick={() => dialog.current?.close()}>×</button></header>
+      <header><strong>{preview?.files ? `文件联动提案 · ${preview.files.length} 个文件` : `${change.operation === "create" ? "新建 · " : ""}${change.path}${change.editCount && change.editCount > 1 ? ` · ${change.editCount} 处修改` : ""}`}</strong><button type="button" aria-label="关闭文件差异" onClick={() => dialog.current?.close()}>×</button></header>
       {loading && <p role="status">正在读取差异...</p>}
-      {preview && <><Diff before={preview.before} after={preview.after} />
-        <details className="chat-notes"><summary>完整文件</summary>{change.operation !== "create" && <><p>原内容</p><pre className="transcript-content">{preview.before}</pre></>}<p>{change.operation === "create" ? "新文件" : "修改后"}</p><pre className="transcript-content">{preview.after}</pre></details></>}
+      {preview && (preview.files ? <div className="batch-file-diffs">{preview.files.map(file => <section key={file.path} className="batch-file-diff">
+        <h4>{file.operation === "create" ? "新建 · " : ""}{file.path}{file.editCount && file.editCount > 1 ? ` · ${file.editCount} 处修改` : ""}</h4>
+        <Diff before={file.before} after={file.after} />
+        <details className="chat-notes"><summary>完整文件</summary>{file.operation !== "create" && <><p>原内容</p><pre className="transcript-content">{file.before}</pre></>}<p>{file.operation === "create" ? "新文件" : "修改后"}</p><pre className="transcript-content">{file.after}</pre></details>
+      </section>)}</div> : <><Diff before={preview.before ?? ""} after={preview.after ?? ""} />
+        <details className="chat-notes"><summary>完整文件</summary>{change.operation !== "create" && <><p>原内容</p><pre className="transcript-content">{preview.before ?? ""}</pre></>}<p>{change.operation === "create" ? "新文件" : "修改后"}</p><pre className="transcript-content">{preview.after ?? ""}</pre></details></>)}
       {(preview?.checkAvailable || preview?.testsAvailable) && change.status === "pending" && <div className="proposal-check">
         {preview.test && preview.testsAvailable && <details className="chat-notes"><summary>测试范围 · {preview.test.format === "module" ? "ES module" : "CommonJS"}</summary>
-          <pre className="transcript-content">{preview.test.files.map(path => `${preview.test!.tests.includes(path) ? "测试 · " : ""}${path}${path === change.path ? "（提案内容）" : ""}`).join("\n")}</pre></details>}
+          <pre className="transcript-content">{preview.test.files.map(path => `${preview.test!.tests.includes(path) ? "测试 · " : ""}${path}${proposedPaths.includes(path) ? "（提案内容）" : ""}`).join("\n")}</pre></details>}
         <div className="provider-actions">
-          {preview.checkAvailable && /\.[jt]s$/i.test(change.path) && <label className="provider-field"><select aria-label="提案语法格式" value={format} disabled={locked || acting || checking} onChange={event => {
+          {preview.checkAvailable && (preview.files ? preview.files.some(file => /\.[jt]s$/i.test(file.path)) : /\.[jt]s$/i.test(change.path)) && <label className="provider-field"><select aria-label="提案语法格式" value={format} disabled={locked || acting || checking} onChange={event => {
             if (feedback === generatedFeedback.current) setFeedback("");
             generatedFeedback.current = null;
             setFormat(event.target.value as "module" | "commonjs"); checkVersion.current++; setCheck(null); setCheckError("");
@@ -123,8 +132,12 @@ export default function ConversationFileChange({ conversationId, change, locked,
           {preview.checkAvailable && <button type="button" disabled={locked || acting || checking || loading} onClick={() => void checkProposal()}>{checking && checkMode === "syntax" ? "正在检查提案..." : "检查提案语法"}</button>}
           {preview.testsAvailable && <button type="button" disabled={locked || acting || checking || loading} onClick={() => void checkProposal("tests")}>{checking && checkMode === "tests" ? "正在测试提案..." : "运行提案测试"}</button>}
         </div>
-        {check && <div role="status"><p>{check.mode === "tests" ? `提案测试进程已退出（退出码 ${check.exitCode}）。` : check.language === "typescript" ? check.valid ? "TypeScript 解析通过，未检查类型。" : "TypeScript 解析未通过。" : check.valid ? "提案语法检查通过。" : "提案存在语法错误。"}</p>
-          {check.diagnostic && <pre className="transcript-content">{check.diagnostic}</pre>}{check.truncated && <p className="muted">诊断内容已截断。</p>}
+        {check && <div role="status">{check.results ? <>
+          <p>{check.valid ? "全部提案语法检查通过。" : "部分提案存在语法错误。"}</p>
+          {check.results.map(result => <div key={result.path} className="batch-check-result"><p>{result.path}：{result.language === "typescript" ? result.valid ? "TypeScript 解析通过，未检查类型。" : "TypeScript 解析未通过。" : result.valid ? "提案语法检查通过。" : "提案存在语法错误。"}</p>
+            {result.diagnostic && <pre className="transcript-content">{result.diagnostic}</pre>}{result.truncated && <p className="muted">诊断内容已截断。</p>}</div>)}
+          </> : <><p>{check.mode === "tests" ? `提案测试进程已退出（退出码 ${check.exitCode}）。` : check.language === "typescript" ? check.valid ? "TypeScript 解析通过，未检查类型。" : "TypeScript 解析未通过。" : check.valid ? "提案语法检查通过。" : "提案存在语法错误。"}</p>
+            {check.diagnostic && <pre className="transcript-content">{check.diagnostic}</pre>}{check.truncated && <p className="muted">诊断内容已截断。</p>}</>}
           {check.mode === "tests" && check.files && <details className="chat-notes"><summary>文件快照</summary><pre className="transcript-content">{check.files.map(file => `${file.path} · ${file.sha256}`).join("\n")}</pre></details>}</div>}
         {checkError && <p className="error" role="alert">{checkError}</p>}
       </div>}
@@ -139,7 +152,7 @@ export default function ConversationFileChange({ conversationId, change, locked,
           <button type="button" className="primary" disabled={locked || acting || checking || loading || !preview} onClick={() => void decide(true)}>批准并写入</button></>)}
         {!preview && !loading && <button type="button" onClick={() => void load()}>刷新差异</button>}
       </div></footer>
-      <p className="context-basis muted">{change.operation === "create" ? "仅新建此文件，同名路径已存在时拒绝写入。" : "仅替换此文件，原内容已变化时拒绝写入。"}写入开始后停止或撤销可能无法撤回。</p>
+      <p className="context-basis muted">{preview?.files ? `仅整体替换或新建这 ${preview.files.length} 个文件，任一文件原内容变化或新建路径已存在时拒绝写入。` : change.operation === "create" ? "仅新建此文件，同名路径已存在时拒绝写入。" : "仅替换此文件，原内容已变化时拒绝写入。"}写入开始后停止或撤销可能无法撤回。</p>
       {error && <p className="error" role="alert">{error}</p>}
     </dialog>
   </div>;

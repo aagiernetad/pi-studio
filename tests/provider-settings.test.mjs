@@ -1427,6 +1427,71 @@ test("文件多处修改与新建先读取完整差异才可批准，丢失回�
   await page.getByText('docs/README.md：已批准并写入（2 处修改）。', { exact: true }).waitFor();
 }, true));
 
+test("联动文件提案一次审阅多个差异、测试范围与批量语法检查", async () => fixture(async page => {
+  await page.evaluate(() => {
+    window.fixture.fileChanges[1] = { id: 'batch-one', path: 'src/a.ts', status: 'pending', fileCount: 2,
+      files: [{ path: 'src/a.ts', operation: 'edit', editCount: 2 }, { path: 'src/b.ts', operation: 'create' }] };
+    window.fixture.filePreviews['batch-one'] = { fileCount: 2, checkAvailable: true, testsAvailable: true,
+      test: { files: ['src/a.ts', 'src/b.ts', 'src/a.test.ts'], tests: ['src/a.test.ts'], format: 'module' },
+      files: [
+        { path: 'src/a.ts', operation: 'edit', editCount: 2, before: 'const a = 1;\n<img src=x>\n', after: 'const a = 2;\n<img src=x>\n' },
+        { path: 'src/b.ts', operation: 'create', before: '', after: 'export const b = 2;\n' },
+      ] };
+    Object.assign(window.fixture.statuses[1], { running: true, phase: 'approval' });
+  });
+  await page.getByText('2 个文件联动提案', { exact: true }).waitFor();
+  await page.getByRole('button', { name: '查看差异', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: '审阅文件修改', exact: true });
+  await dialog.getByText('文件联动提案 · 2 个文件', { exact: true }).waitFor();
+  assert.equal(await dialog.locator('.batch-file-diff').count(), 2);
+  assert.match(await dialog.locator('.batch-file-diff').nth(0).innerText(), /src\/a\.ts · 2 处修改/);
+  assert.match(await dialog.locator('.batch-file-diff').nth(0).getByLabel('文件差异', { exact: true }).innerText(), /− const a = 1;/);
+  assert.match(await dialog.locator('.batch-file-diff').nth(0).getByLabel('文件差异', { exact: true }).innerText(), /\+ const a = 2;/);
+  assert.match(await dialog.locator('.batch-file-diff').nth(1).innerText(), /新建 · src\/b\.ts/);
+  assert.match(await dialog.innerText(), /新建路径已存在时拒绝写入/);
+  assert.equal(await dialog.locator('img').count(), 0);
+  await dialog.getByText('测试范围 · ES module', { exact: true }).click();
+  const scope = await dialog.locator('.proposal-check pre').first().innerText();
+  assert.match(scope, /src\/a\.ts（提案内容）/); assert.match(scope, /src\/b\.ts（提案内容）/); assert.match(scope, /src\/a\.test\.ts/);
+  await page.evaluate(() => { window.fixture.fileCheckReport = { mode: 'syntax', valid: false, results: [
+    { path: 'src/a.ts', format: 'module', language: 'typescript', valid: true, diagnostic: '', truncated: false },
+    { path: 'src/b.ts', format: 'module', language: 'typescript', valid: false, diagnostic: 'TSDiagnostic: <img src=x>', truncated: true },
+  ] }; });
+  await dialog.getByRole('button', { name: '检查提案语法', exact: true }).click();
+  await dialog.getByText('部分提案存在语法错误。', { exact: true }).waitFor();
+  assert.match(await dialog.innerText(), /src\/a\.ts：TypeScript 解析通过，未检查类型。/);
+  assert.match(await dialog.innerText(), /src\/b\.ts：TypeScript 解析未通过。/);
+  assert.match(await dialog.innerText(), /TSDiagnostic: <img src=x>/);
+  assert.match(await dialog.innerText(), /诊断内容已截断/);
+  assert.equal(await dialog.locator('img').count(), 0);
+  for (const theme of ['light', 'dark']) {
+    await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, theme);
+    await page.setViewportSize({ width: 390, height: 844 });
+    const box = await dialog.boundingBox();
+    assert.ok(box.x >= 0 && box.x + box.width <= 390 && box.y >= 0 && box.y + box.height <= 844);
+  }
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await dialog.getByRole('button', { name: '批准并写入', exact: true }).click();
+  await dialog.getByText('已写入', { exact: true }).waitFor();
+  assert.deepEqual(await page.evaluate(() => window.fixture.fileDecisionArgs), [{ conversationId: 1, changeId: 'batch-one', approved: true }]);
+  await page.keyboard.press('Escape');
+  await page.evaluate(() => {
+    window.fixture.entries[1] = [
+      { id: 1, kind: 'pi.assistant', data: null, model: [{ role: 'assistant', content: [{ type: 'toolCall', name: 'workspace_propose_batch', arguments: { files: [{ path: 'src/a.ts', operation: 'edit' }, { path: 'src/b.ts', operation: 'create' }] } }], stopReason: 'toolUse' }] },
+      { id: 2, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'workspace_propose_batch', content: [{ type: 'text', text: JSON.stringify({ status: 'applied', files: [{ path: 'src/a.ts', operation: 'edit' }, { path: 'src/b.ts', operation: 'create' }] }) }] }] },
+      { id: 3, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'workspace_propose_batch', content: [{ type: 'text', text: JSON.stringify({ status: 'rejected', files: [{ path: 'src/a.ts', operation: 'edit' }, { path: 'src/b.ts', operation: 'create' }], feedback: '<img src=x> 请拆分' }) }] }] },
+    ];
+  });
+  await page.getByRole('button', { name: '刷新历史', exact: true }).click();
+  const transcript = page.locator('.transcript-list');
+  await transcript.getByText(/联动提案（2 个文件）：已批准并写入/).waitFor();
+  assert.match(await transcript.innerText(), /联动提案（2 个文件）：已退回修改，文件未修改。/);
+  assert.match(await transcript.innerText(), /修改意见：\n<img src=x> 请拆分/);
+  assert.equal(await transcript.locator('img').count(), 0);
+  await transcript.getByText('联动提案', { exact: true }).click();
+  assert.match(await transcript.locator('.chat-notes pre').innerText(), /src\/a\.ts\nsrc\/b\.ts/);
+}, true));
+
 test("退回文件提案附带修改意见，丢失回复可核对且不串草稿与新提案", async () => fixture(async page => {
   const feedback = '保留原有接口，只补充错误处理。\n<img src=x> **按纯文本显示**';
   await page.getByLabel('消息内容').fill('保留当前草稿');

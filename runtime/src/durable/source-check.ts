@@ -34,7 +34,7 @@ export async function testSources(files: { path: string; text: string }[], tests
 }
 /** Capture the existing bounded test selection; callers revalidate after capture or execution. */
 export async function captureTestSources(workspace: ReturnType<typeof createWorkspace>, conversationId: number,
-  input: z.infer<typeof testSelection> & { grantId: string }, signal: AbortSignal, overlay?: { path: string; text: string }) {
+  input: z.infer<typeof testSelection> & { grantId: string }, signal: AbortSignal, overlays: { path: string; text: string }[] = []) {
   const grant = workspace.authorized(conversationId, input.grantId, signal);
   const files: { path: string; text: string }[] = [];
   let bytes = 0;
@@ -42,7 +42,8 @@ export async function captureTestSources(workspace: ReturnType<typeof createWork
     workspace.authorized(conversationId, input.grantId, signal);
     if (path.split("/").some(part => part.startsWith("."))) throw new RuntimeApplicationError("WORKSPACE_PATH_DENIED", "Hidden paths are unavailable.");
     if (!/\.(?:[mc]?[jt]s|json)$/.test(path) || path.toLowerCase() === "package.json") throw new RuntimeApplicationError("WORKSPACE_FILE_UNSUPPORTED", "Select JavaScript or TypeScript snapshots, not package configuration.");
-    const file = overlay?.path === path ? overlay : await workspace.read({ workspaceId: grant.workspaceId, path }, signal);
+    const overlay = overlays.find(item => item.path === path);
+    const file = overlay ?? await workspace.read({ workspaceId: grant.workspaceId, path }, signal);
     bytes += Buffer.byteLength(file.text);
     if (bytes > 128 * 1024) throw new RuntimeApplicationError("WORKSPACE_FILE_TOO_LARGE", "Test snapshots exceed 128 KiB.");
     files.push({ path, text: file.text });
@@ -53,11 +54,11 @@ export async function captureTestSources(workspace: ReturnType<typeof createWork
 }
 /** Read and revalidate the same bounded snapshots for model tests and proposal review. */
 export async function testWorkspace(workspace: ReturnType<typeof createWorkspace>, conversationId: number,
-  input: z.infer<typeof testSelection> & { grantId: string }, signal: AbortSignal, overlay?: { path: string; text: string }) {
-  const { files, grant } = await captureTestSources(workspace, conversationId, input, signal, overlay);
+  input: z.infer<typeof testSelection> & { grantId: string }, signal: AbortSignal, overlays: { path: string; text: string }[] = []) {
+  const { files, grant } = await captureTestSources(workspace, conversationId, input, signal, overlays);
   const report = await testSources(files, input.tests, input.format, signal);
   for (const file of files) {
-    if (overlay?.path === file.path) continue; // The caller validates the proposal's original file and pending status.
+    if (overlays.some(overlay => overlay.path === file.path)) continue; // The caller validates each proposal file and pending status.
     const after = await workspace.read({ workspaceId: grant.workspaceId, path: file.path }, signal);
     if (after.text !== file.text) throw new RuntimeApplicationError("WORKSPACE_FILE_CHANGED", "Snapshot source changed during testing.");
   }

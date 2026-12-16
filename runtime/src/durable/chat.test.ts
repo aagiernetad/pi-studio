@@ -119,14 +119,14 @@ async function fixture(context: TestContext) {
     finishThinking() { finishThinking(); },
     setScript(code: string, repeat = false, tool: "codemode" | "python" = "codemode") { script = code; repeatScript = repeat; scriptRounds = Infinity; scriptTool = tool; toolArguments = null; },
     setScriptRounds(code: string, rounds: number) { script = code; repeatScript = true; scriptRounds = rounds; scriptTool = "codemode"; toolArguments = null; },
-    setTool(name: "update_plan" | "agent_analyze" | "skill_list" | "skill_read" | "workspace_list" | "workspace_read" | "workspace_search" | "workspace_propose_edit" | "workspace_propose_create" | "workspace_check" | "workspace_test", args: Record<string, unknown>, repeat = false) { script = ""; repeatScript = repeat; scriptRounds = Infinity; scriptTool = name; toolArguments = args; },
+    setTool(name: "update_plan" | "agent_analyze" | "skill_list" | "skill_read" | "workspace_list" | "workspace_read" | "workspace_search" | "workspace_propose_edit" | "workspace_propose_create" | "workspace_propose_batch" | "workspace_check" | "workspace_test", args: Record<string, unknown>, repeat = false) { script = ""; repeatScript = repeat; scriptRounds = Infinity; scriptTool = name; toolArguments = args; },
     setTools(tools: typeof toolSequence) { toolSequence.splice(0, toolSequence.length, ...tools); script = null; },
     async pendingChange() {
       const deadline = Date.now() + 5000;
       while (true) {
         const status = await request("conversation.chat.status", { conversationId: conversation.id });
         assert.ok(status.success);
-        const change = status.result.fileChange as { id: string; path: string; status: string } | null;
+        const change = status.result.fileChange as { id: string; path: string; status: string; fileCount?: number; files?: { path: string; operation?: "edit" | "create"; editCount?: number }[] } | null;
         if (change?.status === "pending") { assert.equal(status.result.phase, "approval"); return change; }
         assert.ok(Date.now() < deadline, "the native edit tool reaches approval: " + JSON.stringify(status.result));
         await new Promise(resolve => setTimeout(resolve, 10));
@@ -2559,6 +2559,112 @@ test("native create proposals publish only after approval, never overwrite occup
   }
   await assert.rejects(readFile(join(f.directory, "outside.md")), { code: "ENOENT" });
   assert.deepEqual((await readdir(root)).sort(), ["docs"]);
+});
+
+test("workspace_propose_batch applies linked edits and creates under one approval with candidate tests", { timeout: 30_000 }, async context => {
+  const f = await fixture(context);
+  const root = join(f.directory, "batch-proposal"); await mkdir(root);
+  const addBefore = "export const add=(a,b)=>a-b;\n";
+  const useBefore = "import { add } from './add.mjs';\nexport const result=add(2,3);\n";
+  const testText = "import test from 'node:test'; import assert from 'node:assert/strict'; import { add } from './add.mjs'; import { result } from './use.mjs'; import { label } from './helper.mjs'; test('linked',()=>{ assert.equal(add(2,3),5); assert.equal(result,6); assert.equal(label,'sum'); });\n";
+  await writeFile(join(root, "add.mjs"), addBefore); await writeFile(join(root, "use.mjs"), useBefore); await writeFile(join(root, "add.test.mjs"), testText);
+  const opened = await f.request("workspace.open", { path: root }); assert.ok(opened.success);
+  const allowed = await f.request("conversation.workspace.authorize", { conversationId: f.conversation.id, workspaceId: (opened.result.workspace as { id: string }).id }); assert.ok(allowed.success);
+  const grantId = (allowed.result.grant as { id: string }).id;
+  const selection = { files: ["add.mjs", "use.mjs", "helper.mjs", "add.test.mjs"], tests: ["add.test.mjs"], format: "module" };
+  const addAfter = "export const add=(a,b)=>a+b;\n";
+  const useAfter = "import { add } from './add.mjs';\nexport const result=add(2,3)+1;\n";
+  const helperAfter = "export const label='sum';\n";
+  const args = { grantId, test: selection, files: [
+    { operation: "edit", path: "add.mjs", baseSha256: createHash("sha256").update(addBefore).digest("hex"), oldText: "a-b", newText: "a+b" },
+    { operation: "edit", path: "use.mjs", oldText: "export const result=add(2,3);", newText: "export const result=add(2,3)+1;" },
+    { operation: "create", path: "helper.mjs", content: helperAfter },
+  ] };
+  f.setTool("workspace_propose_batch", args);
+  const noConsent = await f.request("conversation.chat.submit", f.input("批量修改")); assert.ok(noConsent.success); await f.settled(noConsent.result.submissionId);
+  assert.match(JSON.stringify(f.calls.at(-1)?.messages), /WORKSPACE_TEST_NOT_ENABLED/); assert.equal(f.host.workspace.changeState(f.conversation.id), null);
+  if (!canCheckSource()) return;
+  f.setTool("workspace_propose_batch", args);
+  const submitted = await f.request("conversation.chat.submit", { ...f.input("批量修改"), projectTests: true, testGrantId: grantId }); assert.ok(submitted.success);
+  const change = await f.pendingChange(); assert.equal(change.fileCount, 3); assert.deepEqual(change.files?.map(file => file.path), ["add.mjs", "use.mjs", "helper.mjs"]);
+  assert.equal(await readFile(join(root, "add.mjs"), "utf8"), addBefore); assert.equal(await readFile(join(root, "use.mjs"), "utf8"), useBefore);
+  await assert.rejects(readFile(join(root, "helper.mjs"), "utf8"), { code: "ENOENT" });
+  const base = { conversationId: f.conversation.id, changeId: change.id };
+  const preview = await f.request("conversation.workspace.change", base); assert.ok(preview.success);
+  assert.equal(preview.result.fileCount, 3); assert.equal(preview.result.checkAvailable, true); assert.equal(preview.result.testsAvailable, true);
+  const previewFiles = preview.result.files as { path: string; operation: string; before: string; after: string }[];
+  assert.deepEqual(previewFiles.map(file => [file.path, file.operation, file.before, file.after]), [
+    ["add.mjs", "edit", addBefore, addAfter], ["use.mjs", "edit", useBefore, useAfter], ["helper.mjs", "create", "", helperAfter],
+  ]);
+  const syntax = await f.request("conversation.workspace.check", { ...base, mode: "syntax" }); assert.ok(syntax.success);
+  assert.equal(syntax.result.mode, "syntax"); assert.equal(syntax.result.valid, true); assert.deepEqual((syntax.result.results as { path: string; valid: boolean }[]).map(result => [result.path, result.valid]), [["add.mjs", true], ["use.mjs", true], ["helper.mjs", true]]);
+  const checked = await f.request("conversation.workspace.check", { ...base, mode: "tests" }); assert.ok(checked.success);
+  assert.equal(checked.result.mode, "tests"); assert.equal(checked.result.valid, true); assert.equal(checked.result.exitCode, 0); assert.match(String(checked.result.diagnostic), /ok 1/);
+  const manifest = checked.result.files as { path: string; sha256: string }[];
+  assert.deepEqual(manifest.map(file => file.path), selection.files);
+  const hash = (text: string) => createHash("sha256").update(text).digest("hex");
+  assert.equal(manifest.find(file => file.path === "add.mjs")?.sha256, hash(addAfter)); assert.equal(manifest.find(file => file.path === "use.mjs")?.sha256, hash(useAfter));
+  assert.equal(manifest.find(file => file.path === "helper.mjs")?.sha256, hash(helperAfter)); assert.equal(manifest.find(file => file.path === "add.test.mjs")?.sha256, hash(testText));
+  assert.equal(f.host.workspace.changeState(f.conversation.id)?.status, "pending");
+  assert.equal(await readFile(join(root, "add.mjs"), "utf8"), addBefore); assert.equal(await readFile(join(root, "use.mjs"), "utf8"), useBefore);
+  await assert.rejects(readFile(join(root, "helper.mjs"), "utf8"), { code: "ENOENT" });
+  assert.ok((await f.request("conversation.workspace.decide", { ...base, approved: true })).success); await f.settled(submitted.result.submissionId);
+  assert.equal(await readFile(join(root, "add.mjs"), "utf8"), addAfter); assert.equal(await readFile(join(root, "use.mjs"), "utf8"), useAfter); assert.equal(await readFile(join(root, "helper.mjs"), "utf8"), helperAfter);
+  assert.deepEqual((await readdir(root)).sort(), ["add.mjs", "add.test.mjs", "helper.mjs", "use.mjs"], "publication leaves no temporary or backup files");
+  const toolResults = (f.calls.at(-1)?.messages as { role: string; content: string }[]).filter(message => message.role === "tool").flatMap(message => { try { return [JSON.parse(message.content)]; } catch { return []; } });
+  const applied = toolResults.find(result => result?.status === "applied" && Array.isArray(result.files)); assert.ok(applied); assert.equal(applied.files.length, 3);
+});
+
+test("linked proposals reject invalid scopes and stale or occupied targets without partial writes", { timeout: 30_000 }, async context => {
+  const f = await fixture(context);
+  const root = join(f.directory, "batch-conflicts"); await mkdir(root);
+  await writeFile(join(root, "a.mjs"), "A"); await writeFile(join(root, "b.mjs"), "B");
+  let workspaceId = "", grantId = "";
+  async function authorize() {
+    const opened = await f.request("workspace.open", { path: root }); assert.ok(opened.success);
+    workspaceId = (opened.result.workspace as { id: string }).id;
+    const allowed = await f.request("conversation.workspace.authorize", { conversationId: f.conversation.id, workspaceId }); assert.ok(allowed.success); grantId = (allowed.result.grant as { id: string }).id;
+  }
+  await authorize();
+  const editA = { operation: "edit", path: "a.mjs", oldText: "A", newText: "X" };
+  const editB = { operation: "edit", path: "b.mjs", oldText: "B", newText: "Y" };
+  async function submitRaw(args: Record<string, unknown>, extra: Record<string, unknown> = {}) {
+    f.setTool("workspace_propose_batch", args);
+    const response = await f.request("conversation.chat.submit", { ...f.input("联动提案"), ...extra }); assert.ok(response.success); await f.settled(response.result.submissionId);
+    return JSON.stringify(f.calls.at(-1)?.messages);
+  }
+  const missingCoverage = await submitRaw({ grantId, files: [editA, editB], test: { files: ["a.mjs"], tests: ["a.mjs"] } }, { projectTests: true, testGrantId: grantId });
+  assert.match(missingCoverage, /INVALID_PARAMS/); assert.equal(f.host.workspace.changeState(f.conversation.id), null);
+  for (const files of [
+    [editA],
+    Array.from({ length: 5 }, (_, index) => ({ operation: "edit", path: `f${index}.mjs`, oldText: "A", newText: "X" })),
+    [editA, { ...editB, path: "A.MJS" }],
+    [editA, { operation: "create", path: "new.mjs", content: "X", oldText: "bad" }],
+    [editA, { operation: "edit", path: "b.mjs", content: "bad" }],
+    [editA, { ...editB, edits: [{ oldText: "B", newText: "Y" }] }],
+    [editA, { operation: "edit", path: "b.mjs", edits: [{ oldText: "B", newText: "Y" }, { oldText: "B", newText: "Y" }], oldText: "B", newText: "Y" }],
+    [editA, { operation: "edit", path: "b.mjs", edits: [{ oldText: "B".repeat(8001), newText: "Y" }, { oldText: "B".repeat(8001), newText: "Y" }] }],
+    [editA, { ...editB, path: ".hidden.mjs" }],
+  ]) {
+    const output = await submitRaw({ grantId, files }); assert.match(output, /Validation failed|INVALID_PARAMS|WORKSPACE_PATH_DENIED/); assert.equal(f.host.workspace.changeState(f.conversation.id), null);
+  }
+  const proposed = async (files: unknown[]) => {
+    f.setTool("workspace_propose_batch", { grantId, files });
+    const response = await f.request("conversation.chat.submit", f.input("联动提案")); assert.ok(response.success);
+    return { submissionId: response.result.submissionId, change: await f.pendingChange() };
+  };
+  const stale = await proposed([editA, editB]); await writeFile(join(root, "a.mjs"), "external-A");
+  assert.ok((await f.request("conversation.workspace.decide", { conversationId: f.conversation.id, changeId: stale.change.id, approved: true })).success); await f.settled(stale.submissionId);
+  assert.match(JSON.stringify(f.calls.at(-1)?.messages), /WORKSPACE_FILE_CHANGED/); assert.equal(await readFile(join(root, "a.mjs"), "utf8"), "external-A"); assert.equal(await readFile(join(root, "b.mjs"), "utf8"), "B");
+  await writeFile(join(root, "a.mjs"), "A"); await authorize();
+  const create = { operation: "create", path: "helper.mjs", content: "H" };
+  const occupied = await proposed([editB, create]); await writeFile(join(root, "helper.mjs"), "external-H");
+  assert.ok((await f.request("conversation.workspace.decide", { conversationId: f.conversation.id, changeId: occupied.change.id, approved: true })).success); await f.settled(occupied.submissionId);
+  assert.match(JSON.stringify(f.calls.at(-1)?.messages), /WORKSPACE_FILE_EXISTS/); assert.equal(await readFile(join(root, "b.mjs"), "utf8"), "B"); assert.equal(await readFile(join(root, "helper.mjs"), "utf8"), "external-H");
+  assert.deepEqual((await readdir(root)).sort(), ["a.mjs", "b.mjs", "helper.mjs"]);
+  await authorize();
+  const alreadyExists = await submitRaw({ grantId, files: [editB, create] }); assert.match(alreadyExists, /WORKSPACE_FILE_EXISTS/); assert.equal(f.host.workspace.changeState(f.conversation.id), null);
+  assert.equal(await readFile(join(root, "b.mjs"), "utf8"), "B");
 });
 
 test("file proposals reject stale content and ambiguous edits; rejection, revocation, stop and restart never auto-approve", { timeout: 20_000 }, async context => {

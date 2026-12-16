@@ -410,7 +410,7 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
       {status?.contextReset && <p className="provider-notice" role="status">已开始新上下文。此前消息仍可在历史中查看。</p>}
       {(status?.canResume || hasPendingResume) && <p className="muted">继续使用上次发送时的模型{status?.model ? `（${status.model.providerId} / ${status.model.modelId}）` : ""}{status?.thinkingLevel && status.thinkingLevel !== "off" ? `及推理强度“${thinkingLabels[status.thinkingLevel]}”` : ""}，不新增用户消息；会再次调用模型，可能产生费用。</p>}
       <details className="chat-notes"><summary>对话说明</summary><div><p className="muted">草稿在本次打开期间按会话保留。</p>      <p className="muted">发送会调用所选服务商，可能产生费用。开启沙箱计算后，助手可运行 Python 或 JavaScript；每次执行限时 3 秒，Python 内存 256 MiB、JavaScript 内存 32 MiB。Python 支持标准库，每次执行状态独立；沙箱无法访问本机文件、终端或网络。</p>
-      <p className="muted">工具轮次默认 3 轮，可调整为 1～12 轮；同一轮可包含多个调用，到达上限后暂停，可点击“继续上次生成”沿用上次轮次上限继续。提高上限或继续生成可能增加模型费用。通过“目录”单独授权文件访问，修改和新建仍需逐次批准。撤销只阻止后续读取，已进入对话的文件内容仍会随上下文发送。</p>
+      <p className="muted">工具轮次默认 3 轮，可调整为 1～12 轮；同一轮可包含多个调用，到达上限后暂停，可点击“继续上次生成”沿用上次轮次上限继续。提高上限或继续生成可能增加模型费用。通过“目录”单独授权文件访问，修改和新建仍需逐次批准；2～4 个文件的联动提案可用 workspace_propose_batch 合并为一次审阅，任一目标变化或新建路径已存在时拒绝整体写入，写入中断可能保留隐藏临时 / 备份文件。撤销只阻止后续读取，已进入对话的文件内容仍会随上下文发送。</p>
       <p className="muted">在目录中点击“引用文件”，最多选择 4 个文件，内容合计不超过 16 KiB。发送时读取快照，正文与 SHA-256 随消息保存并发送给所选模型；文件之后的修改或权限撤销不会删除已有快照。草稿只保留路径，尚未发送时不会读取文件正文。</p>
       <p className="muted">分析助手使用当前模型，只接收显式任务文本及选定的文件快照；最多 4 个文件，附带文件时任务与文件内容合计限 16 KiB。它不继承历史或文件、计算、修改工具。已交付的快照会进入历史并用于恢复，撤销目录权限不会删除这些内容。每条用户消息最多一次，手动继续不会重置次数，全局最多同时两个；开启会增加模型调用，用量见对应分析结果。</p>
       <p className="muted">另行勾选“允许助手计算”后，独立助手可使用已有 Python / JavaScript 沙箱，默认三轮，可用“助手轮次”调整为 1～8 轮（含最终回答），不能继续委派、访问本机文件、写入或运行项目命令。每次计算沿用三秒及内存限制，与主助手共用执行名额；结果附上实际计算输出节选和错误状态，计算不等于项目测试通过。重新进入会话默认关闭此选项，未知发送重试保持原请求。</p>

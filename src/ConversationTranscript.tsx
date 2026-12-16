@@ -57,7 +57,7 @@ function modelText(value: unknown): string | null {
     const record: Record<string, unknown> = item;
     if (record.role !== "user" && record.role !== "assistant" && record.role !== "toolResult") continue;
     if (record.stopReason === "error") { text.push("模型请求失败，请检查凭据、模型权限或网络。"); continue; }
-    if (record.role === "toolResult" && ["update_plan", "agent_analyze", "skill_list", "skill_read", "workspace_list", "workspace_read", "workspace_search", "workspace_propose_edit", "workspace_propose_create", "workspace_check", "workspace_test"].includes(String(record.toolName)) && Array.isArray(record.content)) {
+    if (record.role === "toolResult" && ["update_plan", "agent_analyze", "skill_list", "skill_read", "workspace_list", "workspace_read", "workspace_search", "workspace_propose_edit", "workspace_propose_create", "workspace_propose_batch", "workspace_check", "workspace_test"].includes(String(record.toolName)) && Array.isArray(record.content)) {
       const raw = record.content.filter(part => part?.type === "text").map(part => part.text).join("\n");
       if (record.toolName === "update_plan" && ["PLAN_STALE", "PLAN_UNAVAILABLE", "PLAN_FAILED", "INVALID_PARAMS"].includes(raw)) {
         text.push(raw === "PLAN_STALE" ? "计划已变化，旧更新未覆盖当前步骤。" : "计划未更新，请检查任务步骤或稍后重试。"); continue;
@@ -150,6 +150,11 @@ function modelText(value: unknown): string | null {
             text.push(value.path + (value.language === "typescript" ? value.valid ? "：TypeScript 解析通过，未检查类型。" : "：TypeScript 解析未通过。" : value.valid ? "：语法检查通过。" : "：发现语法错误。") +
               (typeof value.diagnostic === "string" && value.diagnostic ? "\n" + value.diagnostic : "") + (value.truncated ? "\n（诊断内容已截断）" : "")); continue;
           }
+          if (record.toolName === "workspace_propose_batch" && Array.isArray(value.files) && (value.status === "applied" || value.status === "rejected")) {
+            const paths = value.files.flatMap(item => item && typeof item.path === "string" ? [item.path] : []);
+            text.push(`联动提案（${paths.length} 个文件）` + (value.status === "applied" ? "：已批准并写入。" :
+              typeof value.feedback === "string" && value.feedback ? "：已退回修改，文件未修改。\n修改意见：\n" + value.feedback : "：已拒绝，文件未修改。") + (paths.length ? "\n" + paths.join("\n") : "")); continue;
+          }
           if ((record.toolName === "workspace_propose_edit" || record.toolName === "workspace_propose_create") && typeof value.path === "string" && (value.status === "applied" || value.status === "rejected")) {
             text.push(value.path + (value.status === "applied" ? value.operation === "create" ? "：已批准并新建。" :
               typeof value.editCount === "number" && value.editCount > 1 ? `：已批准并写入（${value.editCount} 处修改）。` : "：已批准并写入。" :
@@ -186,7 +191,7 @@ function toolCalls(value: unknown): { code: string; language: string }[] {
   return value.flatMap(message => message?.role === "assistant" && Array.isArray(message.content)
     ? message.content.flatMap((part: unknown) => {
       if (!part || typeof part !== "object" || !("type" in part) || part.type !== "toolCall" ||
-        !("name" in part) || !["codemode", "python", "update_plan", "agent_analyze", "skill_list", "skill_read", "workspace_list", "workspace_read", "workspace_search", "workspace_propose_edit", "workspace_propose_create", "workspace_check", "workspace_test"].includes(String(part.name)) || !("arguments" in part)) return [];
+        !("name" in part) || !["codemode", "python", "update_plan", "agent_analyze", "skill_list", "skill_read", "workspace_list", "workspace_read", "workspace_search", "workspace_propose_edit", "workspace_propose_create", "workspace_propose_batch", "workspace_check", "workspace_test"].includes(String(part.name)) || !("arguments" in part)) return [];
       const args = part.arguments;
       if (part.name === "skill_list") return [{ code: ".agents/skills", language: "发现项目技能" }];
       if (part.name === "skill_read") {
@@ -222,6 +227,10 @@ function toolCalls(value: unknown): { code: string; language: string }[] {
       if (part.name === "workspace_search") {
         return args && typeof args === "object" && "query" in args && typeof args.query === "string" && (!("path" in args) || typeof args.path === "string")
           ? [{ code: (("path" in args && args.path) || "/") + "\n" + args.query, language: "搜索文本" }] : [];
+      }
+      if (part.name === "workspace_propose_batch") {
+        const files = args && typeof args === "object" && "files" in args && Array.isArray(args.files) ? args.files : [];
+        return [{ code: files.flatMap((file: unknown) => file && typeof file === "object" && "path" in file && typeof file.path === "string" ? [file.path] : []).join("\n"), language: "联动提案" }];
       }
       if (part.name === "workspace_list" || part.name === "workspace_read" || part.name === "workspace_propose_edit" || part.name === "workspace_propose_create" || part.name === "workspace_check") {
         return args && typeof args === "object" && "path" in args && typeof args.path === "string"

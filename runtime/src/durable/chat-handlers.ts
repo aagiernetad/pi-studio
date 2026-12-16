@@ -88,7 +88,9 @@ export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: Dur
     const input = params(ChangeParams, request.params);
     const conversation = await visible(input.conversationId);
     const preview = host.workspace.changePreview(conversation.id, input.changeId, context.signal);
-    return { ...preview, checkAvailable: canCheckSource() && Boolean(sourceCheckOptions(preview.path, "module")), testsAvailable: canCheckSource() && Boolean(preview.test) };
+    const batchFiles = "files" in preview ? preview.files : null;
+    const checkAvailable = canCheckSource() && (batchFiles ? batchFiles.some(file => Boolean(sourceCheckOptions(file.path, "module"))) : Boolean(sourceCheckOptions(preview.path, "module")));
+    return { ...preview, checkAvailable, testsAvailable: canCheckSource() && Boolean(preview.test) };
   });
   registry.register("conversation.workspace.check", async (request, context) => {
     const input = params(CheckChangeParams, request.params);
@@ -96,11 +98,25 @@ export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: Dur
     const preview = host.workspace.changePreview(conversation.id, input.changeId, context.signal);
     if (preview.status !== "pending") throw new RuntimeApplicationError("WORKSPACE_CHANGE_DECIDED", "Proposal is no longer pending.");
     if (input.mode === "tests") {
-      if (!preview.test || !preview.test.files.includes(preview.path)) throw new RuntimeApplicationError("WORKSPACE_TEST_NOT_ENABLED", "This proposal has no test selection.");
+      const proposed = "files" in preview ? preview.files : [{ path: preview.path, after: preview.after }];
+      if (!preview.test || !proposed.every(file => preview.test!.files.includes(file.path))) throw new RuntimeApplicationError("WORKSPACE_TEST_NOT_ENABLED", "This proposal has no test selection for every proposed file.");
       const { grantId } = await host.workspace.validateChange(conversation.id, input.changeId, context.signal);
-      const report = await testWorkspace(host.workspace, conversation.id, { ...preview.test, grantId }, context.signal, { path: preview.path, text: preview.after });
+      const report = await testWorkspace(host.workspace, conversation.id, { ...preview.test, grantId }, context.signal, proposed.map(file => ({ path: file.path, text: file.after })));
       await host.workspace.validateChange(conversation.id, input.changeId, context.signal);
       return { mode: "tests", changeId: preview.id, path: preview.path, ...report };
+    }
+    if ("files" in preview) {
+      const results = [];
+      for (const file of preview.files) {
+        const options = sourceCheckOptions(file.path, input.format);
+        if (!options) continue;
+        const report = await checkSource(file.after, options, context.signal);
+        results.push({ path: file.path, sha256: createHash("sha256").update(file.after).digest("hex"), ...options, ...report });
+      }
+      if (!results.length) throw new RuntimeApplicationError("WORKSPACE_FILE_UNSUPPORTED", "Only JavaScript and TypeScript proposals can be checked.");
+      const current = host.workspace.changePreview(conversation.id, input.changeId, context.signal);
+      if (current.status !== "pending") throw new RuntimeApplicationError("WORKSPACE_CHANGE_DECIDED", "Proposal is no longer pending.");
+      return { changeId: preview.id, path: preview.path, mode: "syntax", valid: results.every(result => result.valid), results };
     }
     const options = sourceCheckOptions(preview.path, input.format);
     if (!options) throw new RuntimeApplicationError("WORKSPACE_FILE_UNSUPPORTED", "Only JavaScript and TypeScript proposals can be checked.");
