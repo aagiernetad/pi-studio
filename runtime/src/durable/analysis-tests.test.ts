@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
-import { readCapturedTestFile, TestSnapshot } from "./analysis-tests.js";
+import { prepareSnapshotEdit, readCapturedTestFile, SnapshotProposal, TestSnapshot } from "./analysis-tests.js";
 
 test("captured test snapshot reader serves bounded line windows only", () => {
   const text = ["line-one", "line-two", "line-three", "line-four"].join("\n") + "\n";
@@ -27,4 +27,32 @@ test("captured test snapshot reader serves bounded line windows only", () => {
   const crlf = TestSnapshot.parse({ selection: { files: ["crlf.test.mjs"], tests: ["crlf.test.mjs"], format: "module" },
     sources: [{ path: "crlf.test.mjs", text: "a\r\nb\r\n" }] });
   assert.equal(readCapturedTestFile(crlf, { path: "crlf.test.mjs", startLine: 2, lineCount: 1 }).text, "b");
+});
+
+test("captured snapshot proposals apply simultaneous replacements to the original only", () => {
+  const text = "const a=1;\nconst b=2;\nconst word='one one';\n";
+  const snapshot = TestSnapshot.parse({ selection: { files: ["add.mjs", "add.test.mjs"], tests: ["add.test.mjs"], format: "module" },
+    allowEdits: true, sources: [{ path: "add.mjs", text }, { path: "add.test.mjs", text: "import test from 'node:test';" }] });
+  const baseSha256 = createHash("sha256").update(text).digest("hex");
+  const edits = [{ oldText: "a=1", newText: "a=3" }, { oldText: "b=2", newText: "b=4" }];
+  const prepared = prepareSnapshotEdit(snapshot, { path: "add.mjs", edits });
+  assert.equal(prepared.after, "const a=3;\nconst b=4;\nconst word='one one';\n");
+  assert.deepEqual(prepared.proposal, { path: "add.mjs", edits, baseSha256 });
+  assert.deepEqual(prepareSnapshotEdit(snapshot, { ...prepared.proposal, edits }).proposal, prepared.proposal);
+  assert.throws(() => prepareSnapshotEdit(snapshot, { path: "add.mjs", edits: [{ oldText: "a=1", newText: "a=3" }, { oldText: "a=1", newText: "a=4" }] }),
+    { code: "WORKSPACE_EDIT_OVERLAP" });
+  assert.throws(() => prepareSnapshotEdit(snapshot, { path: "add.mjs", edits: [{ oldText: "one", newText: "two" }] }),
+    { code: "WORKSPACE_EDIT_NOT_UNIQUE" });
+  assert.throws(() => prepareSnapshotEdit(snapshot, { path: "add.mjs", edits: [{ oldText: "const a=1;\nconst b=2", newText: "x" }, { oldText: "b=2", newText: "y" }] }),
+    { code: "WORKSPACE_EDIT_OVERLAP" });
+  assert.throws(() => prepareSnapshotEdit(snapshot, { path: "add.mjs", edits: [{ oldText: "a=1", newText: "a=1" }] }),
+    { code: "WORKSPACE_EDIT_UNCHANGED" });
+  assert.throws(() => prepareSnapshotEdit(snapshot, { path: "add.mjs", baseSha256: "0".repeat(64), edits }),
+    { code: "WORKSPACE_FILE_CHANGED" });
+  assert.equal(snapshot.sources[0]!.text, text, "proposals never mutate the captured original");
+  const single = prepareSnapshotEdit(snapshot, { path: "add.mjs", oldText: "a=1", newText: "a=3" });
+  assert.deepEqual(single.proposal, { path: "add.mjs", oldText: "a=1", newText: "a=3", baseSha256 });
+  assert.equal(SnapshotProposal.safeParse({ ...single.proposal, edits }).success, false, "both proposal forms cannot be combined");
+  assert.equal(SnapshotProposal.safeParse({ path: "add.mjs", baseSha256,
+    edits: Array.from({ length: 9 }, (_, index) => ({ oldText: `line-${index}`, newText: `changed-${index}` })) }).success, false);
 });

@@ -1328,6 +1328,42 @@ test("delegated edit proposals flow through existing candidate tests and approva
   assert.equal(f.host.workspace.changeState(f.conversation.id), null); assert.equal(await readFile(join(root, "add.mjs"), "utf8"), changed);
 });
 
+test("delegated multi-edit proposals apply simultaneous replacements in candidates and human review", { timeout: 30_000 }, async context => {
+  const f = await fixture(context);
+  const root = join(f.directory, "worker-multi-proposals"); await mkdir(root);
+  const source = "export const add=(a,b)=>a-b;\nexport const label='sum';";
+  const testText = "import test from 'node:test'; import assert from 'node:assert/strict'; import {add,label} from './add.mjs'; test('addition and label',()=>{assert.equal(add(2,3),5); assert.equal(label,'addition');});";
+  await writeFile(join(root, "add.mjs"), source);
+  await writeFile(join(root, "add.test.mjs"), testText);
+  const opened = await f.request("workspace.open", { path: root }); assert.ok(opened.success);
+  const allowed = await f.request("conversation.workspace.authorize", { conversationId: f.conversation.id, workspaceId: (opened.result.workspace as { id: string }).id }); assert.ok(allowed.success);
+  const grantId = (allowed.result.grant as { id: string }).id;
+  const consent = { analysis: true, analysisTests: true, analysisEdits: true, analysisTestGrantId: grantId };
+  if (!canCheckSource()) { const unavailable = await f.request("conversation.chat.submit", { ...f.input(), ...consent }); assert.ok(!unavailable.success && unavailable.error.code === "CHECK_UNAVAILABLE"); return; }
+  const test = { files: ["add.mjs", "add.test.mjs"], tests: ["add.test.mjs"], format: "module" };
+  const edits = [{ oldText: "a-b", newText: "a+b" }, { oldText: "label='sum'", newText: "label='addition'" }];
+  const proposal = { path: "add.mjs", edits, baseSha256: createHash("sha256").update(source).digest("hex") };
+  f.setTools([{ name: "agent_analyze", args: { task: "检查加法与标签并提出两处同时修改建议。", grantId, test } },
+    { name: "snapshot_test", args: {} }, { name: "snapshot_propose_edit", args: { path: "add.mjs", edits } }, { name: "snapshot_test", args: { proposal } },
+    { name: "workspace_propose_edit", args: { grantId, ...proposal, test } }]);
+  const input = { ...f.input(), ...consent, analysisRounds: 4, projectTests: true, testGrantId: grantId };
+  const submitted = await f.request("conversation.chat.submit", input); assert.ok(submitted.success);
+  const pending = await f.pendingChange();
+  function lastReport() { return JSON.parse((f.calls.at(-1)?.messages as { role: string; content: string }[]).filter(message => message.role === "tool").at(-1)!.content); }
+  const report = lastReport(); assert.deepEqual(report.proposal, proposal);
+  assert.equal(report.execution.results[0].exitCode, 1, "the original snapshot fails both checks");
+  assert.equal(report.execution.results[2].exitCode, 0); assert.equal(report.proposalTest.passed, true);
+  const after = source.replace("a-b", "a+b").replace("label='sum'", "label='addition'");
+  assert.equal(await readFile(join(root, "add.mjs"), "utf8"), source, "multi-edit proposals never auto-write");
+  const preview = await f.request("conversation.workspace.change", { conversationId: f.conversation.id, changeId: pending.id });
+  assert.ok(preview.success); assert.equal(preview.result.after, after); assert.equal(preview.result.editCount, 2);
+  const checked = await f.request("conversation.workspace.check", { conversationId: f.conversation.id, changeId: pending.id, mode: "tests" });
+  assert.ok(checked.success); assert.equal(checked.result.exitCode, 0);
+  assert.ok((await f.request("conversation.workspace.decide", { conversationId: f.conversation.id, changeId: pending.id, approved: true })).success);
+  assert.equal((await f.settled(submitted.result.submissionId)).status, "done");
+  assert.equal(await readFile(join(root, "add.mjs"), "utf8"), after);
+});
+
 test("delegated edit proposals require separate consent and reject tests, uncaptured paths and invalid replacements", { timeout: 30_000 }, async context => {
   const f = await fixture(context);
   for (const permissions of [{ analysisEdits: true }, { analysis: true, analysisEdits: true }]) {
@@ -1354,6 +1390,9 @@ test("delegated edit proposals require separate consent and reject tests, uncapt
     [{ path: "add.mjs", oldText: "missing", newText: "a+b" }, /WORKSPACE_EDIT_NOT_UNIQUE/],
     [{ path: "add.mjs", oldText: "a-b", newText: "a-b" }, /WORKSPACE_EDIT_UNCHANGED/],
     [{ path: "add.mjs", oldText: "a-b", newText: "x".repeat(4001) }, /Validation failed/],
+    [{ path: "add.mjs", edits: [{ oldText: "a-b", newText: "a+b" }, { oldText: "a-b", newText: "a*b" }] }, /WORKSPACE_EDIT_OVERLAP/],
+    [{ path: "add.mjs", oldText: "a-b", newText: "a+b", edits: [{ oldText: "a-b", newText: "a+b" }] }, /Validation failed/],
+    [{ path: "add.mjs", edits: Array.from({ length: 9 }, (_, index) => ({ oldText: `line-${index}`, newText: `changed-${index}` })) }, /Validation failed/],
     [{ path: "add.mjs", oldText: "a-b", newText: "\u0000" }, /WORKSPACE_FILE_UNSUPPORTED/],
     [{ path: "add.mjs", oldText: "a-b", newText: "\ud800" }, /WORKSPACE_FILE_UNSUPPORTED/],
     [{ path: "large.mjs", oldText: "中".repeat(4000), newText: "文".repeat(4000) }, /ANALYSIS_INPUT_TOO_LARGE/],

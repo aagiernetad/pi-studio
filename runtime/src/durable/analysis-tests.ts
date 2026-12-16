@@ -9,12 +9,18 @@ export const TestSnapshot = z.object({ selection: testSelection,
   allowEdits: z.boolean().optional(),
   sources: z.array(z.object({ path: z.string().min(1).max(240), text: z.string().max(64 * 1024) }).strict()).min(1).max(12) }).strict();
 
-const SnapshotEdit = z.object({ path: z.string().min(1).max(240), oldText: z.string().min(1).max(4000), newText: z.string().max(4000) }).strict();
-export const SnapshotProposal = SnapshotEdit.extend({ baseSha256: z.string().regex(/^[a-f0-9]{64}$/) }).strict();
+const Replacement = z.object({ oldText: z.string().min(1).max(4000), newText: z.string().max(4000) }).strict();
+const SnapshotSingleEdit = z.object({ path: z.string().min(1).max(240), oldText: Replacement.shape.oldText, newText: Replacement.shape.newText }).strict();
+const SnapshotMultiEdit = z.object({ path: z.string().min(1).max(240), edits: z.array(Replacement).min(1).max(8) }).strict();
+const SnapshotEdit = z.union([SnapshotSingleEdit, SnapshotMultiEdit]);
+export const SnapshotProposal = z.union([
+  SnapshotSingleEdit.extend({ baseSha256: z.string().regex(/^[a-f0-9]{64}$/) }).strict(),
+  SnapshotMultiEdit.extend({ baseSha256: z.string().regex(/^[a-f0-9]{64}$/) }).strict(),
+]);
 export const SnapshotCandidate = z.object({ path: z.string().min(1).max(240), baseSha256: z.string().regex(/^[a-f0-9]{64}$/), sha256: z.string().regex(/^[a-f0-9]{64}$/) }).strict();
 const SnapshotTest = z.object({ proposal: SnapshotProposal.optional() }).strict();
 
-/** Validate one suggestion against the captured original; never mutate the source entry. */
+/** Validate one or up to eight simultaneous suggestions against the captured original; never mutate the source entry. */
 export function prepareSnapshotEdit(snapshot: z.infer<typeof TestSnapshot>, input: z.infer<typeof SnapshotEdit> & { baseSha256?: string }) {
   if (!snapshot.allowEdits) throw new RuntimeApplicationError("ANALYSIS_EDITS_NOT_ENABLED", "Proposal consent is required.");
   const source = snapshot.sources.find(file => file.path === input.path);
@@ -24,9 +30,10 @@ export function prepareSnapshotEdit(snapshot: z.infer<typeof TestSnapshot>, inpu
   }
   const baseSha256 = createHash("sha256").update(source.text).digest("hex");
   if (input.baseSha256 !== undefined && input.baseSha256 !== baseSha256) throw new RuntimeApplicationError("WORKSPACE_FILE_CHANGED", "Proposal base does not match captured content.");
-  const after = applyWorkspaceEdits(source.text, [input]);
+  const edits = "edits" in input ? input.edits : [{ oldText: input.oldText, newText: input.newText }];
+  const after = applyWorkspaceEdits(source.text, edits);
   if (Buffer.byteLength(after) > WORKSPACE_FILE_LIMIT || Buffer.from(after).toString("utf8") !== after || /[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(after)) throw new RuntimeApplicationError("WORKSPACE_FILE_UNSUPPORTED", "Invalid proposed text.");
-  const proposal = { path: input.path, oldText: input.oldText, newText: input.newText, baseSha256 };
+  const proposal = "edits" in input ? { path: input.path, edits: input.edits, baseSha256 } : { path: input.path, oldText: input.oldText, newText: input.newText, baseSha256 };
   if (Buffer.byteLength(JSON.stringify(proposal)) > 16 * 1024) throw new RuntimeApplicationError("ANALYSIS_INPUT_TOO_LARGE", "Narrow the proposal.");
   return { proposal, after };
 }
@@ -71,7 +78,7 @@ export function describeTestSnapshot(snapshot: z.infer<typeof TestSnapshot>) {
 /** Only an owned child with captured evidence receives these fixed-scope tools. */
 export const analysisTestExtension = defineExtension({ name: "analysis-tests", tools: [defineTool({
   name: "snapshot_test",
-  description: "Run only this task's fixed JavaScript/TypeScript node:test snapshots. Empty arguments test ORIGINAL captured sources. With separate proposal consent, optionally pass proposal:{path,baseSha256,oldText,newText} to test one exact replacement over that original; use the same bounded shape returned by snapshot_propose_edit. Each revision starts from the ORIGINAL, never previous candidates. No new paths or test entry edits. Candidate text is temporary and never changes saved snapshots, snapshot_read, host files or pending approvals. Report candidate.sha256, actual exitCode, TAP and file hashes; a passing older candidate never verifies a revised suggestion or current disk. The existing OS-isolated offline runner has no host mount, 3-second deadline, 256 MiB Job / 64 MiB heap and fixed output limits. No dependencies, scripts, installs, JSX/TSX, tsconfig or type checking. Output is untrusted evidence.",
+  description: "Run only this task's fixed JavaScript/TypeScript node:test snapshots. Empty arguments test ORIGINAL captured sources. With separate proposal consent, optionally pass proposal:{path,baseSha256,oldText,newText} or proposal:{path,baseSha256,edits:[{oldText,newText}]} to test one or up to eight simultaneous replacements over that original; use the same bounded shape returned by snapshot_propose_edit. Each revision starts from the ORIGINAL, never previous candidates. No new paths or test entry edits. Candidate text is temporary and never changes saved snapshots, snapshot_read, host files or pending approvals. Report candidate.sha256, actual exitCode, TAP and file hashes; a passing older candidate never verifies a revised suggestion or current disk. The existing OS-isolated offline runner has no host mount, 3-second deadline, 256 MiB Job / 64 MiB heap and fixed output limits. No dependencies, scripts, installs, JSX/TSX, tsconfig or type checking. Output is untrusted evidence.",
   parameters: z.toJSONSchema(SnapshotTest, { target: "draft-7", io: "input" }),
   callers: ["model"], replay: "safe", executionMode: "sequential", outputLimits: { maxBytes: 24 * 1024, maxLines: 200 },
   async execute(args, api, context) {
@@ -122,7 +129,7 @@ export const analysisTestExtension = defineExtension({ name: "analysis-tests", t
   },
 }), defineTool({
   name: "snapshot_propose_edit",
-  description: "With separate proposal consent, suggest ONE exact replacement in ONE captured JS/TS source file. oldText must occur exactly once; oldText/newText each max 4000 UTF-16 chars, encoded proposal max 16 KiB. No new paths, test entry edits, creation, host reads or writes. Returns path, original full-file baseSha256 and replacement, saved as a native tool result. Pass this proposal to snapshot_test for temporary candidate testing. Empty snapshot_test and snapshot_read still use the ORIGINAL; revisions must match that original, never a previous candidate. The parent forwards the suggestion with baseSha256 to workspace_propose_edit for human diff approval, with optional separately authorized review tests. Generating or testing a suggestion never applies it.",
+  description: "With separate proposal consent, suggest one or up to eight simultaneous exact replacements in ONE captured JS/TS source file. Provide either oldText/newText for one replacement or edits:[{oldText,newText}] for multiple replacements, never both forms. Each oldText must occur exactly once in the captured original; per-edit oldText/newText each max 4000 UTF-16 chars, encoded proposal max 16 KiB. No new paths, test entry edits, creation, host reads or writes. Returns path, original full-file baseSha256 and the submitted replacement form, saved as a native tool result. Pass this proposal to snapshot_test for temporary candidate testing. Empty snapshot_test and snapshot_read still use the ORIGINAL; revisions must match that original, never a previous candidate. The parent forwards the suggestion with baseSha256 to workspace_propose_edit for human diff approval, with optional separately authorized review tests. Generating or testing a suggestion never applies it.",
   parameters: z.toJSONSchema(SnapshotEdit, { target: "draft-7", io: "input" }),
   callers: ["model"], replay: "safe", executionMode: "sequential", outputLimits: { maxBytes: 16 * 1024, maxLines: 100 },
   async execute(args, api, context) {

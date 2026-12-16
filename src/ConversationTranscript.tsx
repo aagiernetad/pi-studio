@@ -107,6 +107,11 @@ function modelText(value: unknown): string | null {
             const testedVersion = proposalTest?.candidate && typeof proposalTest.candidate === "object" ? proposalTest.candidate as Record<string, unknown> : null;
             const tested = proposal && testedVersion?.path === proposal.path && testedVersion?.baseSha256 === proposal.baseSha256 && typeof testedVersion?.sha256 === "string" &&
               typeof proposalTest?.passed === "boolean" && typeof proposalTest.exitCode === "number" && Number.isInteger(proposalTest.exitCode) && proposalTest.exitCode >= 0;
+            const proposalEdits = proposal && Array.isArray(proposal.edits)
+              ? proposal.edits.flatMap(item => item && typeof item === "object" && typeof (item as Record<string, unknown>).oldText === "string" && typeof (item as Record<string, unknown>).newText === "string"
+                ? [{ oldText: (item as Record<string, unknown>).oldText as string, newText: (item as Record<string, unknown>).newText as string }] : [])
+              : proposal && typeof proposal.oldText === "string" && typeof proposal.newText === "string"
+                ? [{ oldText: proposal.oldText, newText: proposal.newText }] : null;
             const turnLimit = typeof value.turnLimit === "number" && Number.isInteger(value.turnLimit) && value.turnLimit >= 1 && value.turnLimit <= 8 ? value.turnLimit : 3;
             const results = computation && Array.isArray(computation.results) ? computation.results.flatMap(result => {
               if (!result || typeof result.tool !== "string" || typeof result.text !== "string") return [];
@@ -118,8 +123,11 @@ function modelText(value: unknown): string | null {
             text.push((value.status === "completed" ? value.answer || "分析助手未返回文本。" : "分析助手未完成。") + (value.truncated ? "\n（分析结果已截断）" : "") +
               (computation ? (execution ? "\n助手执行记录：\n" : "\n助手计算记录：\n") + (results.join("\n\n") || (execution ? "未返回执行结果。" : "未返回计算结果。")) + (computation.truncated ? execution ? "\n（仅展示部分执行记录）" : "\n（仅展示部分计算记录）" : "") : "") +
               ((value.failureReason ?? computation?.failureReason) === "turn_limit" ? `\n助手已达到 ${turnLimit} 轮模型请求上限，未自动继续。` : "") +
-              (proposal && typeof proposal.path === "string" && typeof proposal.baseSha256 === "string" && typeof proposal.oldText === "string" && typeof proposal.newText === "string" ?
-                `\n助手修改建议：\n${proposal.path} · ${proposal.baseSha256}\n替换前：\n${proposal.oldText}\n替换后：\n${proposal.newText}` +
+              (proposal && typeof proposal.path === "string" && typeof proposal.baseSha256 === "string" && proposalEdits && proposalEdits.length && (Array.isArray(proposal.edits) || typeof proposal.oldText === "string") ?
+                `\n助手修改建议：\n${proposal.path} · ${proposal.baseSha256}` +
+                (Array.isArray(proposal.edits)
+                  ? `\n共 ${proposalEdits.length} 处替换：\n` + proposalEdits.map((edit, index) => `第 ${index + 1} 处替换前：\n${edit.oldText}\n第 ${index + 1} 处替换后：\n${edit.newText}`).join("\n")
+                  : `\n替换前：\n${proposalEdits[0]!.oldText}\n替换后：\n${proposalEdits[0]!.newText}`) +
                   (tested ? `\n当前建议候选测试：${proposalTest!.passed && proposalTest!.exitCode === 0 ? "通过" : "未通过"}（退出码 ${proposalTest!.exitCode}）\n候选版本：${testedVersion!.sha256}` : "\n当前建议候选测试：未记录") : "") +
               (typeof usage?.inputTokens === "number" && typeof usage.outputTokens === "number" ? `\n输入 ${usage.inputTokens} · 输出 ${usage.outputTokens} token` : "") +
               (typeof usage?.costUsd === "number" && usage.costUsd > 0 ? ` · 参考费用 $${usage.costUsd.toFixed(6)}` : "") +

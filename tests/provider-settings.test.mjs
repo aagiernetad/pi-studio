@@ -874,11 +874,16 @@ test("助手测试与修改建议独立授权，未知发送保留原范围，�
     const revised = { ...report, proposal: { ...report.proposal, newText: 'a*b' } }; delete revised.proposalTest;
     const failed = { ...report, proposal: { ...report.proposal, newText: 'a/b' }, proposalTest: { passed: false, exitCode: 1, candidate: { ...candidate, sha256: 'd'.repeat(64) } } };
     for (const [id, value] of [[6, revised], [7, failed]]) window.fixture.entries[1].push({ id, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'agent_analyze', content: [{ type: 'text', text: JSON.stringify(value) }] }] });
+    const multi = { ...report, proposal: { path: 'add.ts', baseSha256: 'a'.repeat(64), edits: [{ oldText: 'a-b', newText: '<img src=x>a+b' }, { oldText: 'const y = 1;', newText: 'const y = 2;' }] } };
+    delete multi.proposalTest;
+    window.fixture.entries[1].push({ id: 8, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'agent_analyze', content: [{ type: 'text', text: JSON.stringify(multi) }] }] });
   });
   await page.getByRole('button', { name: '刷新历史', exact: true }).click();
   const transcript = page.locator('.transcript-list');
   await transcript.getByText('本条消息未授权助手测试，请勾选后重新发送。', { exact: true }).waitFor();
   assert.match(await transcript.innerText(), /助手修改建议：/); assert.match(await transcript.innerText(), /替换前：\na-b\n替换后：\n<img src=x>a\+b/);
+  assert.match(await transcript.innerText(), /共 2 处替换：/); assert.match(await transcript.innerText(), /第 1 处替换前：\na-b\n第 1 处替换后：\n<img src=x>a\+b/);
+  assert.match(await transcript.innerText(), /第 2 处替换前：\nconst y = 1;\n第 2 处替换后：\nconst y = 2;/);
   assert.match(await transcript.innerText(), /生成修改建议 · 已返回/);
   assert.match(await transcript.innerText(), /候选测试 · 已返回（退出码 0）/); assert.match(await transcript.innerText(), /候选版本：add.ts · c{64}/);
   assert.match(await transcript.innerText(), /当前建议候选测试：通过（退出码 0）/);
