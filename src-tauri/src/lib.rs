@@ -473,6 +473,19 @@ async fn conversation_chat_submit(
 }
 
 #[tauri::command]
+async fn conversation_workspace_command_profile_rename(
+    state: State<'_, RuntimeState>,
+    input: Value,
+) -> Result<Value, String> {
+    call_runtime(
+        state.client.clone(),
+        "conversation.workspace.command.profile.rename",
+        input,
+    )
+    .await
+}
+
+#[tauri::command]
 async fn conversation_workspace_command_profile_delete(
     state: State<'_, RuntimeState>,
     input: Value,
@@ -645,6 +658,7 @@ pub fn run() {
             conversation_workspace_command,
             conversation_workspace_command_decide,
             conversation_workspace_command_profile_delete,
+            conversation_workspace_command_profile_rename,
             conversation_chat_resume,
             conversation_context_compact,
             conversation_context_reset,

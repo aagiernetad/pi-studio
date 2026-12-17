@@ -99,6 +99,7 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
   const [testGrantId, setTestGrantId] = useState<string | null>(draft?.input?.testGrantId ?? null);
   const [commandGrantId, setCommandGrantId] = useState<string | null>(draft?.input?.commandGrantId ?? null);
   const [scriptProfileId, setScriptProfileId] = useState<string | null>(draft?.input?.scriptProfileId ?? null);
+  const [scriptProfileRename, setScriptProfileRename] = useState("");
   const [skillGrantId, setSkillGrantId] = useState<string | null>(draft?.input?.skillGrantId ?? null);
   const [toolRounds, setToolRounds] = useState(draft?.input?.toolRounds ?? 3);
   const [modelsLoading, setModelsLoading] = useState(true);
@@ -196,9 +197,36 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
     return () => { active = false; clearTimeout(timer); };
   }, [conversationId]);
 
+  const selectedScriptProfile = (status?.scriptProfiles ?? []).find(profile => profile.id === scriptProfileId) ?? null;
+
   useEffect(() => {
     if (scriptProfileId && !(status?.scriptProfiles ?? []).some(profile => profile.id === scriptProfileId)) setScriptProfileId(null);
   }, [status?.scriptProfiles, scriptProfileId]);
+
+  useEffect(() => {
+    setScriptProfileRename(selectedScriptProfile?.name ?? "");
+  }, [scriptProfileId, selectedScriptProfile?.id]);
+
+  async function renameScriptProfile() {
+    const name = scriptProfileRename.trim();
+    if (working.current || !scriptProfileId || !status?.workspaceGrant || !name || name === selectedScriptProfile?.name) return;
+    const profileId = scriptProfileId;
+    working.current = true;
+    setAction("workspace");
+    setError("");
+    try {
+      const result = await invoke<{ profile: ScriptProfileSummary }>("conversation_workspace_command_profile_rename", { input: { conversationId, profileId, name } });
+      if (mounted.current) {
+        setScriptProfileRename(result.profile.name);
+        setStatus(previous => previous ? { ...previous, scriptProfiles: (previous.scriptProfiles ?? []).map(profile => profile.id === profileId ? result.profile : profile) } : previous);
+      }
+    } catch (cause: unknown) {
+      if (mounted.current) setError(message(cause));
+    } finally {
+      working.current = false;
+      if (mounted.current) setAction(null);
+    }
+  }
 
   async function deleteScriptProfile() {
     if (working.current || !scriptProfileId || !status?.workspaceGrant) return;
@@ -420,6 +448,11 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
             {(status.scriptProfiles ?? []).map(profile => <option key={profile.id} value={profile.id}>{profile.name} · {profile.entry}</option>)}
           </select>
         </label>}
+        {commandGrantId && commandGrantId === status?.workspaceGrant?.id && scriptProfileId && <label className="tool-rounds" title="只修改固定配置名称；入口、文件清单、参数与格式保持不可变，重命名后旧消息中的配置选择不再可用于执行。">
+          重命名
+          <input className="script-profile-rename" aria-label="重命名固定配置" maxLength={40} value={scriptProfileRename} disabled={disabled} onChange={event => setScriptProfileRename(event.target.value)} />
+        </label>}
+        {commandGrantId && commandGrantId === status?.workspaceGrant?.id && scriptProfileId && <button type="button" disabled={disabled || !scriptProfileRename.trim() || scriptProfileRename.trim() === selectedScriptProfile?.name} onClick={() => void renameScriptProfile()}>重命名配置</button>}
         {commandGrantId && commandGrantId === status?.workspaceGrant?.id && scriptProfileId && <button type="button" disabled={disabled} onClick={() => void deleteScriptProfile()}>删除配置</button>}
         <label className="appearance-checkbox" title="允许发现并按需读取已授权目录下 .agents/skills/<名称>/SKILL.md；内容会发送给模型，不授予工具权限或执行脚本。启用分析助手后可显式委派所选技能文档快照给独立助手。">
           <input type="checkbox" checked={Boolean(skillGrantId && skillGrantId === status?.workspaceGrant?.id)} disabled={disabled || !status?.workspaceGrant}

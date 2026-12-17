@@ -198,6 +198,13 @@ async function fixture(run, withChat = false) {
             if (state.loseScriptDecisionReply) { state.loseScriptDecisionReply = false; throw 'IPC_TIMEOUT: synthetic-script-private'; }
             return result;
           }
+          if (command === "conversation_workspace_command_profile_rename") {
+            state.profileRenameArgs ??= []; state.profileRenameArgs.push(structuredClone(args.input));
+            const current = (state.scriptProfiles ?? []).find(profile => profile.id === args.input.profileId);
+            if (!current) throw 'WORKSPACE_PROFILE_NOT_FOUND: synthetic-profile-private';
+            current.name = args.input.name;
+            return { profile: structuredClone(current) };
+          }
           if (command === "conversation_workspace_command_profile_delete") {
             state.profileDeleteArgs ??= []; state.profileDeleteArgs.push(structuredClone(args.input));
             state.scriptProfiles = (state.scriptProfiles ?? []).filter(profile => profile.id !== args.input.profileId);
@@ -843,6 +850,14 @@ test("固定脚本配置按消息选择，未知发送保留选择并可删除",
   const submits = await page.evaluate(() => window.fixture.submitArgs);
   assert.deepEqual(submits[0], submits[1]);
   assert.equal(submits[0].projectCommands, true); assert.equal(submits[0].commandGrantId, 'grant-1'); assert.equal(submits[0].scriptProfileId, 'profile-fixed-1');
+  const rename = chat.getByLabel('重命名固定配置', { exact: true });
+  assert.equal(await rename.inputValue(), '生成报告');
+  await rename.fill('日报生成');
+  await chat.getByRole('button', { name: '重命名配置', exact: true }).click();
+  await page.waitForFunction(() => window.fixture.profileRenameArgs?.length === 1);
+  assert.deepEqual(await page.evaluate(() => window.fixture.profileRenameArgs[0]), { conversationId: 1, profileId: 'profile-fixed-1', name: '日报生成' });
+  await page.waitForFunction(() => [...document.querySelectorAll('option')].some(item => item.textContent === '日报生成 · scripts/report.mjs'));
+  assert.equal(await select.inputValue(), 'profile-fixed-1');
   await chat.getByRole('button', { name: '删除配置', exact: true }).click();
   await page.waitForFunction(() => window.fixture.profileDeleteArgs?.length === 1);
   assert.deepEqual(await page.evaluate(() => window.fixture.profileDeleteArgs[0]), { conversationId: 1, profileId: 'profile-fixed-1' });

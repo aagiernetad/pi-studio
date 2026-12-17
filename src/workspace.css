@@ -487,6 +487,7 @@ pre,code,kbd { font-family:var(--mono-font); }
 .tool-rounds { display:inline-flex; align-items:center; gap:5px; font-size:11px; white-space:nowrap; }
 .tool-rounds select { width:48px; padding:4px; min-height:28px; font-size:11px; }
 .tool-rounds .script-profile-select { width:auto; max-width:240px; }
+.tool-rounds .script-profile-rename { width:150px; max-width:42vw; }
 [data-motion-paused="true"] .context-usage-dialog { animation-play-state:paused !important; }
 @media(max-width:900px) { .context-usage { margin-left:0; } }
 @media(forced-colors:active) { .context-vial { border-color:ButtonText; } .context-vial i { background:Highlight; } }

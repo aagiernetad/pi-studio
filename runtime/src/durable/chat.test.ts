@@ -665,7 +665,12 @@ test("fixed script profiles persist per directory and every selected run still n
   assert.ok(!duplicate.success && duplicate.error.code === "WORKSPACE_PROFILE_EXISTS");
   const stillPending = await f.request("conversation.chat.status", { conversationId: f.conversation.id }); assert.ok(stillPending.success);
   assert.equal(((stillPending.result as { scriptApproval: { id: string; status: string } }).scriptApproval).status, "pending");
-  assert.ok((await f.request("conversation.workspace.command.decide", { conversationId: f.conversation.id, commandId: duplicatePending.id, approved: true })).success);
+  const secondSave = await f.request("conversation.workspace.command.decide", { conversationId: f.conversation.id, commandId: duplicatePending.id,
+    approved: true, saveProfileName: "备用报告" }); assert.ok(secondSave.success);
+  const secondProfile = (secondSave.result as { profile: { id: string; name: string } }).profile;
+  const duplicateRename = await f.request("conversation.workspace.command.profile.rename", { conversationId: f.conversation.id, profileId: secondProfile.id,
+    name: "生成报告" }); assert.ok(!duplicateRename.success && duplicateRename.error.code === "WORKSPACE_PROFILE_EXISTS");
+  assert.ok((await f.request("conversation.workspace.command.profile.delete", { conversationId: f.conversation.id, profileId: secondProfile.id })).success);
   assert.equal((await f.settled(duplicateRun.result.submissionId)).status, "done");
   await f.reopen();
   const reopenedWorkspace = await f.request("workspace.open", { path: root }); assert.ok(reopenedWorkspace.success);
@@ -683,10 +688,16 @@ test("fixed script profiles persist per directory and every selected run still n
   assert.equal((await f.settled(restoredRun.result.submissionId)).status, "done");
   toolContent = ((f.calls.at(-1)?.messages as { role: string; content: string }[]).filter(message => message.role === "tool").at(-1)!).content;
   assert.match(toolContent, /profiled-script-output:v1/);
+  const renamed = await f.request("conversation.workspace.command.profile.rename", { conversationId: f.conversation.id, profileId: savedProfile.id,
+    name: "日报生成" }); assert.ok(renamed.success);
+  assert.deepEqual(renamed.result.profile, { id: savedProfile.id, name: "日报生成", entry: "report.mjs", args: ["v1"], format: "module", fileCount: 1 });
+  status = await f.request("conversation.chat.status", { conversationId: f.conversation.id }); assert.ok(status.success);
+  assert.deepEqual(((status.result as { scriptProfiles: { id: string; name: string }[] }).scriptProfiles).map(profile => ({ id: profile.id, name: profile.name })),
+    [{ id: savedProfile.id, name: "日报生成" }]);
   f.setTool("workspace_run_script_profile", { grantId: nextGrant });
   const deletedRun = await f.request("conversation.chat.submit", { ...f.input("删除配置后阻止执行"), projectCommands: true, commandGrantId: nextGrant,
     scriptProfileId: savedProfile.id }); assert.ok(deletedRun.success);
-  const deletedApproval = await f.pendingScript();
+  const deletedApproval = await f.pendingScript(); assert.equal(deletedApproval.profileName, "日报生成");
   assert.ok((await f.request("conversation.workspace.command.profile.delete", { conversationId: f.conversation.id, profileId: savedProfile.id })).success);
   assert.ok((await f.request("conversation.workspace.command.decide", { conversationId: f.conversation.id, commandId: deletedApproval.id, approved: true })).success);
   assert.equal((await f.settled(deletedRun.result.submissionId)).status, "done");
@@ -697,6 +708,8 @@ test("fixed script profiles persist per directory and every selected run still n
   assert.deepEqual((status.result as { scriptProfiles: unknown[] }).scriptProfiles, []);
   const removed = await f.request("conversation.chat.submit", { ...f.input("已删除配置不可运行"), projectCommands: true, commandGrantId: nextGrant,
     scriptProfileId: savedProfile.id }); assert.ok(!removed.success && removed.error.code === "WORKSPACE_PROFILE_NOT_FOUND");
+  const removedRename = await f.request("conversation.workspace.command.profile.rename", { conversationId: f.conversation.id, profileId: savedProfile.id,
+    name: "新名称" }); assert.ok(!removedRename.success && removedRename.error.code === "WORKSPACE_PROFILE_NOT_FOUND");
 });
 
 test("pending script approvals expire on revocation, abort and workspace close without executing snapshots", { timeout: 30_000 }, async context => {

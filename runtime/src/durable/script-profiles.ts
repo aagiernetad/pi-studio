@@ -53,6 +53,25 @@ export async function saveScriptProfile(harness: Harness, workspaceKey: string, 
     return profile;
   }, BACKGROUND_CONTEXT);
 }
+export async function renameScriptProfile(harness: Harness, workspaceKey: string, id: string, name: string, signal: AbortSignal): Promise<ScriptProfileSnapshot> {
+  const profileName = ProfileName.parse(name);
+  return harness.commit(async tx => {
+    signal.throwIfAborted();
+    const document = await tx.doc(Profiles);
+    const profile = parsed(document.items[id]);
+    if (!profile || profile.workspaceKey !== workspaceKey) {
+      throw new RuntimeApplicationError("WORKSPACE_PROFILE_NOT_FOUND", "Fixed script profile is unavailable for this directory.");
+    }
+    const existing = await readScriptProfiles(tx, workspaceKey);
+    if (existing.some(item => item.id !== id && item.name.toLocaleLowerCase() === profileName.toLocaleLowerCase())) {
+      throw new RuntimeApplicationError("WORKSPACE_PROFILE_EXISTS", "A fixed script profile with this name already exists.");
+    }
+    const renamed: ScriptProfileSnapshot = { ...profile, name: profileName };
+    document.items[id] = renamed;
+    return renamed;
+  }, BACKGROUND_CONTEXT);
+}
+
 export async function deleteScriptProfile(harness: Harness, workspaceKey: string, id: string, signal: AbortSignal): Promise<{ deleted: true }> {
   return harness.commit(async tx => {
     signal.throwIfAborted();
