@@ -237,7 +237,7 @@ export function createWorkspaceTools(workspace: ReturnType<typeof createWorkspac
       },
     }), defineTool({
       name: "workspace_manifest",
-      description: "Read the authorized directory's package.json and return a bounded dependency/build summary. Output contains only package name/version, packageManager, private/workspace flags, script NAMES (never script commands), and counts of dependencies, devDependencies, peerDependencies and optionalDependencies. It does not install dependencies, read node_modules, run scripts, execute builds or reveal dependency versions/commands. Use this before considering dependency-aware work; dependency builds remain unavailable.",
+      description: "Read the authorized directory's package.json and return a bounded dependency/build summary. Output contains only package name/version, packageManager, module type, Node engine requirement, private/workspace flags, script NAMES (never script commands), dependency counts and lockfile NAMES present in the root listing. It does not read lockfile contents/node_modules, install dependencies, run scripts, execute builds or reveal dependency versions/commands. Use this before considering dependency-aware work; dependency builds remain unavailable.",
       parameters: z.toJSONSchema(Manifest, { target: "draft-7", io: "input" }),
       callers: ["model"], replay: "safe", executionMode: "sequential",
       outputLimits: { maxBytes: 8192, maxLines: 80 },
@@ -245,7 +245,9 @@ export function createWorkspaceTools(workspace: ReturnType<typeof createWorkspac
         try {
           const input = Manifest.parse(args);
           const signal = context.abortSignal ?? new AbortController().signal;
+          const grant = workspace.authorized(api.conversationId, input.grantId, signal);
           const files = await captureWorkspaceFiles(workspace, api.conversationId, input.grantId, ["package.json"], signal, WORKSPACE_FILE_LIMIT);
+          const root = await workspace.list({ workspaceId: grant.workspaceId, path: "" }, signal);
           let value: unknown;
           try { value = JSON.parse(files[0]!.text); }
           catch { throw new RuntimeApplicationError("WORKSPACE_MANIFEST_INVALID", "package.json is not valid JSON."); }
@@ -256,9 +258,13 @@ export function createWorkspaceTools(workspace: ReturnType<typeof createWorkspac
             Object.keys(manifest[key] as Record<string, unknown>).filter(name => name.length <= 128).sort((a, b) => a.localeCompare(b, "en")).slice(0, limit) : [];
           const count = (key: string) => manifest[key] && typeof manifest[key] === "object" && !Array.isArray(manifest[key]) ? Object.keys(manifest[key] as Record<string, unknown>).length : 0;
           const scripts = names("scripts", 32);
+          const engines = manifest.engines && typeof manifest.engines === "object" && !Array.isArray(manifest.engines) ? manifest.engines as Record<string, unknown> : {};
           const output = {
             name: text("name"), version: text("version"), packageManager: text("packageManager"),
+            type: manifest.type === "module" || manifest.type === "commonjs" ? manifest.type : undefined,
+            nodeEngine: typeof engines.node === "string" && Buffer.byteLength(engines.node, "utf8") <= 128 ? engines.node : undefined,
             private: manifest.private === true, workspaces: Array.isArray(manifest.workspaces) || Boolean(manifest.workspaces && typeof manifest.workspaces === "object"),
+            lockfiles: root.items.flatMap(item => item.kind === "file" && ["package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb"].includes(item.name) ? [item.name] : []),
             scripts, scriptCount: count("scripts"),
             dependencyCounts: { dependencies: count("dependencies"), devDependencies: count("devDependencies"), peerDependencies: count("peerDependencies"), optionalDependencies: count("optionalDependencies") },
             manifest: { path: "package.json", sha256: files[0]!.sha256, bytes: Buffer.byteLength(files[0]!.text, "utf8") },

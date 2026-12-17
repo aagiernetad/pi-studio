@@ -2550,13 +2550,15 @@ test("workspace manifest returns bounded dependency summary without commands, ve
   const f = await fixture(context);
   const root = join(f.directory, "project"); await mkdir(root);
   const manifest = JSON.stringify({
-    name: "dependency-project", version: "1.2.3", private: true, packageManager: "pnpm@10.0.0",
+    name: "dependency-project", version: "1.2.3", private: true, packageManager: "pnpm@10.0.0", type: "module", engines: { node: ">=20.0.0" },
     scripts: { build: "node synthetic-script-command", test: "node --test" },
     dependencies: { "synthetic-secret-dependency": "https://private.invalid/secret-version" },
     devDependencies: { typescript: "5.9.2", tsx: "4.0.0" }, peerDependencies: { react: "19.0.0" }, optionalDependencies: {},
     workspaces: ["packages/*"], description: "synthetic-description-secret",
   });
   await writeFile(join(root, "package.json"), manifest);
+  await writeFile(join(root, "pnpm-lock.yaml"), "lockfileVersion: '9.0'\n");
+  await writeFile(join(root, "package-lock.json"), "{}\n");
   const chosen = await f.request("workspace.open", { path: root }); assert.ok(chosen.success);
   const authorized = await f.request("conversation.workspace.authorize", { conversationId: f.conversation.id, workspaceId: (chosen.result.workspace as { id: string }).id });
   assert.ok(authorized.success);
@@ -2568,10 +2570,11 @@ test("workspace manifest returns bounded dependency summary without commands, ve
     const messages = f.calls.at(-1)?.messages as { role: string; content: string }[];
     return [...messages].reverse().find(message => message.role === "tool")?.content ?? "";
   }
-  const summary = JSON.parse(await runManifest()) as { name: string; version: string; packageManager: string; private: boolean; workspaces: boolean;
-    scripts: string[]; scriptCount: number; dependencyCounts: Record<string, number>; manifest: { path: string; sha256: string; bytes: number } };
-  assert.deepEqual({ name: summary.name, version: summary.version, packageManager: summary.packageManager, private: summary.private, workspaces: summary.workspaces },
-    { name: "dependency-project", version: "1.2.3", packageManager: "pnpm@10.0.0", private: true, workspaces: true });
+  const summary = JSON.parse(await runManifest()) as { name: string; version: string; packageManager: string; type: string; nodeEngine: string; private: boolean; workspaces: boolean;
+    lockfiles: string[]; scripts: string[]; scriptCount: number; dependencyCounts: Record<string, number>; manifest: { path: string; sha256: string; bytes: number } };
+  assert.deepEqual({ name: summary.name, version: summary.version, packageManager: summary.packageManager, type: summary.type, nodeEngine: summary.nodeEngine, private: summary.private, workspaces: summary.workspaces },
+    { name: "dependency-project", version: "1.2.3", packageManager: "pnpm@10.0.0", type: "module", nodeEngine: ">=20.0.0", private: true, workspaces: true });
+  assert.deepEqual(summary.lockfiles, ["package-lock.json", "pnpm-lock.yaml"]);
   assert.deepEqual(summary.scripts, ["build", "test"]); assert.equal(summary.scriptCount, 2);
   assert.deepEqual(summary.dependencyCounts, { dependencies: 1, devDependencies: 2, peerDependencies: 1, optionalDependencies: 0 });
   assert.equal(summary.manifest.path, "package.json"); assert.equal(summary.manifest.sha256, createHash("sha256").update(manifest).digest("hex"));

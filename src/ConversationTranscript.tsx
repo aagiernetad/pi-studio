@@ -172,6 +172,8 @@ function modelText(value: unknown): string | null {
             const manifest = value.manifest as Record<string, unknown>;
             text.push(`项目清单：${typeof value.name === "string" ? value.name : "未命名"}${typeof value.version === "string" ? "@" + value.version : ""}` +
               (typeof value.packageManager === "string" ? `\n包管理器：${value.packageManager}` : "") +
+              (typeof value.type === "string" ? `\n模块格式：${value.type}` : "") + (typeof value.nodeEngine === "string" ? `\nNode 要求：${value.nodeEngine}` : "") +
+              (Array.isArray(value.lockfiles) && value.lockfiles.length ? `\n锁文件：${value.lockfiles.filter((item): item is string => typeof item === "string").join("、")}` : "") +
               `\n脚本：${scripts.length ? scripts.join("、") : "无"}（共 ${typeof value.scriptCount === "number" ? value.scriptCount : scripts.length} 个）` +
               `\n依赖：dependencies ${counts.dependencies ?? 0} · devDependencies ${counts.devDependencies ?? 0} · peerDependencies ${counts.peerDependencies ?? 0} · optionalDependencies ${counts.optionalDependencies ?? 0}` +
               (typeof manifest.sha256 === "string" ? `\npackage.json · ${manifest.sha256}` : "")); continue;

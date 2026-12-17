@@ -1617,7 +1617,7 @@ test("目录搜索展示路径行号和进度，提示不完整结果并保持�
       { id: 3, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'workspace_search', content: [{ type: 'text', text: JSON.stringify({ matches: [], truncated: false, skippedEntries: 0 }) }] }] },
       { id: 4, kind: 'pi.assistant', data: null, model: [{ role: 'assistant', content: [{ type: 'toolCall', name: 'workspace_search', arguments: { query: 'root-query' } }], stopReason: 'toolUse' }] },
       { id: 5, kind: 'pi.assistant', data: null, model: [{ role: 'assistant', content: [{ type: 'toolCall', name: 'workspace_manifest', arguments: { grantId: 'grant-1' } }], stopReason: 'toolUse' }] },
-      { id: 6, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'workspace_manifest', content: [{ type: 'text', text: JSON.stringify({ name: 'dependency-project', version: '1.2.3', packageManager: 'pnpm@10.0.0', scripts: ['build', 'test'], scriptCount: 2, dependencyCounts: { dependencies: 1, devDependencies: 2, peerDependencies: 1, optionalDependencies: 0 }, manifest: { path: 'package.json', sha256: 'a'.repeat(64), bytes: 512 } }) }] }] },
+      { id: 6, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'workspace_manifest', content: [{ type: 'text', text: JSON.stringify({ name: 'dependency-project', version: '1.2.3', packageManager: 'pnpm@10.0.0', type: 'module', nodeEngine: '>=20.0.0', lockfiles: ['package-lock.json', 'pnpm-lock.yaml'], scripts: ['build', 'test'], scriptCount: 2, dependencyCounts: { dependencies: 1, devDependencies: 2, peerDependencies: 1, optionalDependencies: 0 }, manifest: { path: 'package.json', sha256: 'a'.repeat(64), bytes: 512 } }) }] }] },
     ];
     Object.assign(window.fixture.statuses[1], { running: true, phase: 'searching' });
   });
@@ -1630,6 +1630,8 @@ test("目录搜索展示路径行号和进度，提示不完整结果并保持�
   assert.match(await transcript.innerText(), /部分文件或目录未能读取/);
   assert.match(await transcript.innerText(), /项目清单：dependency-project@1\.2\.3/);
   assert.match(await transcript.innerText(), /包管理器：pnpm@10\.0\.0/);
+  assert.match(await transcript.innerText(), /模块格式：module/); assert.match(await transcript.innerText(), /Node 要求：>=20\.0\.0/);
+  assert.match(await transcript.innerText(), /锁文件：package-lock\.json、pnpm-lock\.yaml/);
   assert.match(await transcript.innerText(), /脚本：build、test（共 2 个）/);
   assert.match(await transcript.innerText(), /依赖：dependencies 1 · devDependencies 2 · peerDependencies 1 · optionalDependencies 0/);
   assert.match(await transcript.innerText(), /package\.json · a{64}/);
