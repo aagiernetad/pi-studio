@@ -641,9 +641,9 @@ test("fixed script profiles persist per directory and every selected run still n
   let toolContent = ((f.calls.at(-1)?.messages as { role: string; content: string }[]).filter(message => message.role === "tool").at(-1)!).content;
   assert.match(toolContent, /profiled-script-output:v1/);
   let status = await f.request("conversation.chat.status", { conversationId: f.conversation.id }); assert.ok(status.success);
-  const profiles = (status.result as { scriptProfiles: { id: string; name: string; entry: string; args: string[]; format: string; fileCount: number }[] }).scriptProfiles;
-  assert.deepEqual(profiles.map(profile => ({ id: profile.id, name: profile.name, entry: profile.entry, args: profile.args, format: profile.format, fileCount: profile.fileCount })),
-    [{ id: savedProfile.id, name: "生成报告", entry: "report.mjs", args: ["v1"], format: "module", fileCount: 1 }]);
+  const profiles = (status.result as { scriptProfiles: { id: string; name: string; entry: string; args: string[]; format: string; files: string[]; fileCount: number }[] }).scriptProfiles;
+  assert.deepEqual(profiles.map(profile => ({ id: profile.id, name: profile.name, entry: profile.entry, args: profile.args, format: profile.format, files: profile.files, fileCount: profile.fileCount })),
+    [{ id: savedProfile.id, name: "生成报告", entry: "report.mjs", args: ["v1"], format: "module", files: ["report.mjs"], fileCount: 1 }]);
   f.setTool("workspace_run_script_profile", { grantId });
   const firstProfileRun = await f.request("conversation.chat.submit", { ...optIn(), scriptProfileId: savedProfile.id }); assert.ok(firstProfileRun.success);
   const firstProfileApproval = await f.pendingScript();
@@ -690,7 +690,7 @@ test("fixed script profiles persist per directory and every selected run still n
   assert.match(toolContent, /profiled-script-output:v1/);
   const renamed = await f.request("conversation.workspace.command.profile.rename", { conversationId: f.conversation.id, profileId: savedProfile.id,
     name: "日报生成" }); assert.ok(renamed.success);
-  assert.deepEqual(renamed.result.profile, { id: savedProfile.id, name: "日报生成", entry: "report.mjs", args: ["v1"], format: "module", fileCount: 1 });
+  assert.deepEqual(renamed.result.profile, { id: savedProfile.id, name: "日报生成", entry: "report.mjs", args: ["v1"], format: "module", files: ["report.mjs"], fileCount: 1 });
   status = await f.request("conversation.chat.status", { conversationId: f.conversation.id }); assert.ok(status.success);
   assert.deepEqual(((status.result as { scriptProfiles: { id: string; name: string }[] }).scriptProfiles).map(profile => ({ id: profile.id, name: profile.name })),
     [{ id: savedProfile.id, name: "日报生成" }]);

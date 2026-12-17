@@ -89,5 +89,5 @@ export async function deleteScriptProfile(harness: Harness, workspaceKey: string
 }
 export function publicScriptProfile(profile: ScriptProfileSnapshot) {
   return { id: profile.id, name: profile.name, entry: profile.entry, args: [...profile.args], format: profile.format,
-    fileCount: profile.files.length };
+    files: [...profile.files], fileCount: profile.files.length };
 }

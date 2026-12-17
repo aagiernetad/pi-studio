@@ -192,7 +192,7 @@ async function fixture(run, withChat = false) {
               const existing = (state.scriptProfiles ??= []).find(item => item.name.toLocaleLowerCase() === name.toLocaleLowerCase());
               if (existing && args.input.replaceProfile) { replacedProfileId = existing.id; state.scriptProfiles = state.scriptProfiles.filter(item => item.id !== existing.id); }
               profile = { id: 'profile-' + ((state.scriptProfiles ?? []).length + 1), name,
-                entry: approval.entry, args: approval.args, format: approval.format, fileCount: approval.files.length };
+                entry: approval.entry, args: approval.args, format: approval.format, files: approval.files.map(file => file.path), fileCount: approval.files.length };
               state.scriptProfiles.push(profile);
             }
             const result = { approval: structuredClone(approval), ...(profile ? { profile: structuredClone(profile), ...(replacedProfileId ? { replacedProfileId } : {}) } : {}) };
@@ -809,7 +809,7 @@ test("项目脚本与分析助手脚本逐次人工审批，展示入口源码�
   await approve.click();
   await page.waitForFunction(() => window.fixture.scriptDecisionArgs?.length === 1);
   assert.deepEqual(await page.evaluate(() => window.fixture.scriptDecisionArgs[0]), { conversationId: 1, commandId: 'script-command-1', approved: true, saveProfileName: '生成报告' });
-  assert.deepEqual(await page.evaluate(() => window.fixture.scriptProfiles), [{ id: 'profile-1', name: '生成报告', entry: 'scripts/report.mjs', args: ['a b', 'x"y'], format: 'module', fileCount: 2 }]);
+  assert.deepEqual(await page.evaluate(() => window.fixture.scriptProfiles), [{ id: 'profile-1', name: '生成报告', entry: 'scripts/report.mjs', args: ['a b', 'x"y'], format: 'module', files: ['scripts/report.mjs', 'data.json'], fileCount: 2 }]);
   await page.waitForFunction(() => ![...document.querySelectorAll('button')].find(button => button.textContent === '查看脚本'));
   await page.evaluate(() => {
     window.fixture.scriptApprovals[1] = { id: 'script-command-2', status: 'pending', origin: 'assistant', entry: 'report.mjs', args: [], format: 'commonjs',
@@ -833,7 +833,7 @@ test("项目脚本与分析助手脚本逐次人工审批，展示入口源码�
 test("同名固定脚本配置需明确另存为新版本", async () => fixture(async page => {
   const chat = page.getByLabel('模型对话', { exact: true });
   await page.evaluate(() => {
-    window.fixture.scriptProfiles = [{ id: 'profile-old', name: '生成报告', entry: 'scripts/report.mjs', args: [], format: 'module', fileCount: 1 }];
+    window.fixture.scriptProfiles = [{ id: 'profile-old', name: '生成报告', entry: 'scripts/report.mjs', args: [], format: 'module', files: ['scripts/report.mjs'], fileCount: 1 }];
     window.fixture.scriptApprovals = { 1: { id: 'script-command-replace', status: 'pending', origin: 'project', entry: 'scripts/report.mjs', args: [], format: 'module',
       files: [{ path: 'scripts/report.mjs', sha256: 'd'.repeat(64) }] } };
     window.fixture.scriptPreviews = { 'script-command-replace': { files: [{ path: 'scripts/report.mjs', sha256: 'd'.repeat(64), text: 'console.log("new-version")' }] } };
@@ -853,7 +853,7 @@ test("同名固定脚本配置需明确另存为新版本", async () => fixture(
   await page.waitForFunction(() => window.fixture.scriptDecisionArgs?.length === 1);
   assert.deepEqual(await page.evaluate(() => window.fixture.scriptDecisionArgs[0]), { conversationId: 1, commandId: 'script-command-replace', approved: true,
     saveProfileName: '生成报告', replaceProfile: true });
-  assert.deepEqual(await page.evaluate(() => window.fixture.scriptProfiles), [{ id: 'profile-1', name: '生成报告', entry: 'scripts/report.mjs', args: [], format: 'module', fileCount: 1 }]);
+  assert.deepEqual(await page.evaluate(() => window.fixture.scriptProfiles), [{ id: 'profile-1', name: '生成报告', entry: 'scripts/report.mjs', args: [], format: 'module', files: ['scripts/report.mjs'], fileCount: 1 }]);
   await page.waitForFunction(() => ![...document.querySelectorAll('button')].find(button => button.textContent === '查看脚本'));
 }, true));
 
@@ -862,7 +862,7 @@ test("固定脚本配置按消息选择，未知发送保留选择并可删除",
   await page.evaluate(() => {
     window.fixture.workspace = { id: 'workspace-one', name: '示例项目' };
     window.fixture.directoryGrants = { 1: { id: 'grant-1', workspaceId: 'workspace-one', name: '示例项目' } };
-    window.fixture.scriptProfiles = [{ id: 'profile-fixed-1', name: '生成报告', entry: 'scripts/report.mjs', args: ['a b'], format: 'module', fileCount: 2 }];
+    window.fixture.scriptProfiles = [{ id: 'profile-fixed-1', name: '生成报告', entry: 'scripts/report.mjs', args: ['a b'], format: 'module', files: ['scripts/report.mjs', 'data.json'], fileCount: 2 }];
     Object.assign(window.fixture.statuses[1] ??= {}, { projectCommandsAvailable: true });
     window.fixture.failSubmitOnce = true;
   });
@@ -871,6 +871,17 @@ test("固定脚本配置按消息选择，未知发送保留选择并可删除",
   await page.waitForFunction(() => ![...document.querySelectorAll('select')].find(item => item.getAttribute('aria-label') === '固定脚本配置')?.disabled);
   assert.deepEqual(await select.locator('option').allInnerTexts(), ['不使用固定配置', '生成报告 · scripts/report.mjs']);
   await select.selectOption('profile-fixed-1');
+  await chat.getByRole('button', { name: '查看配置', exact: true }).click();
+  const details = page.getByRole('dialog', { name: '固定脚本配置详情', exact: true });
+  await details.getByText('固定脚本配置 · 生成报告', { exact: true }).waitFor();
+  const detailText = await details.innerText();
+  assert.match(detailText, /scripts\/report\.mjs/); assert.match(detailText, /\["a b"\]/); assert.match(detailText, /data\.json/);
+  assert.match(detailText, /配置不保存源码快照或哈希/); assert.match(detailText, /查看配置不会执行脚本/);
+  await page.setViewportSize({ width: 390, height: 844 });
+  const detailsBox = await details.boundingBox(); assert.ok(detailsBox.x >= 0 && detailsBox.x + detailsBox.width <= 390 && detailsBox.y >= 0 && detailsBox.y + detailsBox.height <= 844);
+  await page.setViewportSize({ width: 1280, height: 850 });
+  await details.getByRole('button', { name: '关闭', exact: true }).click();
+  await details.waitFor({ state: 'detached' });
   await chat.getByLabel('消息内容').fill('运行固定脚本配置');
   await chat.getByRole('button', { name: '发送消息', exact: true }).click();
   await chat.getByRole('button', { name: '重试同一请求', exact: true }).waitFor();

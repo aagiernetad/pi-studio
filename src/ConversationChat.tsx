@@ -11,7 +11,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { thinkingLabels, type ThinkingLevel } from "./thinking";
 
 type Provider = { id: string; name: string };
-type ScriptProfileSummary = { id: string; name: string; entry: string; args: string[]; format: "module" | "commonjs"; fileCount: number };
+type ScriptProfileSummary = { id: string; name: string; entry: string; args: string[]; format: "module" | "commonjs"; files: string[]; fileCount: number };
 type Model = { id: string; name: string; api: string; contextWindow?: number; maxTokens?: number; thinkingLevels?: ThinkingLevel[] };
 type Status = {
   running: boolean; latestEntryId: number | null; partialText: string;
@@ -100,6 +100,7 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
   const [commandGrantId, setCommandGrantId] = useState<string | null>(draft?.input?.commandGrantId ?? null);
   const [scriptProfileId, setScriptProfileId] = useState<string | null>(draft?.input?.scriptProfileId ?? null);
   const [scriptProfileRename, setScriptProfileRename] = useState("");
+  const [scriptProfileDetails, setScriptProfileDetails] = useState(false);
   const [skillGrantId, setSkillGrantId] = useState<string | null>(draft?.input?.skillGrantId ?? null);
   const [toolRounds, setToolRounds] = useState(draft?.input?.toolRounds ?? 3);
   const [modelsLoading, setModelsLoading] = useState(true);
@@ -205,6 +206,7 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
 
   useEffect(() => {
     setScriptProfileRename(selectedScriptProfile?.name ?? "");
+    setScriptProfileDetails(false);
   }, [scriptProfileId, selectedScriptProfile?.id]);
 
   async function renameScriptProfile() {
@@ -450,6 +452,7 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
             {(status.scriptProfiles ?? []).map(profile => <option key={profile.id} value={profile.id}>{profile.name} · {profile.entry}</option>)}
           </select>
         </label>}
+        {commandGrantId && commandGrantId === status?.workspaceGrant?.id && selectedScriptProfile && <button type="button" disabled={disabled} onClick={() => setScriptProfileDetails(true)}>查看配置</button>}
         {commandGrantId && commandGrantId === status?.workspaceGrant?.id && scriptProfileId && <label className="tool-rounds" title="只修改固定配置名称；入口、文件清单、参数与格式保持不可变，重命名后旧消息中的配置选择不再可用于执行。">
           重命名
           <input className="script-profile-rename" aria-label="重命名固定配置" maxLength={40} value={scriptProfileRename} disabled={disabled} onChange={event => setScriptProfileRename(event.target.value)} />
@@ -483,6 +486,22 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
         {status && <ConversationContextUsage conversationId={conversationId} latestEntryId={status.latestEntryId} contextReset={status.contextReset}
           catalogRevision={catalogRevision} disabled={disabled} onReset={() => { setError(""); setConfirmReset(true); }} onCompact={() => { setError(""); setConfirmCompact(true); }} />}
       </div>
+      {scriptProfileDetails && selectedScriptProfile && <div className="modal-backdrop" role="presentation">
+        <section className="script-profile-details" role="dialog" aria-modal="true" aria-label="固定脚本配置详情">
+          <header><strong>固定脚本配置 · {selectedScriptProfile.name}</strong><button type="button" aria-label="关闭配置详情" onClick={() => setScriptProfileDetails(false)}>×</button></header>
+          <dl>
+            <div><dt>入口</dt><dd>{selectedScriptProfile.entry}</dd></div>
+            <div><dt>格式</dt><dd>{selectedScriptProfile.format === "module" ? "ES module" : "CommonJS"}</dd></div>
+            <div><dt>文件数</dt><dd>{selectedScriptProfile.fileCount}</dd></div>
+          </dl>
+          <p>参数：</p>
+          <pre className="transcript-content" aria-label="固定配置参数">{selectedScriptProfile.args.length ? JSON.stringify(selectedScriptProfile.args) : "无参数"}</pre>
+          <p>文件清单（运行时重新捕获当前内容）：</p>
+          <pre className="transcript-content" aria-label="固定配置文件清单">{selectedScriptProfile.files.join("\n")}</pre>
+          <p className="muted">配置不保存源码快照或哈希；每次运行仍会重新读取这些文件、展示捕获源码与哈希，并要求单独人工批准。查看配置不会执行脚本。</p>
+          <div className="provider-actions"><button type="button" className="primary" onClick={() => setScriptProfileDetails(false)}>关闭</button></div>
+        </section>
+      </div>}
       {confirmReset && <div className="result" role="group" aria-label="确认开始新上下文">
         <p>后续模型请求将不再携带此前对话。旧消息、会话、模型选择和累计用量会保留，未发送的草稿也会保留。重置本身不调用模型。</p>
         <div className="provider-actions">

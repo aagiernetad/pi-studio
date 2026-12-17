@@ -7,7 +7,7 @@ export type ScriptApproval = {
 };
 type Preview = Omit<ScriptApproval, "files"> & { files: { path: string; sha256: string; text: string }[] };
 
-type SavedProfile = { profile: { id: string; name: string; entry: string; args: string[]; format: "module" | "commonjs"; fileCount: number }; replacedProfileId?: string };
+type SavedProfile = { profile: { id: string; name: string; entry: string; args: string[]; format: "module" | "commonjs"; files: string[]; fileCount: number }; replacedProfileId?: string };
 
 export default function ConversationScriptApproval({ conversationId, approval, profileNames, locked, onBusy, onChange }: {
   conversationId: number; approval: ScriptApproval; profileNames: string[]; locked: boolean; onBusy: (busy: boolean) => void;

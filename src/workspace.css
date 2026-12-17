@@ -488,6 +488,16 @@ pre,code,kbd { font-family:var(--mono-font); }
 .tool-rounds select { width:48px; padding:4px; min-height:28px; font-size:11px; }
 .tool-rounds .script-profile-select { width:auto; max-width:240px; }
 .tool-rounds .script-profile-rename { width:150px; max-width:42vw; }
+.modal-backdrop { position:fixed; inset:0; z-index:60; display:grid; place-items:center; padding:12px; background:#0004; }
+.script-profile-details { width:min(560px,100%); max-height:calc(100dvh - 24px); overflow:auto; padding:16px; color:var(--text); background:var(--sheen),var(--popover); border:1px solid var(--border-strong); border-radius:var(--r); box-shadow:var(--shadow); }
+.script-profile-details header { display:flex; align-items:center; justify-content:space-between; gap:10px; margin-bottom:12px; }
+.script-profile-details header strong { font-size:13px; font-weight:500; overflow-wrap:anywhere; }
+.script-profile-details header button { border:0; background:transparent; color:var(--muted); padding:2px 6px; font-size:20px; }
+.script-profile-details dl { margin:12px 0; font-size:12px; }
+.script-profile-details dl > div { display:flex; justify-content:space-between; gap:16px; padding:6px 0; border-bottom:1px solid var(--border); }
+.script-profile-details dt { color:var(--muted); }
+.script-profile-details dd { margin:0; overflow-wrap:anywhere; text-align:right; }
+.script-profile-details p { font-size:12px; }
 [data-motion-paused="true"] .context-usage-dialog { animation-play-state:paused !important; }
 @media(max-width:900px) { .context-usage { margin-left:0; } }
 @media(forced-colors:active) { .context-vial { border-color:ButtonText; } .context-vial i { background:Highlight; } }
