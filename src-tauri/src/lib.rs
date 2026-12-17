@@ -486,6 +486,19 @@ async fn conversation_workspace_command_profile_rename(
 }
 
 #[tauri::command]
+async fn conversation_workspace_command_profile_duplicate(
+    state: State<'_, RuntimeState>,
+    input: Value,
+) -> Result<Value, String> {
+    call_runtime(
+        state.client.clone(),
+        "conversation.workspace.command.profile.duplicate",
+        input,
+    )
+    .await
+}
+
+#[tauri::command]
 async fn conversation_workspace_command_profile_delete(
     state: State<'_, RuntimeState>,
     input: Value,
@@ -658,6 +671,7 @@ pub fn run() {
             conversation_workspace_command,
             conversation_workspace_command_decide,
             conversation_workspace_command_profile_delete,
+            conversation_workspace_command_profile_duplicate,
             conversation_workspace_command_profile_rename,
             conversation_chat_resume,
             conversation_context_compact,

@@ -694,6 +694,18 @@ test("fixed script profiles persist per directory and every selected run still n
   status = await f.request("conversation.chat.status", { conversationId: f.conversation.id }); assert.ok(status.success);
   assert.deepEqual(((status.result as { scriptProfiles: { id: string; name: string }[] }).scriptProfiles).map(profile => ({ id: profile.id, name: profile.name })),
     [{ id: savedProfile.id, name: "日报生成" }]);
+  const copied = await f.request("conversation.workspace.command.profile.duplicate", { conversationId: f.conversation.id, profileId: savedProfile.id,
+    name: "报告副本" }); assert.ok(copied.success);
+  const copiedProfile = (copied.result as { profile: { id: string; name: string; entry: string; args: string[]; format: string; files: string[]; fileCount: number } }).profile;
+  assert.notEqual(copiedProfile.id, savedProfile.id);
+  assert.deepEqual({ name: copiedProfile.name, entry: copiedProfile.entry, args: copiedProfile.args, format: copiedProfile.format, files: copiedProfile.files, fileCount: copiedProfile.fileCount },
+    { name: "报告副本", entry: "report.mjs", args: ["v1"], format: "module", files: ["report.mjs"], fileCount: 1 });
+  const copiedDuplicate = await f.request("conversation.workspace.command.profile.duplicate", { conversationId: f.conversation.id, profileId: savedProfile.id,
+    name: "报告副本" }); assert.ok(!copiedDuplicate.success && copiedDuplicate.error.code === "WORKSPACE_PROFILE_EXISTS");
+  status = await f.request("conversation.chat.status", { conversationId: f.conversation.id }); assert.ok(status.success);
+  assert.deepEqual(new Map(((status.result as { scriptProfiles: { id: string; name: string }[] }).scriptProfiles).map(profile => [profile.id, profile.name])),
+    new Map([[savedProfile.id, "日报生成"], [copiedProfile.id, "报告副本"]]));
+  assert.ok((await f.request("conversation.workspace.command.profile.delete", { conversationId: f.conversation.id, profileId: copiedProfile.id })).success);
   f.setTool("workspace_run_script_profile", { grantId: nextGrant });
   const deletedRun = await f.request("conversation.chat.submit", { ...f.input("删除配置后阻止执行"), projectCommands: true, commandGrantId: nextGrant,
     scriptProfileId: savedProfile.id }); assert.ok(deletedRun.success);

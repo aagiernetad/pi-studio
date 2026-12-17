@@ -230,6 +230,27 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
     }
   }
 
+  async function duplicateScriptProfile() {
+    const name = scriptProfileRename.trim();
+    if (working.current || !scriptProfileId || !status?.workspaceGrant || !name || name.toLocaleLowerCase() === selectedScriptProfile?.name.toLocaleLowerCase()) return;
+    const profileId = scriptProfileId;
+    working.current = true;
+    setAction("workspace");
+    setError("");
+    try {
+      const result = await invoke<{ profile: ScriptProfileSummary }>("conversation_workspace_command_profile_duplicate", { input: { conversationId, profileId, name } });
+      if (mounted.current) {
+        setStatus(previous => previous ? { ...previous, scriptProfiles: [...(previous.scriptProfiles ?? []), result.profile] } : previous);
+        setScriptProfileId(result.profile.id);
+      }
+    } catch (cause: unknown) {
+      if (mounted.current) setError(message(cause));
+    } finally {
+      working.current = false;
+      if (mounted.current) setAction(null);
+    }
+  }
+
   async function deleteScriptProfile() {
     if (working.current || !scriptProfileId || !status?.workspaceGrant) return;
     const profileId = scriptProfileId;
@@ -458,6 +479,7 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
           <input className="script-profile-rename" aria-label="重命名固定配置" maxLength={40} value={scriptProfileRename} disabled={disabled} onChange={event => setScriptProfileRename(event.target.value)} />
         </label>}
         {commandGrantId && commandGrantId === status?.workspaceGrant?.id && scriptProfileId && <button type="button" disabled={disabled || !scriptProfileRename.trim() || scriptProfileRename.trim() === selectedScriptProfile?.name} onClick={() => void renameScriptProfile()}>重命名配置</button>}
+        {commandGrantId && commandGrantId === status?.workspaceGrant?.id && scriptProfileId && <button type="button" title="以输入名称为当前固定配置创建副本；副本使用新 id，入口、文件、参数与格式相同。" disabled={disabled || !scriptProfileRename.trim() || scriptProfileRename.trim().toLocaleLowerCase() === selectedScriptProfile?.name.toLocaleLowerCase()} onClick={() => void duplicateScriptProfile()}>复制配置</button>}
         {commandGrantId && commandGrantId === status?.workspaceGrant?.id && scriptProfileId && <button type="button" disabled={disabled} onClick={() => void deleteScriptProfile()}>删除配置</button>}
         <label className="appearance-checkbox" title="允许发现并按需读取已授权目录下 .agents/skills/<名称>/SKILL.md；内容会发送给模型，不授予工具权限或执行脚本。启用分析助手后可显式委派所选技能文档快照给独立助手。">
           <input type="checkbox" checked={Boolean(skillGrantId && skillGrantId === status?.workspaceGrant?.id)} disabled={disabled || !status?.workspaceGrant}

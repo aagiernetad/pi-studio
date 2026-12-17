@@ -13,7 +13,7 @@ import { admitCompaction, clearCompactionNotice, priorCompaction, requireIdle } 
 import { PlanDoc, clearPlan, planExtension } from "./plan.js";
 import { captureWorkspaceFiles, workspaceFileSelection } from "../handlers/workspace.js";
 import { readChatState, resumableReasons } from "./chat-state.js";
-import { deleteScriptProfile, publicScriptProfile, readScriptProfile, readScriptProfiles, renameScriptProfile, saveScriptProfile } from "./script-profiles.js";
+import { deleteScriptProfile, duplicateScriptProfile, publicScriptProfile, readScriptProfile, readScriptProfiles, renameScriptProfile, saveScriptProfile } from "./script-profiles.js";
 
 const ConversationParams = z.object({ conversationId: z.number().int().positive() }).strict();
 const SubmitParams = ConversationParams.extend({
@@ -52,6 +52,7 @@ const DecideParams = ChangeParams.extend({
 const CommandParams = ConversationParams.extend({ commandId: z.uuid() });
 const ProfileParams = ConversationParams.extend({ profileId: z.uuid() });
 const RenameProfileParams = ProfileParams.extend({ name: z.string().trim().min(1).max(40).regex(/^[^\x00-\x1f\x7f]+$/) }).strict();
+const DuplicateProfileParams = RenameProfileParams;
 const DecideCommandParams = CommandParams.extend({
   approved: z.boolean(),
   saveProfileName: z.string().trim().min(1).max(40).regex(/^[^\x00-\x1f\x7f]+$/).optional(),
@@ -181,6 +182,15 @@ export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: Dur
     const workspaceKey = host.workspace.profileKey();
     if (!workspaceKey) throw new RuntimeApplicationError("WORKSPACE_CHANGED", "Workspace selection changed.");
     const profile = await renameScriptProfile(host.harness, workspaceKey, input.profileId, input.name, context.signal);
+    context.emit("conversation.workspace.changed", { conversationId: conversation.id });
+    return { profile: publicScriptProfile(profile) };
+  });
+  registry.register("conversation.workspace.command.profile.duplicate", async (request, context) => {
+    const input = params(DuplicateProfileParams, request.params);
+    const conversation = await visible(input.conversationId);
+    const workspaceKey = host.workspace.profileKey();
+    if (!workspaceKey) throw new RuntimeApplicationError("WORKSPACE_CHANGED", "Workspace selection changed.");
+    const profile = await duplicateScriptProfile(host.harness, workspaceKey, input.profileId, input.name, context.signal);
     context.emit("conversation.workspace.changed", { conversationId: conversation.id });
     return { profile: publicScriptProfile(profile) };
   });

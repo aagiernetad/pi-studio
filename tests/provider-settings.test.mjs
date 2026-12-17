@@ -208,6 +208,14 @@ async function fixture(run, withChat = false) {
             current.name = args.input.name;
             return { profile: structuredClone(current) };
           }
+          if (command === "conversation_workspace_command_profile_duplicate") {
+            state.profileDuplicateArgs ??= []; state.profileDuplicateArgs.push(structuredClone(args.input));
+            const current = (state.scriptProfiles ?? []).find(profile => profile.id === args.input.profileId);
+            if (!current) throw 'WORKSPACE_PROFILE_NOT_FOUND: synthetic-profile-private';
+            const profile = { ...structuredClone(current), id: 'profile-copy-' + state.profileDuplicateArgs.length, name: args.input.name };
+            state.scriptProfiles.push(profile);
+            return { profile: structuredClone(profile) };
+          }
           if (command === "conversation_workspace_command_profile_delete") {
             state.profileDeleteArgs ??= []; state.profileDeleteArgs.push(structuredClone(args.input));
             state.scriptProfiles = (state.scriptProfiles ?? []).filter(profile => profile.id !== args.input.profileId);
@@ -899,9 +907,24 @@ test("固定脚本配置按消息选择，未知发送保留选择并可删除",
   assert.deepEqual(await page.evaluate(() => window.fixture.profileRenameArgs[0]), { conversationId: 1, profileId: 'profile-fixed-1', name: '日报生成' });
   await page.waitForFunction(() => [...document.querySelectorAll('option')].some(item => item.textContent === '日报生成 · scripts/report.mjs'));
   assert.equal(await select.inputValue(), 'profile-fixed-1');
+  await rename.fill('报告副本');
+  await chat.getByRole('button', { name: '复制配置', exact: true }).click();
+  await page.waitForFunction(() => window.fixture.profileDuplicateArgs?.length === 1);
+  assert.deepEqual(await page.evaluate(() => window.fixture.profileDuplicateArgs[0]), { conversationId: 1, profileId: 'profile-fixed-1', name: '报告副本' });
+  await page.waitForFunction(() => [...document.querySelectorAll('option')].some(item => item.textContent === '报告副本 · scripts/report.mjs'));
+  assert.equal(await select.inputValue(), 'profile-copy-1');
+  assert.deepEqual(await page.evaluate(() => window.fixture.scriptProfiles.map(profile => ({ id: profile.id, name: profile.name, files: profile.files }))),
+    [{ id: 'profile-fixed-1', name: '日报生成', files: ['scripts/report.mjs', 'data.json'] }, { id: 'profile-copy-1', name: '报告副本', files: ['scripts/report.mjs', 'data.json'] }]);
+  await select.selectOption('profile-fixed-1');
   await chat.getByRole('button', { name: '删除配置', exact: true }).click();
   await page.waitForFunction(() => window.fixture.profileDeleteArgs?.length === 1);
   assert.deepEqual(await page.evaluate(() => window.fixture.profileDeleteArgs[0]), { conversationId: 1, profileId: 'profile-fixed-1' });
+  await page.waitForFunction(() => [...document.querySelectorAll('select')].find(item => item.getAttribute('aria-label') === '固定脚本配置')?.value === '');
+  assert.deepEqual(await select.locator('option').allInnerTexts(), ['不使用固定配置', '报告副本 · scripts/report.mjs']);
+  await select.selectOption('profile-copy-1');
+  await chat.getByRole('button', { name: '删除配置', exact: true }).click();
+  await page.waitForFunction(() => window.fixture.profileDeleteArgs?.length === 2);
+  assert.deepEqual(await page.evaluate(() => window.fixture.profileDeleteArgs[1]), { conversationId: 1, profileId: 'profile-copy-1' });
   await page.waitForFunction(() => [...document.querySelectorAll('select')].find(item => item.getAttribute('aria-label') === '固定脚本配置')?.value === '');
   assert.match(await select.locator('option').first().innerText(), /无已保存配置/);
 }, true));
