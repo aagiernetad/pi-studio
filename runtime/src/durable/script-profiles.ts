@@ -36,21 +36,24 @@ export async function readScriptProfile(tx: Tx, workspaceKey: string, id: string
   return profile?.workspaceKey === workspaceKey ? profile : undefined;
 }
 export async function saveScriptProfile(harness: Harness, workspaceKey: string, name: string,
-  selection: { files: string[]; entry: string; args?: string[]; format?: "module" | "commonjs" }, signal: AbortSignal): Promise<ScriptProfileSnapshot> {
+  selection: { files: string[]; entry: string; args?: string[]; format?: "module" | "commonjs" }, signal: AbortSignal,
+  replace = false): Promise<{ profile: ScriptProfileSnapshot; replacedProfileId?: string }> {
   const profileName = ProfileName.parse(name);
   const run = runSelection.parse(selection);
   return harness.commit(async tx => {
     signal.throwIfAborted();
     const document = await tx.doc(Profiles);
     const existing = await readScriptProfiles(tx, workspaceKey);
-    if (existing.some(profile => profile.name.toLocaleLowerCase() === profileName.toLocaleLowerCase())) {
+    const replaced = existing.find(profile => profile.name.toLocaleLowerCase() === profileName.toLocaleLowerCase());
+    if (replaced && !replace) {
       throw new RuntimeApplicationError("WORKSPACE_PROFILE_EXISTS", "A fixed script profile with this name already exists.");
     }
-    if (existing.length >= 8) throw new RuntimeApplicationError("WORKSPACE_PROFILE_LIMIT", "This directory already has eight fixed script profiles.");
+    if (!replaced && existing.length >= 8) throw new RuntimeApplicationError("WORKSPACE_PROFILE_LIMIT", "This directory already has eight fixed script profiles.");
+    if (replaced) delete document.items[replaced.id];
     const profile: ScriptProfileSnapshot = { id: randomUUID(), name: profileName, workspaceKey,
       files: run.files, entry: run.entry, args: run.args, format: run.format };
     document.items[profile.id] = profile;
-    return profile;
+    return { profile, ...(replaced ? { replacedProfileId: replaced.id } : {}) };
   }, BACKGROUND_CONTEXT);
 }
 export async function renameScriptProfile(harness: Harness, workspaceKey: string, id: string, name: string, signal: AbortSignal): Promise<ScriptProfileSnapshot> {

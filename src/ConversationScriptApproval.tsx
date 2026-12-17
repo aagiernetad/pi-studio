@@ -7,8 +7,11 @@ export type ScriptApproval = {
 };
 type Preview = Omit<ScriptApproval, "files"> & { files: { path: string; sha256: string; text: string }[] };
 
-export default function ConversationScriptApproval({ conversationId, approval, locked, onBusy, onChange }: {
-  conversationId: number; approval: ScriptApproval; locked: boolean; onBusy: (busy: boolean) => void; onChange: (approval: ScriptApproval) => void;
+type SavedProfile = { profile: { id: string; name: string; entry: string; args: string[]; format: "module" | "commonjs"; fileCount: number }; replacedProfileId?: string };
+
+export default function ConversationScriptApproval({ conversationId, approval, profileNames, locked, onBusy, onChange }: {
+  conversationId: number; approval: ScriptApproval; profileNames: string[]; locked: boolean; onBusy: (busy: boolean) => void;
+  onChange: (approval: ScriptApproval, saved?: SavedProfile) => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -21,6 +24,9 @@ export default function ConversationScriptApproval({ conversationId, approval, l
   const [error, setError] = useState("");
   const [saveProfile, setSaveProfile] = useState(false);
   const [saveName, setSaveName] = useState("");
+  const [replaceProfile, setReplaceProfile] = useState(false);
+  const duplicateName = saveProfile && Boolean(saveName.trim()) && profileNames.some(name => name.toLocaleLowerCase() === saveName.trim().toLocaleLowerCase());
+  useEffect(() => { setSaveProfile(false); setSaveName(""); setReplaceProfile(false); }, [approval.id]);
   useEffect(() => { mounted.current = true; return () => {
     mounted.current = false; dialog.current?.close();
     if (working.current) onBusy(false);
@@ -38,9 +44,9 @@ export default function ConversationScriptApproval({ conversationId, approval, l
     if (working.current || locked || acting || loading || approval.status !== "pending" || (approved && !preview)) return;
     working.current = true; setActing(true); setError(""); onBusy(true);
     try {
-      const result = await invoke<{ approval: ScriptApproval }>("conversation_workspace_command_decide", { input: { conversationId, commandId: approval.id, approved,
-        ...(approved && saveProfile && saveName.trim() ? { saveProfileName: saveName.trim() } : {}) } });
-      if (mounted.current && result.approval.id === approval.id) onChange(result.approval);
+      const result = await invoke<{ approval: ScriptApproval } & Partial<SavedProfile>>("conversation_workspace_command_decide", { input: { conversationId, commandId: approval.id, approved,
+        ...(approved && saveProfile && saveName.trim() ? { saveProfileName: saveName.trim(), ...(duplicateName && replaceProfile ? { replaceProfile: true } : {}) } : {}) } });
+      if (mounted.current && result.approval.id === approval.id) onChange(result.approval, result.profile ? { profile: result.profile, ...(result.replacedProfileId ? { replacedProfileId: result.replacedProfileId } : {}) } : undefined);
     } catch {
       try {
         const result = await invoke<{ scriptApproval: ScriptApproval | null }>("conversation_chat_status", { conversationId });
@@ -73,15 +79,16 @@ export default function ConversationScriptApproval({ conversationId, approval, l
         </details>)}
       </div>}
       {preview && <div className="script-profile-save">
-        <label className="appearance-checkbox"><input type="checkbox" checked={saveProfile} disabled={locked || acting} onChange={event => setSaveProfile(event.target.checked)} />保存为固定脚本配置</label>
+        <label className="appearance-checkbox"><input type="checkbox" checked={saveProfile} disabled={locked || acting} onChange={event => { setSaveProfile(event.target.checked); if (!event.target.checked) setReplaceProfile(false); }} />保存为固定脚本配置</label>
         {saveProfile && <label className="tool-rounds">配置名称
           <input aria-label="固定脚本配置名称" value={saveName} maxLength={40} disabled={locked || acting} placeholder="例如：生成报告" onChange={event => setSaveName(event.target.value)} />
         </label>}
+        {duplicateName && <label className="appearance-checkbox"><input type="checkbox" checked={replaceProfile} disabled={locked || acting} onChange={event => setReplaceProfile(event.target.checked)} />同名配置另存为新版本（旧配置失效）</label>}
       </div>}
-      <p className="context-basis muted">仅批准这一次固定快照执行：批准后会在隔离环境运行一次，不读取其他文件或依赖。拒绝、目录授权撤销或主助手脚本源文件变化都会阻止执行；每次新的脚本调用都需要重新批准。保存固定配置只保存入口、文件清单、参数与格式，不保存源码快照，也不免除后续每次人工批准；每个目录最多 8 个配置。</p>
+      <p className="context-basis muted">仅批准这一次固定快照执行：批准后会在隔离环境运行一次，不读取其他文件或依赖。拒绝、目录授权撤销或主助手脚本源文件变化都会阻止执行；每次新的脚本调用都需要重新批准。保存固定配置只保存入口、文件清单、参数与格式，不保存源码快照，也不免除后续每次人工批准；每个目录最多 8 个配置。同名另存会生成新配置 id 并使旧配置与旧消息中的配置选择失效，不能覆盖待审批的旧配置执行。</p>
       <footer><span role="status">{approval.status === "pending" ? "待批准" : approval.status === "approved" ? "已批准" : approval.status === "rejected" ? "已拒绝" : "已失效"}</span><div className="provider-actions">
         <button type="button" disabled={locked || acting || loading} onClick={() => void decide(false)}>拒绝</button>
-        <button type="button" className="primary" disabled={locked || acting || loading || !preview || (saveProfile && !saveName.trim())} onClick={() => void decide(true)}>批准并运行</button>
+        <button type="button" className="primary" disabled={locked || acting || loading || !preview || (saveProfile && !saveName.trim()) || (duplicateName && !replaceProfile)} onClick={() => void decide(true)}>批准并运行</button>
         {!preview && !loading && <button type="button" onClick={() => void load()}>刷新脚本</button>}
       </div></footer>
       {error && <p className="error" role="alert">{error}</p>}

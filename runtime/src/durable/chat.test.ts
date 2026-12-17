@@ -712,6 +712,58 @@ test("fixed script profiles persist per directory and every selected run still n
     name: "新名称" }); assert.ok(!removedRename.success && removedRename.error.code === "WORKSPACE_PROFILE_NOT_FOUND");
 });
 
+test("replacing a fixed script profile creates a new id and invalidates the old selection", { timeout: 30_000 }, async context => {
+  const f = await fixture(context);
+  if (!canCheckSource()) return;
+  const root = join(f.directory, "profile-replacement"); await mkdir(root);
+  await writeFile(join(root, "report.mjs"), "console.log('replacement-profile-output');");
+  const opened = await f.request("workspace.open", { path: root }); assert.ok(opened.success);
+  const allowed = await f.request("conversation.workspace.authorize", { conversationId: f.conversation.id,
+    workspaceId: (opened.result.workspace as { id: string }).id }); assert.ok(allowed.success);
+  const grantId = (allowed.result.grant as { id: string }).id;
+  const selection = { grantId, files: ["report.mjs"], entry: "report.mjs", args: [], format: "module" };
+  const submit = (content: string, profileId?: string) => ({ ...f.input(content), projectCommands: true, commandGrantId: grantId,
+    ...(profileId ? { scriptProfileId: profileId } : {}) });
+  f.setTool("workspace_run_script", selection);
+  const firstRun = await f.request("conversation.chat.submit", submit("保存初始配置")); assert.ok(firstRun.success);
+  const firstApproval = await f.pendingScript();
+  const firstSave = await f.request("conversation.workspace.command.decide", { conversationId: f.conversation.id, commandId: firstApproval.id,
+    approved: true, saveProfileName: "报告" }); assert.ok(firstSave.success);
+  const oldProfile = (firstSave.result as { profile: { id: string } }).profile;
+  assert.equal((await f.settled(firstRun.result.submissionId)).status, "done");
+  f.setTool("workspace_run_script", selection);
+  const replacementRun = await f.request("conversation.chat.submit", submit("保存同名新版本")); assert.ok(replacementRun.success);
+  const replacementApproval = await f.pendingScript();
+  const duplicate = await f.request("conversation.workspace.command.decide", { conversationId: f.conversation.id, commandId: replacementApproval.id,
+    approved: true, saveProfileName: "报告" }); assert.ok(!duplicate.success && duplicate.error.code === "WORKSPACE_PROFILE_EXISTS");
+  let status = await f.request("conversation.chat.status", { conversationId: f.conversation.id }); assert.ok(status.success);
+  assert.equal((status.result as { scriptApproval: { status: string } }).scriptApproval.status, "pending");
+  const replaced = await f.request("conversation.workspace.command.decide", { conversationId: f.conversation.id, commandId: replacementApproval.id,
+    approved: true, saveProfileName: "报告", replaceProfile: true }); assert.ok(replaced.success);
+  const replacement = (replaced.result as { profile: { id: string; name: string }; replacedProfileId: string });
+  assert.equal(replacement.replacedProfileId, oldProfile.id); assert.notEqual(replacement.profile.id, oldProfile.id); assert.equal(replacement.profile.name, "报告");
+  assert.equal((await f.settled(replacementRun.result.submissionId)).status, "done");
+  status = await f.request("conversation.chat.status", { conversationId: f.conversation.id }); assert.ok(status.success);
+  assert.deepEqual(((status.result as { scriptProfiles: { id: string; name: string }[] }).scriptProfiles).map(profile => ({ id: profile.id, name: profile.name })),
+    [{ id: replacement.profile.id, name: "报告" }]);
+  const stale = await f.request("conversation.chat.submit", submit("旧配置已失效", oldProfile.id));
+  assert.ok(!stale.success && stale.error.code === "WORKSPACE_PROFILE_NOT_FOUND");
+  f.setTool("workspace_run_script_profile", { grantId });
+  const selectedRun = await f.request("conversation.chat.submit", submit("运行新版本", replacement.profile.id)); assert.ok(selectedRun.success);
+  const selectedApproval = await f.pendingScript(); assert.equal(selectedApproval.profileName, "报告");
+  assert.ok((await f.request("conversation.workspace.command.decide", { conversationId: f.conversation.id, commandId: selectedApproval.id, approved: true })).success);
+  assert.equal((await f.settled(selectedRun.result.submissionId)).status, "done");
+  const toolContent = ((f.calls.at(-1)?.messages as { role: string; content: string }[]).filter(message => message.role === "tool").at(-1)!).content;
+  assert.match(toolContent, /replacement-profile-output/); assert.match(toolContent, new RegExp(replacement.profile.id));
+  await f.reopen();
+  const reopenedWorkspace = await f.request("workspace.open", { path: root }); assert.ok(reopenedWorkspace.success);
+  const reauthorized = await f.request("conversation.workspace.authorize", { conversationId: f.conversation.id,
+    workspaceId: (reopenedWorkspace.result.workspace as { id: string }).id }); assert.ok(reauthorized.success);
+  status = await f.request("conversation.chat.status", { conversationId: f.conversation.id }); assert.ok(status.success);
+  assert.deepEqual(((status.result as { scriptProfiles: { id: string; name: string }[] }).scriptProfiles).map(profile => ({ id: profile.id, name: profile.name })),
+    [{ id: replacement.profile.id, name: "报告" }]);
+});
+
 test("pending script approvals expire on revocation, abort and workspace close without executing snapshots", { timeout: 30_000 }, async context => {
   const f = await fixture(context);
   const root = join(f.directory, "pending-script-approvals"); await mkdir(root);

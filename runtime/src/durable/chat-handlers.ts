@@ -55,7 +55,8 @@ const RenameProfileParams = ProfileParams.extend({ name: z.string().trim().min(1
 const DecideCommandParams = CommandParams.extend({
   approved: z.boolean(),
   saveProfileName: z.string().trim().min(1).max(40).regex(/^[^\x00-\x1f\x7f]+$/).optional(),
-}).refine(input => input.approved || input.saveProfileName === undefined);
+  replaceProfile: z.boolean().default(false),
+}).refine(input => input.approved || (input.saveProfileName === undefined && !input.replaceProfile)).refine(input => input.saveProfileName !== undefined || !input.replaceProfile);
 const ActivityParams = z.object({ conversationIds: z.array(z.number().int().positive()).min(1).max(100)
   .refine(ids => new Set(ids).size === ids.length) }).strict();
 
@@ -154,16 +155,16 @@ export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: Dur
     const input = params(DecideCommandParams, request.params);
     const conversation = await visible(input.conversationId);
     const preview = host.workspace.runPreview(conversation.id, input.commandId, context.signal);
-    let profile;
+    let saved;
     if (input.approved && input.saveProfileName) {
       const workspaceKey = host.workspace.profileKey();
       if (!workspaceKey) throw new RuntimeApplicationError("WORKSPACE_CHANGED", "Workspace selection changed.");
-      profile = await saveScriptProfile(host.harness, workspaceKey, input.saveProfileName,
-        { files: preview.files.map(file => file.path), entry: preview.entry, args: preview.args, format: preview.format }, context.signal);
+      saved = await saveScriptProfile(host.harness, workspaceKey, input.saveProfileName,
+        { files: preview.files.map(file => file.path), entry: preview.entry, args: preview.args, format: preview.format }, context.signal, input.replaceProfile);
     }
     const result = host.workspace.decideRunApproval(conversation.id, input.commandId, input.approved, context.signal);
     context.emit("conversation.workspace.changed", { conversationId: conversation.id });
-    return { ...result, ...(profile ? { profile: publicScriptProfile(profile) } : {}) };
+    return { ...result, ...(saved ? { profile: publicScriptProfile(saved.profile), ...(saved.replacedProfileId ? { replacedProfileId: saved.replacedProfileId } : {}) } : {}) };
   });
   registry.register("conversation.workspace.command.profile.delete", async (request, context) => {
     const input = params(ProfileParams, request.params);

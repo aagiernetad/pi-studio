@@ -392,8 +392,10 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
         locked={action !== null} onBusy={busy => { working.current = busy; setAction(busy ? "workspace" : null); }}
         onChange={next => { directoryVersion.current++; setStatus(previous => previous ? { ...previous, fileChange: next } : previous); }} />}
       {status?.scriptApproval?.status === "pending" && <ConversationScriptApproval key={status.scriptApproval.id} conversationId={conversationId} approval={status.scriptApproval}
+        profileNames={(status.scriptProfiles ?? []).map(profile => profile.name)}
         locked={action !== null} onBusy={busy => { working.current = busy; setAction(busy ? "workspace" : null); }}
-        onChange={next => { directoryVersion.current++; setStatus(previous => previous ? { ...previous, scriptApproval: next } : previous); }} />}
+        onChange={(next, saved) => { directoryVersion.current++; setStatus(previous => previous ? { ...previous, scriptApproval: next,
+          ...(saved ? { scriptProfiles: [...(previous.scriptProfiles ?? []).filter(profile => profile.id !== saved.replacedProfileId && profile.id !== saved.profile.id), saved.profile] } : {}) } : previous); }} />}
       {fileContext && <div className="chat-file-references" aria-label="待发送的文件">
         {fileContext.files.map(path => <button type="button" key={path} disabled={disabled} aria-label={`移除引用 ${path}`} title="发送时读取文件快照；点击移除"
           onClick={() => { const files = fileContext.files.filter(item => item !== path); selectFiles(files.length ? { ...fileContext, files } : null); }}>{path}<span aria-hidden="true">×</span></button>)}

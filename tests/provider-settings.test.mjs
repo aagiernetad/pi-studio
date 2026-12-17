@@ -186,13 +186,16 @@ async function fixture(run, withChat = false) {
             const approval = state.scriptApprovals?.[args.input.conversationId];
             if (!approval || approval.id !== args.input.commandId) throw 'WORKSPACE_COMMAND_NOT_FOUND: synthetic-script-private';
             approval.status = args.input.approved ? 'approved' : 'rejected';
-            let profile;
+            let profile; let replacedProfileId;
             if (args.input.approved && args.input.saveProfileName) {
-              profile = { id: 'profile-' + ((state.scriptProfiles ??= []).length + 1), name: args.input.saveProfileName.trim(),
+              const name = args.input.saveProfileName.trim();
+              const existing = (state.scriptProfiles ??= []).find(item => item.name.toLocaleLowerCase() === name.toLocaleLowerCase());
+              if (existing && args.input.replaceProfile) { replacedProfileId = existing.id; state.scriptProfiles = state.scriptProfiles.filter(item => item.id !== existing.id); }
+              profile = { id: 'profile-' + ((state.scriptProfiles ?? []).length + 1), name,
                 entry: approval.entry, args: approval.args, format: approval.format, fileCount: approval.files.length };
               state.scriptProfiles.push(profile);
             }
-            const result = { approval: structuredClone(approval), ...(profile ? { profile: structuredClone(profile) } : {}) };
+            const result = { approval: structuredClone(approval), ...(profile ? { profile: structuredClone(profile), ...(replacedProfileId ? { replacedProfileId } : {}) } : {}) };
             Object.assign(chatStatus(args.input.conversationId), { running: false, phase: null });
             if (state.holdScriptDecisionReply) await new Promise(resolve => { state.releaseScriptDecision = resolve; });
             if (state.loseScriptDecisionReply) { state.loseScriptDecisionReply = false; throw 'IPC_TIMEOUT: synthetic-script-private'; }
@@ -824,6 +827,33 @@ test("项目脚本与分析助手脚本逐次人工审批，展示入口源码�
   await nextDialog.getByRole('button', { name: '拒绝', exact: true }).click();
   await page.waitForFunction(() => window.fixture.scriptDecisionArgs?.length === 2);
   assert.deepEqual(await page.evaluate(() => window.fixture.scriptDecisionArgs[1]), { conversationId: 1, commandId: 'script-command-2', approved: false });
+  await page.waitForFunction(() => ![...document.querySelectorAll('button')].find(button => button.textContent === '查看脚本'));
+}, true));
+
+test("同名固定脚本配置需明确另存为新版本", async () => fixture(async page => {
+  const chat = page.getByLabel('模型对话', { exact: true });
+  await page.evaluate(() => {
+    window.fixture.scriptProfiles = [{ id: 'profile-old', name: '生成报告', entry: 'scripts/report.mjs', args: [], format: 'module', fileCount: 1 }];
+    window.fixture.scriptApprovals = { 1: { id: 'script-command-replace', status: 'pending', origin: 'project', entry: 'scripts/report.mjs', args: [], format: 'module',
+      files: [{ path: 'scripts/report.mjs', sha256: 'd'.repeat(64) }] } };
+    window.fixture.scriptPreviews = { 'script-command-replace': { files: [{ path: 'scripts/report.mjs', sha256: 'd'.repeat(64), text: 'console.log("new-version")' }] } };
+    Object.assign(window.fixture.statuses[1], { running: true, phase: 'scripting' });
+  });
+  await chat.getByRole('button', { name: '查看脚本', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: '审阅脚本执行', exact: true });
+  const approve = dialog.getByRole('button', { name: '批准并运行', exact: true });
+  await page.waitForFunction(() => ![...document.querySelectorAll('dialog button')].find(button => button.textContent === '批准并运行')?.disabled);
+  await dialog.getByLabel('保存为固定脚本配置', { exact: true }).check();
+  await dialog.getByLabel('固定脚本配置名称', { exact: true }).fill('生成报告');
+  assert.equal(await approve.isDisabled(), true);
+  const replace = dialog.getByLabel('同名配置另存为新版本（旧配置失效）', { exact: true });
+  await replace.waitFor(); await replace.check();
+  assert.equal(await approve.isEnabled(), true);
+  await approve.click();
+  await page.waitForFunction(() => window.fixture.scriptDecisionArgs?.length === 1);
+  assert.deepEqual(await page.evaluate(() => window.fixture.scriptDecisionArgs[0]), { conversationId: 1, commandId: 'script-command-replace', approved: true,
+    saveProfileName: '生成报告', replaceProfile: true });
+  assert.deepEqual(await page.evaluate(() => window.fixture.scriptProfiles), [{ id: 'profile-1', name: '生成报告', entry: 'scripts/report.mjs', args: [], format: 'module', fileCount: 1 }]);
   await page.waitForFunction(() => ![...document.querySelectorAll('button')].find(button => button.textContent === '查看脚本'));
 }, true));
 
