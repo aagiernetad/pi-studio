@@ -1,7 +1,7 @@
 import { LiveDoc, defineExtension, defineTool, section, type ConversationId, type Tx } from "@earendil-works/pi-durable";
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import { WORKSPACE_FILE_LIMIT, type createWorkspace } from "../handlers/workspace.js";
+import { WORKSPACE_FILE_LIMIT, captureWorkspaceFiles, type createWorkspace } from "../handlers/workspace.js";
 import { RuntimeApplicationError } from "../protocol/errors.js";
 import { canCheckSource, captureRunSources, checkSource, runCapturedWorkspaceScript, runSelection, sourceCheckOptions, testSelection, testWorkspace } from "./source-check.js";
 import { readScriptProfile, scriptProfileSnapshot, type ScriptProfileSnapshot } from "./script-profiles.js";
@@ -55,6 +55,7 @@ const Test = testSelection.safeExtend({ grantId: z.uuid() });
 const Run = runSelection.safeExtend({ grantId: z.uuid() });
 const ProfileRun = z.object({ grantId: z.uuid() }).strict();
 const Search = z.object({ grantId: z.uuid(), path: z.string().max(1024).default(""), query: z.string().min(1).max(200).refine(value => value.trim().length > 0 && !/[\x00-\x1f\x7f]/.test(value)), caseSensitive: z.boolean().default(false) }).strict();
+const Manifest = z.object({ grantId: z.uuid() }).strict();
 const visiblePath = (path: string) => !path.split("/").some(part => part.startsWith("."));
 const searchExcluded = new Set(["node_modules", "target", "dist", "build", "coverage", "vendor"]);
 
@@ -231,6 +232,41 @@ export function createWorkspaceTools(workspace: ReturnType<typeof createWorkspac
         } catch (cause) {
           context.abortSignal?.throwIfAborted();
           const code = cause instanceof RuntimeApplicationError ? cause.code : cause instanceof z.ZodError ? "INVALID_PARAMS" : "WORKSPACE_READ_FAILED";
+          return { isError: true, output: [{ type: "text", text: code }] };
+        }
+      },
+    }), defineTool({
+      name: "workspace_manifest",
+      description: "Read the authorized directory's package.json and return a bounded dependency/build summary. Output contains only package name/version, packageManager, private/workspace flags, script NAMES (never script commands), and counts of dependencies, devDependencies, peerDependencies and optionalDependencies. It does not install dependencies, read node_modules, run scripts, execute builds or reveal dependency versions/commands. Use this before considering dependency-aware work; dependency builds remain unavailable.",
+      parameters: z.toJSONSchema(Manifest, { target: "draft-7", io: "input" }),
+      callers: ["model"], replay: "safe", executionMode: "sequential",
+      outputLimits: { maxBytes: 8192, maxLines: 80 },
+      async execute(args, api, context) {
+        try {
+          const input = Manifest.parse(args);
+          const signal = context.abortSignal ?? new AbortController().signal;
+          const files = await captureWorkspaceFiles(workspace, api.conversationId, input.grantId, ["package.json"], signal, WORKSPACE_FILE_LIMIT);
+          let value: unknown;
+          try { value = JSON.parse(files[0]!.text); }
+          catch { throw new RuntimeApplicationError("WORKSPACE_MANIFEST_INVALID", "package.json is not valid JSON."); }
+          if (!value || typeof value !== "object" || Array.isArray(value)) throw new RuntimeApplicationError("WORKSPACE_MANIFEST_INVALID", "package.json must contain an object.");
+          const manifest = value as Record<string, unknown>;
+          const text = (key: string) => typeof manifest[key] === "string" && Buffer.byteLength(manifest[key] as string, "utf8") <= 256 ? manifest[key] as string : undefined;
+          const names = (key: string, limit = 64) => manifest[key] && typeof manifest[key] === "object" && !Array.isArray(manifest[key]) ?
+            Object.keys(manifest[key] as Record<string, unknown>).filter(name => name.length <= 128).sort((a, b) => a.localeCompare(b, "en")).slice(0, limit) : [];
+          const count = (key: string) => manifest[key] && typeof manifest[key] === "object" && !Array.isArray(manifest[key]) ? Object.keys(manifest[key] as Record<string, unknown>).length : 0;
+          const scripts = names("scripts", 32);
+          const output = {
+            name: text("name"), version: text("version"), packageManager: text("packageManager"),
+            private: manifest.private === true, workspaces: Array.isArray(manifest.workspaces) || Boolean(manifest.workspaces && typeof manifest.workspaces === "object"),
+            scripts, scriptCount: count("scripts"),
+            dependencyCounts: { dependencies: count("dependencies"), devDependencies: count("devDependencies"), peerDependencies: count("peerDependencies"), optionalDependencies: count("optionalDependencies") },
+            manifest: { path: "package.json", sha256: files[0]!.sha256, bytes: Buffer.byteLength(files[0]!.text, "utf8") },
+          };
+          return { output: [{ type: "text", text: JSON.stringify(output) }] };
+        } catch (cause) {
+          context.abortSignal?.throwIfAborted();
+          const code = cause instanceof RuntimeApplicationError ? cause.code : cause instanceof z.ZodError ? "INVALID_PARAMS" : "WORKSPACE_MANIFEST_UNAVAILABLE";
           return { isError: true, output: [{ type: "text", text: code }] };
         }
       },
