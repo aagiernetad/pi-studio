@@ -471,6 +471,8 @@ pre,code,kbd { font-family:var(--mono-font); }
 .file-change-dialog header strong { overflow-wrap:anywhere; min-width:0; }
 .file-change-dialog footer { flex-wrap:wrap; align-items:center; }
 .script-approval-preview dd { overflow-wrap:anywhere; }
+.script-profile-save { display:flex; flex-wrap:wrap; align-items:center; gap:12px; margin:0 0 10px; }
+.script-profile-save input[type="text"] { min-width:180px; }
 .script-approval-preview .chat-notes { margin-top:8px; min-width:0; }
 .script-approval-preview .transcript-content { max-height:32vh; overflow:auto; }
 .batch-file-diffs { display:grid; gap:12px; }
@@ -484,6 +486,7 @@ pre,code,kbd { font-family:var(--mono-font); }
 .diff-added { background:color-mix(in srgb,#4abf91 16%,transparent); color:var(--text); }
 .tool-rounds { display:inline-flex; align-items:center; gap:5px; font-size:11px; white-space:nowrap; }
 .tool-rounds select { width:48px; padding:4px; min-height:28px; font-size:11px; }
+.tool-rounds .script-profile-select { width:auto; max-width:240px; }
 [data-motion-paused="true"] .context-usage-dialog { animation-play-state:paused !important; }
 @media(max-width:900px) { .context-usage { margin-left:0; } }
 @media(forced-colors:active) { .context-vial { border-color:ButtonText; } .context-vial i { background:Highlight; } }

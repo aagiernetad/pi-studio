@@ -146,7 +146,8 @@ async function fixture(run, withChat = false) {
           if (command === "conversation_chat_status") {
             const result = structuredClone({ ...chatStatus(args.conversationId), workspace: state.workspace ?? null,
               workspaceGrant: state.directoryGrants?.[args.conversationId] ?? null, fileChange: state.fileChanges[args.conversationId] ?? null,
-              scriptApproval: state.scriptApprovals?.[args.conversationId] ?? null });
+              scriptApproval: state.scriptApprovals?.[args.conversationId] ?? null,
+              scriptProfiles: structuredClone(state.scriptProfiles ?? []) });
             if (state.holdStatus === args.conversationId) await new Promise(resolve => { state.releaseStatus = resolve; });
             return result;
           }
@@ -185,11 +186,22 @@ async function fixture(run, withChat = false) {
             const approval = state.scriptApprovals?.[args.input.conversationId];
             if (!approval || approval.id !== args.input.commandId) throw 'WORKSPACE_COMMAND_NOT_FOUND: synthetic-script-private';
             approval.status = args.input.approved ? 'approved' : 'rejected';
-            const result = { approval: structuredClone(approval) };
+            let profile;
+            if (args.input.approved && args.input.saveProfileName) {
+              profile = { id: 'profile-' + ((state.scriptProfiles ??= []).length + 1), name: args.input.saveProfileName.trim(),
+                entry: approval.entry, args: approval.args, format: approval.format, fileCount: approval.files.length };
+              state.scriptProfiles.push(profile);
+            }
+            const result = { approval: structuredClone(approval), ...(profile ? { profile: structuredClone(profile) } : {}) };
             Object.assign(chatStatus(args.input.conversationId), { running: false, phase: null });
             if (state.holdScriptDecisionReply) await new Promise(resolve => { state.releaseScriptDecision = resolve; });
             if (state.loseScriptDecisionReply) { state.loseScriptDecisionReply = false; throw 'IPC_TIMEOUT: synthetic-script-private'; }
             return result;
+          }
+          if (command === "conversation_workspace_command_profile_delete") {
+            state.profileDeleteArgs ??= []; state.profileDeleteArgs.push(structuredClone(args.input));
+            state.scriptProfiles = (state.scriptProfiles ?? []).filter(profile => profile.id !== args.input.profileId);
+            return { deleted: true };
           }
           if (command === "conversation_workspace_check") {
             state.fileCheckArgs ??= []; state.fileCheckArgs.push(structuredClone(args.input));
@@ -782,9 +794,12 @@ test("项目脚本与分析助手脚本逐次人工审批，展示入口源码�
     assert.equal(await approve.isEnabled(), true);
   }
   await page.setViewportSize({ width: 1280, height: 900 });
+  await dialog.getByLabel('保存为固定脚本配置', { exact: true }).check();
+  await dialog.getByLabel('固定脚本配置名称', { exact: true }).fill('生成报告');
   await approve.click();
   await page.waitForFunction(() => window.fixture.scriptDecisionArgs?.length === 1);
-  assert.deepEqual(await page.evaluate(() => window.fixture.scriptDecisionArgs[0]), { conversationId: 1, commandId: 'script-command-1', approved: true });
+  assert.deepEqual(await page.evaluate(() => window.fixture.scriptDecisionArgs[0]), { conversationId: 1, commandId: 'script-command-1', approved: true, saveProfileName: '生成报告' });
+  assert.deepEqual(await page.evaluate(() => window.fixture.scriptProfiles), [{ id: 'profile-1', name: '生成报告', entry: 'scripts/report.mjs', args: ['a b', 'x"y'], format: 'module', fileCount: 2 }]);
   await page.waitForFunction(() => ![...document.querySelectorAll('button')].find(button => button.textContent === '查看脚本'));
   await page.evaluate(() => {
     window.fixture.scriptApprovals[1] = { id: 'script-command-2', status: 'pending', origin: 'assistant', entry: 'report.mjs', args: [], format: 'commonjs',
@@ -803,6 +818,36 @@ test("项目脚本与分析助手脚本逐次人工审批，展示入口源码�
   await page.waitForFunction(() => window.fixture.scriptDecisionArgs?.length === 2);
   assert.deepEqual(await page.evaluate(() => window.fixture.scriptDecisionArgs[1]), { conversationId: 1, commandId: 'script-command-2', approved: false });
   await page.waitForFunction(() => ![...document.querySelectorAll('button')].find(button => button.textContent === '查看脚本'));
+}, true));
+
+test("固定脚本配置按消息选择，未知发送保留选择并可删除", async () => fixture(async page => {
+  const chat = page.getByLabel('模型对话', { exact: true });
+  await page.evaluate(() => {
+    window.fixture.workspace = { id: 'workspace-one', name: '示例项目' };
+    window.fixture.directoryGrants = { 1: { id: 'grant-1', workspaceId: 'workspace-one', name: '示例项目' } };
+    window.fixture.scriptProfiles = [{ id: 'profile-fixed-1', name: '生成报告', entry: 'scripts/report.mjs', args: ['a b'], format: 'module', fileCount: 2 }];
+    Object.assign(window.fixture.statuses[1] ??= {}, { projectCommandsAvailable: true });
+    window.fixture.failSubmitOnce = true;
+  });
+  await chat.getByRole('checkbox', { name: '项目脚本', exact: true }).check();
+  const select = chat.getByLabel('固定脚本配置', { exact: true });
+  await page.waitForFunction(() => ![...document.querySelectorAll('select')].find(item => item.getAttribute('aria-label') === '固定脚本配置')?.disabled);
+  assert.deepEqual(await select.locator('option').allInnerTexts(), ['不使用固定配置', '生成报告 · scripts/report.mjs']);
+  await select.selectOption('profile-fixed-1');
+  await chat.getByLabel('消息内容').fill('运行固定脚本配置');
+  await chat.getByRole('button', { name: '发送消息', exact: true }).click();
+  await chat.getByRole('button', { name: '重试同一请求', exact: true }).waitFor();
+  assert.equal(await select.isDisabled(), true);
+  await chat.getByRole('button', { name: '重试同一请求', exact: true }).click();
+  await page.waitForFunction(() => window.fixture.submitArgs.length === 2);
+  const submits = await page.evaluate(() => window.fixture.submitArgs);
+  assert.deepEqual(submits[0], submits[1]);
+  assert.equal(submits[0].projectCommands, true); assert.equal(submits[0].commandGrantId, 'grant-1'); assert.equal(submits[0].scriptProfileId, 'profile-fixed-1');
+  await chat.getByRole('button', { name: '删除配置', exact: true }).click();
+  await page.waitForFunction(() => window.fixture.profileDeleteArgs?.length === 1);
+  assert.deepEqual(await page.evaluate(() => window.fixture.profileDeleteArgs[0]), { conversationId: 1, profileId: 'profile-fixed-1' });
+  await page.waitForFunction(() => [...document.querySelectorAll('select')].find(item => item.getAttribute('aria-label') === '固定脚本配置')?.value === '');
+  assert.match(await select.locator('option').first().innerText(), /无已保存配置/);
 }, true));
 
 test("分析助手默认关闭，未知提交保留开关，独立结果与用量保持纯文本", async () => fixture(async page => {

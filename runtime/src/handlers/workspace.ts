@@ -31,7 +31,7 @@ type Change = {
 type ProposalFile = { operation: "edit"; path: string; baseSha256?: string; edits: { oldText: string; newText: string }[] }
   | { operation: "create"; path: string; content: string };
 type RunApproval = {
-  id: string; grantId: string; origin: "project" | "assistant"; entry: string; args: string[]; format: "module" | "commonjs";
+  id: string; grantId: string; origin: "project" | "assistant"; profileName?: string; entry: string; args: string[]; format: "module" | "commonjs";
   files: { path: string; text: string; sha256: string }[];
   status: "pending" | "approved" | "rejected" | "expired";
   decide: (approved: boolean) => void;
@@ -225,10 +225,11 @@ export function createWorkspace() {
   function runApprovalState(conversationId: number) {
     const approval = runApprovals.get(conversationId);
     if (!approval) return null;
-    return { id: approval.id, status: approval.status, origin: approval.origin, entry: approval.entry, args: [...approval.args], format: approval.format,
+    return { id: approval.id, status: approval.status, origin: approval.origin, ...(approval.profileName ? { profileName: approval.profileName } : {}),
+      entry: approval.entry, args: [...approval.args], format: approval.format,
       files: approval.files.map(file => ({ path: file.path, sha256: file.sha256 })) };
   }
-  async function requestRunApproval(conversationId: number, input: { grantId: string; origin: "project" | "assistant"; entry: string; args: string[];
+  async function requestRunApproval(conversationId: number, input: { grantId: string; origin: "project" | "assistant"; profileName?: string; entry: string; args: string[];
     format: "module" | "commonjs"; files: { path: string; text: string }[] }, signal: AbortSignal) {
     const grant = authorized(conversationId, input.grantId, signal);
     const activeChange = changes.get(conversationId);
@@ -237,7 +238,8 @@ export function createWorkspace() {
     if (!input.files.length) fail("INVALID_PARAMS");
     let decide: (approved: boolean) => void = () => {};
     const decision = new Promise<boolean>(resolve => { decide = resolve; });
-    const approval: RunApproval = { id: randomUUID(), grantId: grant.id, origin: input.origin, entry: input.entry, args: [...input.args], format: input.format,
+    const approval: RunApproval = { id: randomUUID(), grantId: grant.id, origin: input.origin, ...(input.profileName ? { profileName: input.profileName } : {}),
+      entry: input.entry, args: [...input.args], format: input.format,
       files: input.files.map(file => ({ path: file.path, text: file.text, sha256: createHash("sha256").update(file.text).digest("hex") })),
       status: "pending", decide };
     runApprovals.set(conversationId, approval);
@@ -413,6 +415,11 @@ export function createWorkspace() {
   return {
     state, choose, close, list, read, authorization, authorized, propose, proposeBatch, changeState, requestRunApproval,
     runApprovalState,
+    profileKey() {
+      if (!selected) return null;
+      const normalized = process.platform === "win32" ? selected.root.toLowerCase() : selected.root;
+      return createHash("sha256").update(normalized).digest("hex");
+    },
     runPreview(conversationId: number, commandId: string, signal: AbortSignal) {
       const approval = runApprovals.get(conversationId);
       if (!approval || approval.id !== commandId) fail("WORKSPACE_COMMAND_NOT_FOUND");

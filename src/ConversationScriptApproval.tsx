@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 
 export type ScriptApproval = {
-  id: string; status: "pending" | "approved" | "rejected" | "expired"; origin: "project" | "assistant";
+  id: string; status: "pending" | "approved" | "rejected" | "expired"; origin: "project" | "assistant"; profileName?: string;
   entry: string; args: string[]; format: "module" | "commonjs"; files: { path: string; sha256: string }[];
 };
 type Preview = Omit<ScriptApproval, "files"> & { files: { path: string; sha256: string; text: string }[] };
@@ -19,6 +19,8 @@ export default function ConversationScriptApproval({ conversationId, approval, l
   const [loading, setLoading] = useState(false);
   const [acting, setActing] = useState(false);
   const [error, setError] = useState("");
+  const [saveProfile, setSaveProfile] = useState(false);
+  const [saveName, setSaveName] = useState("");
   useEffect(() => { mounted.current = true; return () => {
     mounted.current = false; dialog.current?.close();
     if (working.current) onBusy(false);
@@ -36,7 +38,8 @@ export default function ConversationScriptApproval({ conversationId, approval, l
     if (working.current || locked || acting || loading || approval.status !== "pending" || (approved && !preview)) return;
     working.current = true; setActing(true); setError(""); onBusy(true);
     try {
-      const result = await invoke<{ approval: ScriptApproval }>("conversation_workspace_command_decide", { input: { conversationId, commandId: approval.id, approved } });
+      const result = await invoke<{ approval: ScriptApproval }>("conversation_workspace_command_decide", { input: { conversationId, commandId: approval.id, approved,
+        ...(approved && saveProfile && saveName.trim() ? { saveProfileName: saveName.trim() } : {}) } });
       if (mounted.current && result.approval.id === approval.id) onChange(result.approval);
     } catch {
       try {
@@ -51,10 +54,10 @@ export default function ConversationScriptApproval({ conversationId, approval, l
     } finally { working.current = false; if (mounted.current) { setActing(false); onBusy(false); } }
   }
   return <div className="script-approval" aria-label="脚本执行审批">
-    <span className="script-approval-entry" title={approval.entry}>{approval.origin === "assistant" ? "助手脚本" : "项目脚本"} · {approval.entry}</span><span>待批准</span>
+    <span className="script-approval-entry" title={approval.entry}>{approval.profileName ? `固定脚本 · ${approval.profileName}` : approval.origin === "assistant" ? "助手脚本" : "项目脚本"} · {approval.entry}</span><span>待批准</span>
     <button ref={trigger} type="button" onClick={() => { dialog.current?.showModal(); if (!preview) void load(); }}>查看脚本</button>
     <dialog ref={dialog} className="context-usage-dialog file-change-dialog script-approval-dialog" aria-label="审阅脚本执行" onClose={() => trigger.current?.focus()}>
-      <header><strong>脚本执行审批 · {approval.origin === "assistant" ? "分析助手请求" : "主助手请求"}</strong><button type="button" aria-label="关闭脚本审批" onClick={() => dialog.current?.close()}>×</button></header>
+      <header><strong>脚本执行审批 · {approval.origin === "assistant" ? "分析助手请求" : "主助手请求"}{approval.profileName ? ` · ${approval.profileName}` : ""}</strong><button type="button" aria-label="关闭脚本审批" onClick={() => dialog.current?.close()}>×</button></header>
       {loading && <p role="status">正在读取脚本快照...</p>}
       {preview && <div className="script-approval-preview">
         <dl>
@@ -69,10 +72,16 @@ export default function ConversationScriptApproval({ conversationId, approval, l
           <summary>{file.path}</summary><pre className="transcript-content">{file.text}</pre>
         </details>)}
       </div>}
-      <p className="context-basis muted">仅批准这一次固定快照执行：批准后会在隔离环境运行一次，不读取其他文件或依赖。拒绝、目录授权撤销或主助手脚本源文件变化都会阻止执行；每次新的脚本调用都需要重新批准。</p>
+      {preview && <div className="script-profile-save">
+        <label className="appearance-checkbox"><input type="checkbox" checked={saveProfile} disabled={locked || acting} onChange={event => setSaveProfile(event.target.checked)} />保存为固定脚本配置</label>
+        {saveProfile && <label className="tool-rounds">配置名称
+          <input aria-label="固定脚本配置名称" value={saveName} maxLength={40} disabled={locked || acting} placeholder="例如：生成报告" onChange={event => setSaveName(event.target.value)} />
+        </label>}
+      </div>}
+      <p className="context-basis muted">仅批准这一次固定快照执行：批准后会在隔离环境运行一次，不读取其他文件或依赖。拒绝、目录授权撤销或主助手脚本源文件变化都会阻止执行；每次新的脚本调用都需要重新批准。保存固定配置只保存入口、文件清单、参数与格式，不保存源码快照，也不免除后续每次人工批准；每个目录最多 8 个配置。</p>
       <footer><span role="status">{approval.status === "pending" ? "待批准" : approval.status === "approved" ? "已批准" : approval.status === "rejected" ? "已拒绝" : "已失效"}</span><div className="provider-actions">
         <button type="button" disabled={locked || acting || loading} onClick={() => void decide(false)}>拒绝</button>
-        <button type="button" className="primary" disabled={locked || acting || loading || !preview} onClick={() => void decide(true)}>批准并运行</button>
+        <button type="button" className="primary" disabled={locked || acting || loading || !preview || (saveProfile && !saveName.trim())} onClick={() => void decide(true)}>批准并运行</button>
         {!preview && !loading && <button type="button" onClick={() => void load()}>刷新脚本</button>}
       </div></footer>
       {error && <p className="error" role="alert">{error}</p>}

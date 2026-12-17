@@ -13,6 +13,7 @@ import { admitCompaction, clearCompactionNotice, priorCompaction, requireIdle } 
 import { PlanDoc, clearPlan, planExtension } from "./plan.js";
 import { captureWorkspaceFiles, workspaceFileSelection } from "../handlers/workspace.js";
 import { readChatState, resumableReasons } from "./chat-state.js";
+import { deleteScriptProfile, publicScriptProfile, readScriptProfile, readScriptProfiles, saveScriptProfile } from "./script-profiles.js";
 
 const ConversationParams = z.object({ conversationId: z.number().int().positive() }).strict();
 const SubmitParams = ConversationParams.extend({
@@ -32,11 +33,12 @@ const SubmitParams = ConversationParams.extend({
   testGrantId: z.uuid().optional(),
   projectCommands: z.boolean().default(false),
   commandGrantId: z.uuid().optional(),
+  scriptProfileId: z.uuid().optional(),
   projectSkills: z.boolean().default(false),
   skillGrantId: z.uuid().optional(),
   fileContext: z.object({ grantId: z.uuid(), files: workspaceFileSelection }).strict().optional(),
   toolRounds: z.number().int().min(1).max(12).default(3),
-}).refine(input => (!(input.analysisCompute || input.analysisTests || input.analysisCommands) || input.analysis) && (!input.analysisEdits || input.analysisTests) && (input.analysis || input.analysisRounds === 3) && input.analysisTests === (input.analysisTestGrantId !== undefined) && input.analysisCommands === (input.analysisCommandGrantId !== undefined) && input.projectTests === (input.testGrantId !== undefined) && input.projectCommands === (input.commandGrantId !== undefined) && input.projectSkills === (input.skillGrantId !== undefined));
+}).refine(input => (!(input.analysisCompute || input.analysisTests || input.analysisCommands) || input.analysis) && (!input.analysisEdits || input.analysisTests) && (input.analysis || input.analysisRounds === 3) && input.analysisTests === (input.analysisTestGrantId !== undefined) && input.analysisCommands === (input.analysisCommandGrantId !== undefined) && input.projectTests === (input.testGrantId !== undefined) && input.projectCommands === (input.commandGrantId !== undefined) && (!input.scriptProfileId || input.projectCommands) && input.projectSkills === (input.skillGrantId !== undefined));
 const ResumeParams = ConversationParams.extend({ requestId: z.uuid() });
 const ResetParams = ConversationParams.extend({ requestId: z.uuid() });
 const AuthorizeParams = ConversationParams.extend({ workspaceId: z.uuid() });
@@ -48,7 +50,11 @@ const DecideParams = ChangeParams.extend({
   feedback: z.string().trim().min(1).max(1000).regex(/^[^\x00-\x08\x0b\x0c\x0e-\x1f\x7f]*$/).optional(),
 }).refine(input => !input.approved || input.feedback === undefined);
 const CommandParams = ConversationParams.extend({ commandId: z.uuid() });
-const DecideCommandParams = CommandParams.extend({ approved: z.boolean() });
+const ProfileParams = ConversationParams.extend({ profileId: z.uuid() });
+const DecideCommandParams = CommandParams.extend({
+  approved: z.boolean(),
+  saveProfileName: z.string().trim().min(1).max(40).regex(/^[^\x00-\x1f\x7f]+$/).optional(),
+}).refine(input => input.approved || input.saveProfileName === undefined);
 const ActivityParams = z.object({ conversationIds: z.array(z.number().int().positive()).min(1).max(100)
   .refine(ids => new Set(ids).size === ids.length) }).strict();
 
@@ -146,7 +152,24 @@ export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: Dur
   registry.register("conversation.workspace.command.decide", async (request, context) => {
     const input = params(DecideCommandParams, request.params);
     const conversation = await visible(input.conversationId);
+    const preview = host.workspace.runPreview(conversation.id, input.commandId, context.signal);
+    let profile;
+    if (input.approved && input.saveProfileName) {
+      const workspaceKey = host.workspace.profileKey();
+      if (!workspaceKey) throw new RuntimeApplicationError("WORKSPACE_CHANGED", "Workspace selection changed.");
+      profile = await saveScriptProfile(host.harness, workspaceKey, input.saveProfileName,
+        { files: preview.files.map(file => file.path), entry: preview.entry, args: preview.args, format: preview.format }, context.signal);
+    }
     const result = host.workspace.decideRunApproval(conversation.id, input.commandId, input.approved, context.signal);
+    context.emit("conversation.workspace.changed", { conversationId: conversation.id });
+    return { ...result, ...(profile ? { profile: publicScriptProfile(profile) } : {}) };
+  });
+  registry.register("conversation.workspace.command.profile.delete", async (request, context) => {
+    const input = params(ProfileParams, request.params);
+    const conversation = await visible(input.conversationId);
+    const workspaceKey = host.workspace.profileKey();
+    if (!workspaceKey) throw new RuntimeApplicationError("WORKSPACE_CHANGED", "Workspace selection changed.");
+    const result = await deleteScriptProfile(host.harness, workspaceKey, input.profileId, context.signal);
     context.emit("conversation.workspace.changed", { conversationId: conversation.id });
     return result;
   });
@@ -180,6 +203,7 @@ export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: Dur
         (metadata.testGrantId ?? null) !== (input.testGrantId ?? null) ||
         (metadata.projectCommands ?? false) !== input.projectCommands ||
         (metadata.commandGrantId ?? null) !== (input.commandGrantId ?? null) ||
+        ((metadata.scriptProfile as { id?: unknown } | undefined)?.id ?? null) !== (input.scriptProfileId ?? null) ||
         (metadata.projectSkills ?? false) !== input.projectSkills ||
         (metadata.skillGrantId ?? null) !== (input.skillGrantId ?? null) ||
         (metadata.fileGrantId ?? null) !== (input.fileContext?.grantId ?? null) ||
@@ -218,6 +242,10 @@ export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: Dur
         if (input.projectTests && !canCheckSource()) throw new RuntimeApplicationError("CHECK_UNAVAILABLE", "Isolated tests require the Windows desktop.");
         if (input.projectCommands && (!grant || grant.id !== input.commandGrantId)) throw new RuntimeApplicationError("WORKSPACE_NOT_AUTHORIZED", "Authorize this directory before enabling isolated project scripts.");
         if (input.projectCommands && !canCheckSource()) throw new RuntimeApplicationError("CHECK_UNAVAILABLE", "Isolated project scripts require the Windows desktop.");
+        const workspaceKey = host.workspace.profileKey();
+        const scriptProfile = input.scriptProfileId ?
+          (workspaceKey ? await readScriptProfile(tx, workspaceKey, input.scriptProfileId) : undefined) : undefined;
+        if (input.scriptProfileId && !scriptProfile) throw new RuntimeApplicationError("WORKSPACE_PROFILE_NOT_FOUND", "Fixed script profile is unavailable for this directory.");
         if (input.analysisTests) {
           host.workspace.authorized(conversation.id, input.analysisTestGrantId!, context.signal);
           if (!canCheckSource()) throw new RuntimeApplicationError("CHECK_UNAVAILABLE", "Delegated tests require the Windows desktop.");
@@ -229,7 +257,8 @@ export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: Dur
         const extensions = [...(input.sandbox ? [host.sandbox.extension] : []), ...(grant ? [host.workspaceTools] : []), ...(input.analysis ? [host.analysisTools] : []), ...(input.projectSkills ? [host.projectSkills] : [])];
         if (extensions.length) extensions.push(planExtension);
         const tools = extensions.flatMap(extension => extension.tools ?? []).filter(tool =>
-          (tool.name !== "workspace_check" || canCheckSource()) && (tool.name !== "workspace_test" || input.projectTests) && (tool.name !== "workspace_run_script" || input.projectCommands));
+          (tool.name !== "workspace_check" || canCheckSource()) && (tool.name !== "workspace_test" || input.projectTests) &&
+          (tool.name !== "workspace_run_script" || input.projectCommands) && (tool.name !== "workspace_run_script_profile" || Boolean(scriptProfile)));
         const id = await conversation.submit(tx, {
           type: "input", requestId: input.requestId, content: files.length ? [
             { type: "text", text: input.content },
@@ -238,6 +267,7 @@ export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: Dur
           entry: { kind: "studio.chat-input", data: { providerId: input.providerId, modelId: input.modelId, thinkingLevel: input.thinkingLevel, sandbox: input.sandbox, analysis: input.analysis, analysisCompute: input.analysisCompute, analysisTests: input.analysisTests, analysisTestGrantId: input.analysisTestGrantId ?? null, analysisCommands: input.analysisCommands, analysisCommandGrantId: input.analysisCommandGrantId ?? null, projectTests: input.projectTests, testGrantId: input.testGrantId ?? null, projectCommands: input.projectCommands, commandGrantId: input.commandGrantId ?? null, projectSkills: input.projectSkills, skillGrantId: input.skillGrantId ?? null, toolRounds: input.toolRounds, workspaceGrantId: grant?.id ?? null,
             analysisRounds: input.analysisRounds,
             analysisEdits: input.analysisEdits,
+            ...(scriptProfile ? { scriptProfile } : {}),
             ...(input.fileContext ? { fileGrantId: input.fileContext.grantId, filePaths: input.fileContext.files, fileSnapshots: files.map(({ path, sha256 }) => ({ path, sha256 })) } : {}) } },
         });
         await clearCompactionNotice(tx, conversation.id);
@@ -401,6 +431,8 @@ export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: Dur
       const agent = await tx.doc(AgentDoc, conversation.id);
       const toolsEnabled = Array.isArray(agent.tools) && agent.tools.length > 0;
       const plan = await tx.doc(PlanDoc, conversation.id);
+      const workspaceKey = host.workspace.profileKey();
+      const scriptProfiles = workspaceKey ? await readScriptProfiles(tx, workspaceKey) : [];
       const thinking = content.flatMap(item => item.type === "thinking" && !item.redacted ? [item.thinking] : []).join("\n");
       return {
         ...activity, latestEntryId: latest ?? null, compaction,
@@ -420,6 +452,7 @@ export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: Dur
         workspaceGrant: host.workspace.authorization(conversation.id),
         fileChange,
         scriptApproval,
+        scriptProfiles: scriptProfiles.map(publicScriptProfile),
         contextReset,
         partialThinking: thinking.slice(-12000),
         thinkingTruncated: thinking.length > 12000,

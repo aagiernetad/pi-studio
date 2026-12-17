@@ -119,7 +119,7 @@ async function fixture(context: TestContext) {
     finishThinking() { finishThinking(); },
     setScript(code: string, repeat = false, tool: "codemode" | "python" = "codemode") { script = code; repeatScript = repeat; scriptRounds = Infinity; scriptTool = tool; toolArguments = null; },
     setScriptRounds(code: string, rounds: number) { script = code; repeatScript = true; scriptRounds = rounds; scriptTool = "codemode"; toolArguments = null; },
-    setTool(name: "update_plan" | "agent_analyze" | "skill_list" | "skill_read" | "workspace_list" | "workspace_read" | "workspace_search" | "workspace_propose_edit" | "workspace_propose_create" | "workspace_propose_batch" | "workspace_check" | "workspace_test" | "workspace_run_script" | "snapshot_run_script" | "snapshot_script_read", args: Record<string, unknown>, repeat = false) { script = ""; repeatScript = repeat; scriptRounds = Infinity; scriptTool = name; toolArguments = args; },
+    setTool(name: "update_plan" | "agent_analyze" | "skill_list" | "skill_read" | "workspace_list" | "workspace_read" | "workspace_search" | "workspace_propose_edit" | "workspace_propose_create" | "workspace_propose_batch" | "workspace_check" | "workspace_test" | "workspace_run_script" | "workspace_run_script_profile" | "snapshot_run_script" | "snapshot_script_read", args: Record<string, unknown>, repeat = false) { script = ""; repeatScript = repeat; scriptRounds = Infinity; scriptTool = name; toolArguments = args; },
     setTools(tools: typeof toolSequence) { toolSequence.splice(0, toolSequence.length, ...tools); script = null; },
     async pendingChange() {
       const deadline = Date.now() + 5000;
@@ -137,13 +137,13 @@ async function fixture(context: TestContext) {
       while (true) {
         const status = await request("conversation.chat.status", { conversationId: conversation.id });
         assert.ok(status.success);
-        const approval = status.result.scriptApproval as { id: string; status: string; origin: string; entry: string; args: string[]; format: string; files: { path: string; sha256: string }[] } | null;
+        const approval = status.result.scriptApproval as { id: string; status: string; origin: string; profileName?: string; entry: string; args: string[]; format: string; files: { path: string; sha256: string }[] } | null;
         if (approval?.status === "pending") { assert.equal(status.result.phase, "approval"); return approval; }
         assert.ok(Date.now() < deadline, "the script tool reaches human approval: " + JSON.stringify(status.result));
         await new Promise(resolve => setTimeout(resolve, 10));
       }
     },
-    async settleScripts(id: unknown, decision: boolean | ((approval: { id: string; status: string; origin: string; entry: string; args: string[]; format: string; files: { path: string; sha256: string }[] }) => boolean) = true) {
+    async settleScripts(id: unknown, decision: boolean | ((approval: { id: string; status: string; origin: string; profileName?: string; entry: string; args: string[]; format: string; files: { path: string; sha256: string }[] }) => boolean) = true) {
       const submission = await host.harness.submission(id as SubmissionId, BACKGROUND_CONTEXT);
       assert.ok(submission);
       let finished = false;
@@ -153,7 +153,7 @@ async function fixture(context: TestContext) {
       while (!finished) {
         assert.ok(Date.now() < deadline, "script submission settles after approval");
         const status = await request("conversation.chat.status", { conversationId: conversation.id }); assert.ok(status.success);
-        const approval = status.result.scriptApproval as { id: string; status: string; origin: string; entry: string; args: string[]; format: string; files: { path: string; sha256: string }[] } | null;
+        const approval = status.result.scriptApproval as { id: string; status: string; origin: string; profileName?: string; entry: string; args: string[]; format: string; files: { path: string; sha256: string }[] } | null;
         if (approval?.status === "pending" && !decided.has(approval.id)) {
           decided.add(approval.id);
           const approved = typeof decision === "function" ? decision(approval) : decision;
@@ -616,6 +616,87 @@ console.log(wrap(process.argv.slice(2).join("|") + ":" + data.value));\n`;
   await f.reopen();
   const repeated = await f.request("conversation.chat.submit", verify); assert.ok(repeated.success && repeated.result.submissionId === first.result.submissionId);
   const stale = await f.request("conversation.chat.submit", { ...verify, requestId: randomUUID() }); assert.ok(!stale.success && stale.error.code === "WORKSPACE_NOT_AUTHORIZED");
+});
+
+test("fixed script profiles persist per directory and every selected run still needs fresh approval", { timeout: 45_000 }, async context => {
+  const f = await fixture(context);
+  if (!canCheckSource()) return;
+  const root = join(f.directory, "profiled-scripts"); await mkdir(root);
+  const source = "console.log('profiled-script-output:' + process.argv.slice(2).join('|'));";
+  await writeFile(join(root, "report.mjs"), source);
+  const opened = await f.request("workspace.open", { path: root }); assert.ok(opened.success);
+  const workspaceId = (opened.result.workspace as { id: string }).id;
+  const allowed = await f.request("conversation.workspace.authorize", { conversationId: f.conversation.id, workspaceId }); assert.ok(allowed.success);
+  const grantId = (allowed.result.grant as { id: string }).id;
+  const selection = { grantId, files: ["report.mjs"], entry: "report.mjs", args: ["v1"], format: "module" };
+  const optIn = () => ({ ...f.input("运行并保存固定脚本"), projectCommands: true, commandGrantId: grantId });
+  f.setTool("workspace_run_script", selection);
+  const saveRun = await f.request("conversation.chat.submit", optIn()); assert.ok(saveRun.success);
+  const savePending = await f.pendingScript();
+  const savedDecision = await f.request("conversation.workspace.command.decide", { conversationId: f.conversation.id, commandId: savePending.id,
+    approved: true, saveProfileName: " 生成报告 " }); assert.ok(savedDecision.success);
+  const savedProfile = (savedDecision.result as { profile: { id: string; name: string; entry: string; fileCount: number } }).profile;
+  assert.equal(savedProfile.name, "生成报告"); assert.equal(savedProfile.entry, "report.mjs"); assert.equal(savedProfile.fileCount, 1);
+  assert.equal((await f.settled(saveRun.result.submissionId)).status, "done");
+  let toolContent = ((f.calls.at(-1)?.messages as { role: string; content: string }[]).filter(message => message.role === "tool").at(-1)!).content;
+  assert.match(toolContent, /profiled-script-output:v1/);
+  let status = await f.request("conversation.chat.status", { conversationId: f.conversation.id }); assert.ok(status.success);
+  const profiles = (status.result as { scriptProfiles: { id: string; name: string; entry: string; args: string[]; format: string; fileCount: number }[] }).scriptProfiles;
+  assert.deepEqual(profiles.map(profile => ({ id: profile.id, name: profile.name, entry: profile.entry, args: profile.args, format: profile.format, fileCount: profile.fileCount })),
+    [{ id: savedProfile.id, name: "生成报告", entry: "report.mjs", args: ["v1"], format: "module", fileCount: 1 }]);
+  f.setTool("workspace_run_script_profile", { grantId });
+  const firstProfileRun = await f.request("conversation.chat.submit", { ...optIn(), scriptProfileId: savedProfile.id }); assert.ok(firstProfileRun.success);
+  const firstProfileApproval = await f.pendingScript();
+  assert.equal(firstProfileApproval.profileName, "生成报告"); assert.notEqual(firstProfileApproval.id, savePending.id);
+  assert.equal(firstProfileApproval.entry, "report.mjs"); assert.deepEqual(firstProfileApproval.args, ["v1"]);
+  assert.ok((await f.request("conversation.workspace.command.decide", { conversationId: f.conversation.id, commandId: firstProfileApproval.id, approved: true })).success);
+  assert.equal((await f.settled(firstProfileRun.result.submissionId)).status, "done");
+  const profileOutput = JSON.parse(((f.calls.at(-1)?.messages as { role: string; content: string }[]).filter(message => message.role === "tool").at(-1)!).content) as {
+    profile: { id: string; name: string }; entry: string; args: string[]; exitCode: number; diagnostic: string;
+  };
+  assert.deepEqual(profileOutput.profile, { id: savedProfile.id, name: "生成报告" });
+  assert.equal(profileOutput.entry, "report.mjs"); assert.deepEqual(profileOutput.args, ["v1"]); assert.equal(profileOutput.exitCode, 0);
+  assert.match(profileOutput.diagnostic, /profiled-script-output:v1/);
+  f.setTool("workspace_run_script", selection);
+  const duplicateRun = await f.request("conversation.chat.submit", optIn()); assert.ok(duplicateRun.success);
+  const duplicatePending = await f.pendingScript();
+  const duplicate = await f.request("conversation.workspace.command.decide", { conversationId: f.conversation.id, commandId: duplicatePending.id,
+    approved: true, saveProfileName: "生成报告" });
+  assert.ok(!duplicate.success && duplicate.error.code === "WORKSPACE_PROFILE_EXISTS");
+  const stillPending = await f.request("conversation.chat.status", { conversationId: f.conversation.id }); assert.ok(stillPending.success);
+  assert.equal(((stillPending.result as { scriptApproval: { id: string; status: string } }).scriptApproval).status, "pending");
+  assert.ok((await f.request("conversation.workspace.command.decide", { conversationId: f.conversation.id, commandId: duplicatePending.id, approved: true })).success);
+  assert.equal((await f.settled(duplicateRun.result.submissionId)).status, "done");
+  await f.reopen();
+  const reopenedWorkspace = await f.request("workspace.open", { path: root }); assert.ok(reopenedWorkspace.success);
+  const reauthorized = await f.request("conversation.workspace.authorize", { conversationId: f.conversation.id,
+    workspaceId: (reopenedWorkspace.result.workspace as { id: string }).id }); assert.ok(reauthorized.success);
+  const nextGrant = (reauthorized.result.grant as { id: string }).id;
+  status = await f.request("conversation.chat.status", { conversationId: f.conversation.id }); assert.ok(status.success);
+  assert.deepEqual(((status.result as { scriptProfiles: { id: string; name: string }[] }).scriptProfiles).map(profile => ({ id: profile.id, name: profile.name })),
+    [{ id: savedProfile.id, name: "生成报告" }]);
+  f.setTool("workspace_run_script_profile", { grantId: nextGrant });
+  const restoredRun = await f.request("conversation.chat.submit", { ...f.input("恢复后运行固定脚本"), projectCommands: true, commandGrantId: nextGrant,
+    scriptProfileId: savedProfile.id }); assert.ok(restoredRun.success);
+  const restoredApproval = await f.pendingScript(); assert.equal(restoredApproval.profileName, "生成报告");
+  assert.ok((await f.request("conversation.workspace.command.decide", { conversationId: f.conversation.id, commandId: restoredApproval.id, approved: true })).success);
+  assert.equal((await f.settled(restoredRun.result.submissionId)).status, "done");
+  toolContent = ((f.calls.at(-1)?.messages as { role: string; content: string }[]).filter(message => message.role === "tool").at(-1)!).content;
+  assert.match(toolContent, /profiled-script-output:v1/);
+  f.setTool("workspace_run_script_profile", { grantId: nextGrant });
+  const deletedRun = await f.request("conversation.chat.submit", { ...f.input("删除配置后阻止执行"), projectCommands: true, commandGrantId: nextGrant,
+    scriptProfileId: savedProfile.id }); assert.ok(deletedRun.success);
+  const deletedApproval = await f.pendingScript();
+  assert.ok((await f.request("conversation.workspace.command.profile.delete", { conversationId: f.conversation.id, profileId: savedProfile.id })).success);
+  assert.ok((await f.request("conversation.workspace.command.decide", { conversationId: f.conversation.id, commandId: deletedApproval.id, approved: true })).success);
+  assert.equal((await f.settled(deletedRun.result.submissionId)).status, "done");
+  toolContent = ((f.calls.at(-1)?.messages as { role: string; content: string }[]).filter(message => message.role === "tool").at(-1)!).content;
+  assert.equal(toolContent, "WORKSPACE_PROFILE_NOT_FOUND");
+  assert.equal(toolContent.includes("profiled-script-output:v1"), false, "deleting a selected profile while approval is pending prevents late output");
+  status = await f.request("conversation.chat.status", { conversationId: f.conversation.id }); assert.ok(status.success);
+  assert.deepEqual((status.result as { scriptProfiles: unknown[] }).scriptProfiles, []);
+  const removed = await f.request("conversation.chat.submit", { ...f.input("已删除配置不可运行"), projectCommands: true, commandGrantId: nextGrant,
+    scriptProfileId: savedProfile.id }); assert.ok(!removed.success && removed.error.code === "WORKSPACE_PROFILE_NOT_FOUND");
 });
 
 test("pending script approvals expire on revocation, abort and workspace close without executing snapshots", { timeout: 30_000 }, async context => {

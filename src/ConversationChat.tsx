@@ -11,6 +11,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { thinkingLabels, type ThinkingLevel } from "./thinking";
 
 type Provider = { id: string; name: string };
+type ScriptProfileSummary = { id: string; name: string; entry: string; args: string[]; format: "module" | "commonjs"; fileCount: number };
 type Model = { id: string; name: string; api: string; contextWindow?: number; maxTokens?: number; thinkingLevels?: ThinkingLevel[] };
 type Status = {
   running: boolean; latestEntryId: number | null; partialText: string;
@@ -31,13 +32,14 @@ type Status = {
   phase?: "waiting" | "thinking" | "responding" | "computing" | "reading" | "searching" | "checking" | "testing" | "scripting" | "analyzing" | "compacting" | "approval" | null;
   fileChange?: FileChange | null;
   scriptApproval?: ScriptApproval | null;
+  scriptProfiles?: ScriptProfileSummary[];
   workspace?: DirectoryState["workspace"];
   workspaceGrant?: DirectoryState["workspaceGrant"];
   partialThinking?: string;
   thinkingTruncated?: boolean;
 };
 export type FileContext = { grantId: string; files: string[] };
-type Input = { conversationId: number; requestId: string; providerId: string; modelId: string; content: string; thinkingLevel?: ThinkingLevel; sandbox?: boolean; analysis?: boolean; analysisCompute?: boolean; analysisRounds?: number; analysisTests?: boolean; analysisCommands?: boolean; analysisEdits?: boolean; analysisTestGrantId?: string; analysisCommandGrantId?: string; projectTests?: boolean; testGrantId?: string; projectCommands?: boolean; commandGrantId?: string; projectSkills?: boolean; skillGrantId?: string; toolRounds?: number; fileContext?: FileContext };
+type Input = { conversationId: number; requestId: string; providerId: string; modelId: string; content: string; thinkingLevel?: ThinkingLevel; sandbox?: boolean; analysis?: boolean; analysisCompute?: boolean; analysisRounds?: number; analysisTests?: boolean; analysisCommands?: boolean; analysisEdits?: boolean; analysisTestGrantId?: string; analysisCommandGrantId?: string; projectTests?: boolean; testGrantId?: string; projectCommands?: boolean; commandGrantId?: string; scriptProfileId?: string; projectSkills?: boolean; skillGrantId?: string; toolRounds?: number; fileContext?: FileContext };
 type CompactInput = { conversationId: number; requestId: string };
 export type ConversationDraft = { content: string; input: Input | null; compact?: CompactInput | null; fileContext?: FileContext | null };
 export type DraftUpdate =
@@ -70,10 +72,13 @@ function message(cause: unknown): string {
     WORKSPACE_CHANGED: "工作目录已变化，请重新授权并选择文件。",
     WORKSPACE_READ_FAILED: "引用文件读取失败，请检查文件是否仍然存在。",
     CHECK_UNAVAILABLE: "隔离测试或脚本需要可用的 Windows 桌面运行环境。",
+    WORKSPACE_PROFILE_NOT_FOUND: "固定脚本配置已删除或不属于当前目录，请重新选择。",
+    WORKSPACE_PROFILE_EXISTS: "该目录已有同名固定脚本配置，请换一个名称。",
+    WORKSPACE_PROFILE_LIMIT: "每个目录最多保存 8 个固定脚本配置，请先删除不用的配置。",
   };
   return (code && messages[code]) || "提交结果尚未确认，可重试同一请求，不会重复发送。";
 }
-const rejected = (cause: unknown) => typeof cause === "string" && /^(INVALID_PARAMS|MODEL_NOT_FOUND|PROVIDER_NOT_CONFIGURED|CHAT_UNSUPPORTED|THINKING_LEVEL_UNSUPPORTED|CONVERSATION_BUSY|CONVERSATION_NOT_FOUND|REQUEST_ID_CONFLICT|CHAT_NOT_RESUMABLE|CONTEXT_EMPTY|CREDENTIAL_STORE_UNAVAILABLE|WORKSPACE_NOT_AUTHORIZED|WORKSPACE_CONTEXT_TOO_LARGE|WORKSPACE_FILE_TOO_LARGE|WORKSPACE_FILE_UNSUPPORTED|WORKSPACE_FILE_CHANGED|WORKSPACE_PATH_DENIED|WORKSPACE_CHANGED|WORKSPACE_READ_FAILED|CHECK_UNAVAILABLE):/.test(cause);
+const rejected = (cause: unknown) => typeof cause === "string" && /^(INVALID_PARAMS|MODEL_NOT_FOUND|PROVIDER_NOT_CONFIGURED|CHAT_UNSUPPORTED|THINKING_LEVEL_UNSUPPORTED|CONVERSATION_BUSY|CONVERSATION_NOT_FOUND|REQUEST_ID_CONFLICT|CHAT_NOT_RESUMABLE|CONTEXT_EMPTY|CREDENTIAL_STORE_UNAVAILABLE|WORKSPACE_NOT_AUTHORIZED|WORKSPACE_CONTEXT_TOO_LARGE|WORKSPACE_FILE_TOO_LARGE|WORKSPACE_FILE_UNSUPPORTED|WORKSPACE_FILE_CHANGED|WORKSPACE_PATH_DENIED|WORKSPACE_CHANGED|WORKSPACE_READ_FAILED|CHECK_UNAVAILABLE|WORKSPACE_PROFILE_NOT_FOUND|WORKSPACE_PROFILE_EXISTS|WORKSPACE_PROFILE_LIMIT):/.test(cause);
 
 export default function ConversationChat({ conversationId, onEntriesChanged, catalogRevision = 0, draft, onDraftUpdate }: {
   conversationId: number; onEntriesChanged: () => void; catalogRevision?: number;
@@ -93,6 +98,7 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
   const [analysisEditGrantId, setAnalysisEditGrantId] = useState<string | null>(draft?.input?.analysisEdits ? draft.input.analysisTestGrantId ?? null : null);
   const [testGrantId, setTestGrantId] = useState<string | null>(draft?.input?.testGrantId ?? null);
   const [commandGrantId, setCommandGrantId] = useState<string | null>(draft?.input?.commandGrantId ?? null);
+  const [scriptProfileId, setScriptProfileId] = useState<string | null>(draft?.input?.scriptProfileId ?? null);
   const [skillGrantId, setSkillGrantId] = useState<string | null>(draft?.input?.skillGrantId ?? null);
   const [toolRounds, setToolRounds] = useState(draft?.input?.toolRounds ?? 3);
   const [modelsLoading, setModelsLoading] = useState(true);
@@ -190,6 +196,30 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
     return () => { active = false; clearTimeout(timer); };
   }, [conversationId]);
 
+  useEffect(() => {
+    if (scriptProfileId && !(status?.scriptProfiles ?? []).some(profile => profile.id === scriptProfileId)) setScriptProfileId(null);
+  }, [status?.scriptProfiles, scriptProfileId]);
+
+  async function deleteScriptProfile() {
+    if (working.current || !scriptProfileId || !status?.workspaceGrant) return;
+    const profileId = scriptProfileId;
+    working.current = true;
+    setAction("workspace");
+    setError("");
+    try {
+      await invoke("conversation_workspace_command_profile_delete", { input: { conversationId, profileId } });
+      if (mounted.current) {
+        setScriptProfileId(null);
+        setStatus(previous => previous ? { ...previous, scriptProfiles: (previous.scriptProfiles ?? []).filter(profile => profile.id !== profileId) } : previous);
+      }
+    } catch (cause: unknown) {
+      if (mounted.current) setError(message(cause));
+    } finally {
+      working.current = false;
+      if (mounted.current) setAction(null);
+    }
+  }
+
   async function send() {
     if (working.current || !status || status.running || modelsLoading || confirmReset || hasPendingReset || confirmCompact || hasPendingCompact) return;
     if (!pending.current && fileContext && fileContext.grantId !== status.workspaceGrant?.id) return;
@@ -203,7 +233,8 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
       ...(analysis && analysisCommandGrantId && analysisCommandGrantId === status.workspaceGrant?.id ? { analysisCommands: true, analysisCommandGrantId } : {}),
       ...(fileContext ? { fileContext } : {}),
       ...(testGrantId && testGrantId === status.workspaceGrant?.id ? { projectTests: true, testGrantId } : {}),
-      ...(commandGrantId && commandGrantId === status.workspaceGrant?.id ? { projectCommands: true, commandGrantId } : {}),
+      ...(commandGrantId && commandGrantId === status.workspaceGrant?.id ? { projectCommands: true, commandGrantId,
+        ...(scriptProfileId && (status.scriptProfiles ?? []).some(profile => profile.id === scriptProfileId) ? { scriptProfileId } : {}) } : {}),
       ...(skillGrantId && skillGrantId === status.workspaceGrant?.id ? { projectSkills: true, skillGrantId } : {}),
       ...(toolRounds !== 3 ? { toolRounds } : {}) };
     const input = pending.current;
@@ -382,6 +413,14 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
         <label className="appearance-checkbox" title="请求运行明确选择的 JS / TS 入口脚本快照；每次执行前需当前会话单独人工批准，固定离线 Node，不执行 Shell、npm、安装依赖或任意命令，不挂载正式项目。">
           <input type="checkbox" checked={Boolean(commandGrantId && commandGrantId === status?.workspaceGrant?.id)} disabled={disabled || !status?.workspaceGrant || !status.projectCommandsAvailable} onChange={event => setCommandGrantId(event.target.checked ? status?.workspaceGrant?.id ?? null : null)} />项目脚本
         </label>
+        {commandGrantId && commandGrantId === status?.workspaceGrant?.id && <label className="tool-rounds" title="选择本次消息允许助手请求运行的已保存固定脚本配置；每次执行仍会重新捕获快照并要求单独人工批准。">
+          固定配置
+          <select className="script-profile-select" aria-label="固定脚本配置" value={scriptProfileId ?? ""} disabled={disabled || !(status.scriptProfiles ?? []).length} onChange={event => setScriptProfileId(event.target.value || null)}>
+            <option value="">{(status.scriptProfiles ?? []).length ? "不使用固定配置" : "无已保存配置"}</option>
+            {(status.scriptProfiles ?? []).map(profile => <option key={profile.id} value={profile.id}>{profile.name} · {profile.entry}</option>)}
+          </select>
+        </label>}
+        {commandGrantId && commandGrantId === status?.workspaceGrant?.id && scriptProfileId && <button type="button" disabled={disabled} onClick={() => void deleteScriptProfile()}>删除配置</button>}
         <label className="appearance-checkbox" title="允许发现并按需读取已授权目录下 .agents/skills/<名称>/SKILL.md；内容会发送给模型，不授予工具权限或执行脚本。启用分析助手后可显式委派所选技能文档快照给独立助手。">
           <input type="checkbox" checked={Boolean(skillGrantId && skillGrantId === status?.workspaceGrant?.id)} disabled={disabled || !status?.workspaceGrant}
             onChange={event => setSkillGrantId(event.target.checked ? status?.workspaceGrant?.id ?? null : null)} />项目技能
@@ -435,7 +474,7 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
       <p className="muted">“允许助手测试”绑定当前目录授权，默认关闭。主助手显式选择最多 12 个 JS / TS / JSON 文件和其中最多 3 个测试入口，单文件 64 KiB、合计 128 KiB；子助手只能运行交付时固定的快照，不能选择新文件或修改代码。文件正文仅保存在原生子会话供隔离执行，不自动全部注入模型；结果与诊断会进入对话。同一条委派可同时附带普通文件快照与固定测试快照，分别沿用 16 KiB 任务与文件总额及测试 128 KiB 限额，仍需各自的同意项；子助手会同时收到文件正文与测试清单 / 工具，代码片段可放入任务文本。授权撤销阻止新的快照交付，已交付副本在停止任务前仍可测试；结果针对捕获版本，不表示当前项目通过验证。子助手默认三轮，可用“助手轮次”调整为 1～8 轮，不安装依赖或执行项目命令；更换授权或重进会话需重新勾选。</p>
       <p className="muted">“允许助手脚本”绑定当前目录授权，默认关闭，可与“允许助手测试”分别启用。主助手可显式委派一个 JS / TS 入口脚本及最多 12 个本地导入 / 数据文件快照，入口不能是 .test 文件，参数最多 8 个、每个 200 字符、合计 1000 字符；子助手只能用无参数的 snapshot_run_script 请求并运行交付时固定的入口、参数和文件，用 snapshot_script_read 读取固定源码行窗口，不能改变入口、追加文件或传参。每次运行都需要在当前会话中单独人工批准，批准窗口展示固定入口、参数、源码与哈希；拒绝、停止或撤销授权会阻止执行，一次批准不会授权后续调用。执行沿用同时最多两个任务、3 秒、256 MiB Job、64 MiB 堆、离线且无写入 / 子进程 / Worker / 插件 / 网络的隔离环境，不挂载正式目录，不执行 Shell、npm、安装依赖或任意命令；结果只针对捕获版本，撤销授权阻止新的快照交付，已交付副本在恢复时继续使用且已保存结果不重复执行。子助手默认三轮，可用“助手轮次”调整；更换授权或重进会话需重新勾选。</p>
       <p className="muted">开启“项目技能”后，助手可发现 .agents/skills 下的技能名称，再按需读取 SKILL.md 及同一技能 references 下指定的非隐藏文本说明（md / txt / json / yaml / yml / csv，每份限 16 KiB）。名称限 64 个英文字母、数字、连字符或下划线，首字符为字母或数字。一次最多检查 20 个候选目录，达到上限会提示。不自动载入全部引用文件、安装依赖或执行脚本。载入内容进入对话并发送给模型，撤销权限不删除已有副本；重进会话或重新授权后需重新勾选。同时开启“分析助手”后，可显式委派最多 8 份已选技能文档快照，并可与文件快照、测试快照或两者一起委派；子助手只能按需读取这些已交付内容，不能发现或读取其他技能，也不获得目录权限；正文保存在子会话，结果附捕获路径与哈希。</p>
-      <p className="muted">勾选“项目脚本”后，助手可请求运行一个明确选择的 JS / TS 入口脚本快照，并附带最多 12 个本地导入 / 数据文件。入口必须是所选文件之一，不能是 .test 测试入口；参数最多 8 个、每个 200 字符、合计 1000 字符。每次执行前都会弹出单独的人工审批，展示入口、参数、捕获源码与文件哈希；只有批准后才执行一次，拒绝、参数或源文件变化、撤销授权都会阻止执行。固定离线 Node 执行，不读取项目 package.json，不执行 Shell、npm、安装依赖或任意可执行文件，也不挂载正式项目；.js / .ts 按所选 module / commonjs 运行，.mjs / .mts 与 .cjs / .cts 固定格式。沿用 3 秒、256 MiB Job 与 64 MiB 堆限制，写文件、子进程、Worker、插件与网络被拒绝，输出与退出码保持纯文本并最多保留 12 KiB。此功能不等于带依赖项目构建或完整 Shell 命令执行；源文件变化或撤销授权时不返回过期输出，重新进入会话或更换授权需重新勾选。</p>
+      <p className="muted">勾选“项目脚本”后，助手可请求运行一个明确选择的 JS / TS 入口脚本快照，并附带最多 12 个本地导入 / 数据文件。入口必须是所选文件之一，不能是 .test 测试入口；参数最多 8 个、每个 200 字符、合计 1000 字符。每次执行前都会弹出单独的人工审批，展示入口、参数、捕获源码与文件哈希；只有批准后才执行一次，拒绝、参数或源文件变化、撤销授权都会阻止执行。批准时可选择把当前入口、文件清单、参数与格式保存为本目录的固定脚本配置（最多 8 个，不保存源码）；发送下一条消息时选择一个配置后，助手只能通过 workspace_run_script_profile 请求运行该固定选择，仍会重新捕获当前文件并要求新的人工批准，可随时删除配置。固定离线 Node 执行，不读取项目 package.json，不执行 Shell、npm、安装依赖或任意可执行文件，也不挂载正式项目；.js / .ts 按所选 module / commonjs 运行，.mjs / .mts 与 .cjs / .cts 固定格式。沿用 3 秒、256 MiB Job 与 64 MiB 堆限制，写文件、子进程、Worker、插件与网络被拒绝，输出与退出码保持纯文本并最多保留 12 KiB。此功能不等于带依赖项目构建或完整 Shell 命令执行；源文件变化或撤销授权时不返回过期输出，重新进入会话或更换授权需重新勾选。</p>
       <p className="muted">“允许助手提案”需先启用助手测试，默认关闭。独立助手只能对捕获的 JS / TS 源码提出一处或最多八处同时精确替换，或在已有捕获源码的目录中建议新建一个 JS / TS 文件，不能修改测试入口或提议新目录；每处替换前后、新建内容各限 4000 字符，建议合计限 16 KiB，候选文件总数仍限 12 个 / 128 KiB。主助手转交修改建议时保留原文件哈希，版本变化会拒绝套用；新建建议转交 workspace_propose_create，附测试时把新路径加入原测试文件列表，同名路径已存在时拒绝。写入仍需现有差异审批；主助手另行开启“隔离测试”后，可在审批弹窗测试修改或新建提案。空参数快照测试仍使用原始内容；传入建议时只在固定副本中同时应用替换或临时加入新文件，不改变原快照、snapshot_read 或项目文件。候选内容哈希与建议匹配时才把测试结果关联到当前建议。</p>
       <p className="muted">生成期间退出后，未完成请求会在重启时恢复，可能再次调用模型；需要结束时请先停止生成。</p>
 </div></details>
