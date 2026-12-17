@@ -57,7 +57,7 @@ function modelText(value: unknown): string | null {
     const record: Record<string, unknown> = item;
     if (record.role !== "user" && record.role !== "assistant" && record.role !== "toolResult") continue;
     if (record.stopReason === "error") { text.push("模型请求失败，请检查凭据、模型权限或网络。"); continue; }
-    if (record.role === "toolResult" && ["update_plan", "agent_analyze", "skill_list", "skill_read", "workspace_list", "workspace_read", "workspace_search", "workspace_manifest", "workspace_propose_edit", "workspace_propose_create", "workspace_propose_batch", "workspace_check", "workspace_test", "workspace_run_script", "workspace_run_script_profile"].includes(String(record.toolName)) && Array.isArray(record.content)) {
+    if (record.role === "toolResult" && ["update_plan", "agent_analyze", "skill_list", "skill_read", "workspace_list", "workspace_read", "workspace_search", "workspace_manifest", "workspace_lockfile", "workspace_propose_edit", "workspace_propose_create", "workspace_propose_batch", "workspace_check", "workspace_test", "workspace_run_script", "workspace_run_script_profile"].includes(String(record.toolName)) && Array.isArray(record.content)) {
       const raw = record.content.filter(part => part?.type === "text").map(part => part.text).join("\n");
       if (record.toolName === "update_plan" && ["PLAN_STALE", "PLAN_UNAVAILABLE", "PLAN_FAILED", "INVALID_PARAMS"].includes(raw)) {
         text.push(raw === "PLAN_STALE" ? "计划已变化，旧更新未覆盖当前步骤。" : "计划未更新，请检查任务步骤或稍后重试。"); continue;
@@ -67,6 +67,10 @@ function modelText(value: unknown): string | null {
       }
       if (record.toolName === "workspace_manifest") {
         const errors: Record<string, string> = { WORKSPACE_MANIFEST_UNAVAILABLE: "无法读取当前授权目录中的 package.json，请确认文件存在且未变化。", WORKSPACE_MANIFEST_INVALID: "package.json 不是有效的 JSON 对象。", WORKSPACE_NOT_AUTHORIZED: "目录授权已失效，请重新授权后发送。" };
+        if (errors[raw]) { text.push(errors[raw]); continue; }
+      }
+      if (record.toolName === "workspace_lockfile") {
+        const errors: Record<string, string> = { WORKSPACE_LOCKFILE_UNAVAILABLE: "无法读取所选锁文件，请确认文件位于授权目录根目录且未变化。", WORKSPACE_FILE_TOO_LARGE: "锁文件超过 2 MiB，暂不能生成指纹。", WORKSPACE_NOT_AUTHORIZED: "目录授权已失效，请重新授权后发送。" };
         if (errors[raw]) { text.push(errors[raw]); continue; }
       }
       if (record.toolName === "workspace_run_script" || record.toolName === "workspace_run_script_profile") {
@@ -178,6 +182,11 @@ function modelText(value: unknown): string | null {
               `\n依赖：dependencies ${counts.dependencies ?? 0} · devDependencies ${counts.devDependencies ?? 0} · peerDependencies ${counts.peerDependencies ?? 0} · optionalDependencies ${counts.optionalDependencies ?? 0}` +
               (typeof manifest.sha256 === "string" ? `\npackage.json · ${manifest.sha256}` : "")); continue;
           }
+          if (record.toolName === "workspace_lockfile" && typeof value.path === "string" && typeof value.sha256 === "string") {
+            text.push(`锁文件指纹：${value.path}${typeof value.format === "string" ? `（${value.format}）` : ""}` +
+              (typeof value.bytes === "number" ? `\n大小：${value.bytes} B` : "") + (typeof value.lines === "number" ? ` · ${value.lines} 行` : "") +
+              `\nSHA-256：${value.sha256}`); continue;
+          }
           if (record.toolName === "workspace_search" && Array.isArray(value.matches)) {
             const matches = value.matches.flatMap(match => match && typeof match.path === "string" && Number.isInteger(match.line) && match.line > 0 && typeof match.text === "string"
               ? [match.path + ":" + match.line + ": " + match.text + (match.truncated ? " …" : "")] : []);
@@ -229,7 +238,7 @@ function toolCalls(value: unknown): { code: string; language: string }[] {
   return value.flatMap(message => message?.role === "assistant" && Array.isArray(message.content)
     ? message.content.flatMap((part: unknown) => {
       if (!part || typeof part !== "object" || !("type" in part) || part.type !== "toolCall" ||
-        !("name" in part) || !["codemode", "python", "update_plan", "agent_analyze", "skill_list", "skill_read", "workspace_list", "workspace_read", "workspace_search", "workspace_manifest", "workspace_propose_edit", "workspace_propose_create", "workspace_propose_batch", "workspace_check", "workspace_test", "workspace_run_script", "workspace_run_script_profile"].includes(String(part.name)) || !("arguments" in part)) return [];
+        !("name" in part) || !["codemode", "python", "update_plan", "agent_analyze", "skill_list", "skill_read", "workspace_list", "workspace_read", "workspace_search", "workspace_manifest", "workspace_lockfile", "workspace_propose_edit", "workspace_propose_create", "workspace_propose_batch", "workspace_check", "workspace_test", "workspace_run_script", "workspace_run_script_profile"].includes(String(part.name)) || !("arguments" in part)) return [];
       const args = part.arguments;
       if (part.name === "skill_list") return [{ code: ".agents/skills", language: "发现项目技能" }];
       if (part.name === "skill_read") {
@@ -274,6 +283,9 @@ function toolCalls(value: unknown): { code: string; language: string }[] {
           (references.length ? "\n\n技能快照：\n" + references.join("\n") : ""), language }] : [];
       }
       if (part.name === "workspace_manifest") return [{ code: "package.json", language: "项目清单" }];
+      if (part.name === "workspace_lockfile") {
+        return args && typeof args === "object" && "path" in args && typeof args.path === "string" ? [{ code: args.path, language: "锁文件指纹" }] : [];
+      }
       if (part.name === "workspace_search") {
         return args && typeof args === "object" && "query" in args && typeof args.query === "string" && (!("path" in args) || typeof args.path === "string")
           ? [{ code: (("path" in args && args.path) || "/") + "\n" + args.query, language: "搜索文本" }] : [];

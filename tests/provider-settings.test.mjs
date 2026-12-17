@@ -1618,6 +1618,8 @@ test("目录搜索展示路径行号和进度，提示不完整结果并保持�
       { id: 4, kind: 'pi.assistant', data: null, model: [{ role: 'assistant', content: [{ type: 'toolCall', name: 'workspace_search', arguments: { query: 'root-query' } }], stopReason: 'toolUse' }] },
       { id: 5, kind: 'pi.assistant', data: null, model: [{ role: 'assistant', content: [{ type: 'toolCall', name: 'workspace_manifest', arguments: { grantId: 'grant-1' } }], stopReason: 'toolUse' }] },
       { id: 6, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'workspace_manifest', content: [{ type: 'text', text: JSON.stringify({ name: 'dependency-project', version: '1.2.3', packageManager: 'pnpm@10.0.0', type: 'module', nodeEngine: '>=20.0.0', lockfiles: ['package-lock.json', 'pnpm-lock.yaml'], scripts: ['build', 'test'], scriptCount: 2, dependencyCounts: { dependencies: 1, devDependencies: 2, peerDependencies: 1, optionalDependencies: 0 }, manifest: { path: 'package.json', sha256: 'a'.repeat(64), bytes: 512 } }) }] }] },
+      { id: 7, kind: 'pi.assistant', data: null, model: [{ role: 'assistant', content: [{ type: 'toolCall', name: 'workspace_lockfile', arguments: { grantId: 'grant-1', path: 'package-lock.json' } }], stopReason: 'toolUse' }] },
+      { id: 8, kind: 'pi.tool-result', data: null, model: [{ role: 'toolResult', toolName: 'workspace_lockfile', content: [{ type: 'text', text: JSON.stringify({ path: 'package-lock.json', format: 'npm', bytes: 102405, lines: 3, sha256: 'b'.repeat(64) }) }] }] },
     ];
     Object.assign(window.fixture.statuses[1], { running: true, phase: 'searching' });
   });
@@ -1635,9 +1637,13 @@ test("目录搜索展示路径行号和进度，提示不完整结果并保持�
   assert.match(await transcript.innerText(), /脚本：build、test（共 2 个）/);
   assert.match(await transcript.innerText(), /依赖：dependencies 1 · devDependencies 2 · peerDependencies 1 · optionalDependencies 0/);
   assert.match(await transcript.innerText(), /package\.json · a{64}/);
+  assert.match(await transcript.innerText(), /锁文件指纹：package-lock\.json（npm）/);
+  assert.match(await transcript.innerText(), /大小：102405 B · 3 行/); assert.match(await transcript.innerText(), /SHA-256：b{64}/);
   assert.equal(await transcript.locator('img').count(), 0);
+  await transcript.getByText('锁文件指纹', { exact: true }).click();
+  assert.equal(await transcript.locator('.chat-notes pre').last().innerText(), 'package-lock.json');
   await transcript.getByText('项目清单', { exact: true }).click();
-  assert.equal(await transcript.locator('.chat-notes pre').last().innerText(), 'package.json');
+  await page.waitForFunction(() => [...document.querySelectorAll('.chat-notes pre')].some(item => item.textContent === 'package.json'));
   await transcript.getByText('搜索文本', { exact: false }).first().click();
   assert.match(await transcript.innerText(), /needle/);
   await transcript.getByText('搜索文本', { exact: true }).last().click();

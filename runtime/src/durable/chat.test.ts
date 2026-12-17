@@ -119,7 +119,7 @@ async function fixture(context: TestContext) {
     finishThinking() { finishThinking(); },
     setScript(code: string, repeat = false, tool: "codemode" | "python" = "codemode") { script = code; repeatScript = repeat; scriptRounds = Infinity; scriptTool = tool; toolArguments = null; },
     setScriptRounds(code: string, rounds: number) { script = code; repeatScript = true; scriptRounds = rounds; scriptTool = "codemode"; toolArguments = null; },
-    setTool(name: "update_plan" | "agent_analyze" | "skill_list" | "skill_read" | "workspace_list" | "workspace_read" | "workspace_search" | "workspace_manifest" | "workspace_propose_edit" | "workspace_propose_create" | "workspace_propose_batch" | "workspace_check" | "workspace_test" | "workspace_run_script" | "workspace_run_script_profile" | "snapshot_run_script" | "snapshot_script_read", args: Record<string, unknown>, repeat = false) { script = ""; repeatScript = repeat; scriptRounds = Infinity; scriptTool = name; toolArguments = args; },
+    setTool(name: "update_plan" | "agent_analyze" | "skill_list" | "skill_read" | "workspace_list" | "workspace_read" | "workspace_search" | "workspace_manifest" | "workspace_lockfile" | "workspace_propose_edit" | "workspace_propose_create" | "workspace_propose_batch" | "workspace_check" | "workspace_test" | "workspace_run_script" | "workspace_run_script_profile" | "snapshot_run_script" | "snapshot_script_read", args: Record<string, unknown>, repeat = false) { script = ""; repeatScript = repeat; scriptRounds = Infinity; scriptTool = name; toolArguments = args; },
     setTools(tools: typeof toolSequence) { toolSequence.splice(0, toolSequence.length, ...tools); script = null; },
     async pendingChange() {
       const deadline = Date.now() + 5000;
@@ -2558,7 +2558,8 @@ test("workspace manifest returns bounded dependency summary without commands, ve
   });
   await writeFile(join(root, "package.json"), manifest);
   await writeFile(join(root, "pnpm-lock.yaml"), "lockfileVersion: '9.0'\n");
-  await writeFile(join(root, "package-lock.json"), "{}\n");
+  const lockfileText = "{\n" + " ".repeat(100 * 1024) + "}\n";
+  await writeFile(join(root, "package-lock.json"), lockfileText);
   const chosen = await f.request("workspace.open", { path: root }); assert.ok(chosen.success);
   const authorized = await f.request("conversation.workspace.authorize", { conversationId: f.conversation.id, workspaceId: (chosen.result.workspace as { id: string }).id });
   assert.ok(authorized.success);
@@ -2575,6 +2576,18 @@ test("workspace manifest returns bounded dependency summary without commands, ve
   assert.deepEqual({ name: summary.name, version: summary.version, packageManager: summary.packageManager, type: summary.type, nodeEngine: summary.nodeEngine, private: summary.private, workspaces: summary.workspaces },
     { name: "dependency-project", version: "1.2.3", packageManager: "pnpm@10.0.0", type: "module", nodeEngine: ">=20.0.0", private: true, workspaces: true });
   assert.deepEqual(summary.lockfiles, ["package-lock.json", "pnpm-lock.yaml"]);
+  async function runLockfile(path: string) {
+    f.setTool("workspace_lockfile", { grantId, path });
+    const submitted = await f.request("conversation.chat.submit", f.input("检查锁文件指纹"));
+    assert.ok(submitted.success); assert.equal((await f.settled(submitted.result.submissionId)).status, "done");
+    const messages = f.calls.at(-1)?.messages as { role: string; content: string }[];
+    return [...messages].reverse().find(message => message.role === "tool")?.content ?? "";
+  }
+  const lockfile = JSON.parse(await runLockfile("package-lock.json")) as { path: string; format: string; bytes: number; lines: number; sha256: string };
+  assert.deepEqual(lockfile, { path: "package-lock.json", format: "npm", bytes: Buffer.byteLength(lockfileText, "utf8"), lines: 2,
+    sha256: createHash("sha256").update(lockfileText).digest("hex") });
+  await writeFile(join(root, "package-lock.json"), lockfileText + "\n");
+  assert.equal(JSON.parse(await runLockfile("package-lock.json")).sha256, createHash("sha256").update(lockfileText + "\n").digest("hex"));
   assert.deepEqual(summary.scripts, ["build", "test"]); assert.equal(summary.scriptCount, 2);
   assert.deepEqual(summary.dependencyCounts, { dependencies: 1, devDependencies: 2, peerDependencies: 1, optionalDependencies: 0 });
   assert.equal(summary.manifest.path, "package.json"); assert.equal(summary.manifest.sha256, createHash("sha256").update(manifest).digest("hex"));
@@ -2586,6 +2599,8 @@ test("workspace manifest returns bounded dependency summary without commands, ve
   assert.equal(await runManifest(), "WORKSPACE_MANIFEST_INVALID");
   await rm(join(root, "package.json"));
   assert.equal(await runManifest(), "WORKSPACE_MANIFEST_UNAVAILABLE");
+  await rm(join(root, "package-lock.json"));
+  assert.equal(await runLockfile("package-lock.json"), "WORKSPACE_LOCKFILE_UNAVAILABLE");
 });
 
 test("syntax checking keeps directory grants and path boundaries and never falls back to host execution", { timeout: 30_000 }, async context => {

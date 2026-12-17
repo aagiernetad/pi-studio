@@ -56,6 +56,7 @@ const Run = runSelection.safeExtend({ grantId: z.uuid() });
 const ProfileRun = z.object({ grantId: z.uuid() }).strict();
 const Search = z.object({ grantId: z.uuid(), path: z.string().max(1024).default(""), query: z.string().min(1).max(200).refine(value => value.trim().length > 0 && !/[\x00-\x1f\x7f]/.test(value)), caseSensitive: z.boolean().default(false) }).strict();
 const Manifest = z.object({ grantId: z.uuid() }).strict();
+const Lockfile = z.object({ grantId: z.uuid(), path: z.enum(["package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb"]) }).strict();
 const visiblePath = (path: string) => !path.split("/").some(part => part.startsWith("."));
 const searchExcluded = new Set(["node_modules", "target", "dist", "build", "coverage", "vendor"]);
 
@@ -273,6 +274,27 @@ export function createWorkspaceTools(workspace: ReturnType<typeof createWorkspac
         } catch (cause) {
           context.abortSignal?.throwIfAborted();
           const code = cause instanceof RuntimeApplicationError ? cause.code : cause instanceof z.ZodError ? "INVALID_PARAMS" : "WORKSPACE_MANIFEST_UNAVAILABLE";
+          return { isError: true, output: [{ type: "text", text: code }] };
+        }
+      },
+    }), defineTool({
+      name: "workspace_lockfile",
+      description: "Fingerprint ONE root lockfile selected by exact name (package-lock.json, pnpm-lock.yaml, yarn.lock, bun.lock or bun.lockb) in the authorized directory. Returns only the lockfile path, format name, byte size, line count and SHA-256; it streams bytes for hashing without returning lockfile content. Max 2 MiB. It does not parse or install dependencies, read node_modules, run package managers/scripts/builds, or prove the dependency tree is installed. Use with workspace_manifest as read-only evidence for a future approval; dependency builds remain unavailable.",
+      parameters: z.toJSONSchema(Lockfile, { target: "draft-7", io: "input" }),
+      callers: ["model"], replay: "safe", executionMode: "sequential",
+      outputLimits: { maxBytes: 4096, maxLines: 40 },
+      async execute(args, api, context) {
+        try {
+          const input = Lockfile.parse(args);
+          const signal = context.abortSignal ?? new AbortController().signal;
+          const grant = workspace.authorized(api.conversationId, input.grantId, signal);
+          const result = await workspace.digest({ workspaceId: grant.workspaceId, path: input.path }, signal);
+          const format = input.path === "package-lock.json" ? "npm" : input.path === "pnpm-lock.yaml" ? "pnpm" : input.path === "yarn.lock" ? "yarn" : "bun";
+          workspace.authorized(api.conversationId, input.grantId, signal);
+          return { output: [{ type: "text", text: JSON.stringify({ path: input.path, format, bytes: result.bytes, lines: result.lines, sha256: result.sha256 }) }] };
+        } catch (cause) {
+          context.abortSignal?.throwIfAborted();
+          const code = cause instanceof RuntimeApplicationError ? cause.code : cause instanceof z.ZodError ? "INVALID_PARAMS" : "WORKSPACE_LOCKFILE_UNAVAILABLE";
           return { isError: true, output: [{ type: "text", text: code }] };
         }
       },

@@ -202,6 +202,37 @@ export function createWorkspace() {
     const file = await readVerified(input, signal);
     return { workspaceId: file.workspaceId, path: file.path, name: file.name, bytes: file.bytes, text: file.text };
   }
+  async function digest(input: unknown, signal: AbortSignal, maxBytes = 2 * 1024 * 1024) {
+    const { workspaceId, path } = parse(Location, input);
+    const workspace = current(workspaceId, signal);
+    if (!path) fail("WORKSPACE_FILE_UNSUPPORTED");
+    const { target, info } = await resolve(workspace, path, signal);
+    if (!info.isFile()) fail("WORKSPACE_FILE_UNSUPPORTED");
+    if (info.size > BigInt(maxBytes)) fail("WORKSPACE_FILE_TOO_LARGE");
+    const handle = await open(target, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+    try {
+      const opened = await handle.stat({ bigint: true });
+      const checked = await resolve(workspace, path, signal);
+      if (!opened.isFile() || !same(opened, info) || !same(opened, checked.info)) fail("WORKSPACE_PATH_DENIED");
+      const hash = createHash("sha256");
+      const buffer = Buffer.alloc(64 * 1024);
+      let bytes = 0, newlines = 0, last = -1;
+      while (true) {
+        current(workspaceId, signal);
+        const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
+        if (!bytesRead) break;
+        bytes += bytesRead;
+        if (bytes > maxBytes) fail("WORKSPACE_FILE_TOO_LARGE");
+        hash.update(buffer.subarray(0, bytesRead));
+        for (let index = 0; index < bytesRead; index++) if (buffer[index] === 10) newlines++;
+        last = buffer[bytesRead - 1]!;
+      }
+      const final = await resolve(workspace, path, signal);
+      const after = await handle.stat({ bigint: true });
+      if (!unchanged(opened, final.info) || !unchanged(opened, after)) fail("WORKSPACE_FILE_CHANGED");
+      return { workspaceId, path, name: basename(path), bytes, sha256: hash.digest("hex"), lines: bytes === 0 ? 0 : newlines + (last === 10 ? 0 : 1) };
+    } finally { await handle.close(); }
+  }
   function authorization(conversationId: number) {
     const grant = grants.get(conversationId);
     return grant && selected?.id === grant.workspaceId ? { ...grant, name: publicWorkspace()!.name } : null;
@@ -413,7 +444,7 @@ export function createWorkspace() {
     return openChange(conversationId, grant, prepared, input.test, false, signal);
   }
   return {
-    state, choose, close, list, read, authorization, authorized, propose, proposeBatch, changeState, requestRunApproval,
+    state, choose, close, list, read, digest, authorization, authorized, propose, proposeBatch, changeState, requestRunApproval,
     runApprovalState,
     profileKey() {
       if (!selected) return null;
