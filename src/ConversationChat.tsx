@@ -12,6 +12,7 @@ import { thinkingLabels, type ThinkingLevel } from "./thinking";
 
 type Provider = { id: string; name: string };
 type ScriptProfileSummary = { id: string; name: string; entry: string; args: string[]; format: "module" | "commonjs"; files: string[]; fileCount: number };
+type ScriptProfileCheck = { files: { path: string; sha256: string; bytes: number }[] };
 type Model = { id: string; name: string; api: string; contextWindow?: number; maxTokens?: number; thinkingLevels?: ThinkingLevel[] };
 type Status = {
   running: boolean; latestEntryId: number | null; partialText: string;
@@ -101,6 +102,8 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
   const [scriptProfileId, setScriptProfileId] = useState<string | null>(draft?.input?.scriptProfileId ?? null);
   const [scriptProfileRename, setScriptProfileRename] = useState("");
   const [scriptProfileDetails, setScriptProfileDetails] = useState(false);
+  const [scriptProfileCheck, setScriptProfileCheck] = useState<ScriptProfileCheck | null>(null);
+  const [scriptProfileCheckError, setScriptProfileCheckError] = useState("");
   const [skillGrantId, setSkillGrantId] = useState<string | null>(draft?.input?.skillGrantId ?? null);
   const [toolRounds, setToolRounds] = useState(draft?.input?.toolRounds ?? 3);
   const [modelsLoading, setModelsLoading] = useState(true);
@@ -207,6 +210,8 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
   useEffect(() => {
     setScriptProfileRename(selectedScriptProfile?.name ?? "");
     setScriptProfileDetails(false);
+    setScriptProfileCheck(null);
+    setScriptProfileCheckError("");
   }, [scriptProfileId, selectedScriptProfile?.id]);
 
   async function renameScriptProfile() {
@@ -224,6 +229,23 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
       }
     } catch (cause: unknown) {
       if (mounted.current) setError(message(cause));
+    } finally {
+      working.current = false;
+      if (mounted.current) setAction(null);
+    }
+  }
+
+  async function checkScriptProfile() {
+    if (working.current || !selectedScriptProfile || !status?.workspaceGrant) return;
+    working.current = true;
+    setAction("workspace");
+    setScriptProfileCheck(null);
+    setScriptProfileCheckError("");
+    try {
+      const result = await invoke<ScriptProfileCheck>("conversation_workspace_command_profile_check", { input: { conversationId, profileId: selectedScriptProfile.id } });
+      if (mounted.current) setScriptProfileCheck(result);
+    } catch (cause: unknown) {
+      if (mounted.current) setScriptProfileCheckError(message(cause));
     } finally {
       working.current = false;
       if (mounted.current) setAction(null);
@@ -521,7 +543,15 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
           <p>文件清单（运行时重新捕获当前内容）：</p>
           <pre className="transcript-content" aria-label="固定配置文件清单">{selectedScriptProfile.files.join("\n")}</pre>
           <p className="muted">配置不保存源码快照或哈希；每次运行仍会重新读取这些文件、展示捕获源码与哈希，并要求单独人工批准。查看配置不会执行脚本。</p>
-          <div className="provider-actions"><button type="button" className="primary" onClick={() => setScriptProfileDetails(false)}>关闭</button></div>
+          <div className="provider-actions">
+            <button type="button" disabled={action !== null} onClick={() => void checkScriptProfile()}>{action === "workspace" ? "正在检查..." : "检查当前文件"}</button>
+            <button type="button" className="primary" onClick={() => setScriptProfileDetails(false)}>关闭</button>
+          </div>
+          {scriptProfileCheck && <div className="script-profile-check" aria-label="固定配置当前文件">
+            <p>当前文件快照（仅本次检查，不发送给模型）：</p>
+            <pre className="transcript-content">{scriptProfileCheck.files.map(file => `${file.path} · ${file.bytes} B · ${file.sha256}`).join("\n")}</pre>
+          </div>}
+          {scriptProfileCheckError && <p className="error" role="alert">{scriptProfileCheckError}</p>}
         </section>
       </div>}
       {confirmReset && <div className="result" role="group" aria-label="确认开始新上下文">

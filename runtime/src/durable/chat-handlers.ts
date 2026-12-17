@@ -194,6 +194,18 @@ export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: Dur
     context.emit("conversation.workspace.changed", { conversationId: conversation.id });
     return { profile: publicScriptProfile(profile) };
   });
+  registry.register("conversation.workspace.command.profile.check", async (request, context) => {
+    const input = params(ProfileParams, request.params);
+    const conversation = await visible(input.conversationId);
+    const workspaceKey = host.workspace.profileKey();
+    if (!workspaceKey) throw new RuntimeApplicationError("WORKSPACE_CHANGED", "Workspace selection changed.");
+    const grant = host.workspace.authorization(conversation.id);
+    if (!grant) throw new RuntimeApplicationError("WORKSPACE_NOT_AUTHORIZED", "Authorize this directory before checking a fixed script profile.");
+    const profile = await host.harness.commit(tx => readScriptProfile(tx, workspaceKey, input.profileId), BACKGROUND_CONTEXT);
+    if (!profile) throw new RuntimeApplicationError("WORKSPACE_PROFILE_NOT_FOUND", "Fixed script profile is unavailable for this directory.");
+    const files = await captureWorkspaceFiles(host.workspace, conversation.id, grant.id, profile.files, context.signal, 128 * 1024);
+    return { profile: publicScriptProfile(profile), files: files.map(file => ({ path: file.path, sha256: file.sha256, bytes: Buffer.byteLength(file.text, "utf8") })) };
+  });
   registry.register("conversation.chat.submit", async (request, context) => {
     const input = params(SubmitParams, request.params);
     const conversation = await visible(input.conversationId);

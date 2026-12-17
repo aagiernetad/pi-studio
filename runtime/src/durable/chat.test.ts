@@ -706,6 +706,8 @@ test("fixed script profiles persist per directory and every selected run still n
   assert.deepEqual(new Map(((status.result as { scriptProfiles: { id: string; name: string }[] }).scriptProfiles).map(profile => [profile.id, profile.name])),
     new Map([[savedProfile.id, "日报生成"], [copiedProfile.id, "报告副本"]]));
   assert.ok((await f.request("conversation.workspace.command.profile.delete", { conversationId: f.conversation.id, profileId: copiedProfile.id })).success);
+  const checked = await f.request("conversation.workspace.command.profile.check", { conversationId: f.conversation.id, profileId: savedProfile.id }); assert.ok(checked.success);
+  assert.deepEqual(checked.result.files, [{ path: "report.mjs", sha256: createHash("sha256").update(source).digest("hex"), bytes: Buffer.byteLength(source, "utf8") }]);
   f.setTool("workspace_run_script_profile", { grantId: nextGrant });
   const deletedRun = await f.request("conversation.chat.submit", { ...f.input("删除配置后阻止执行"), projectCommands: true, commandGrantId: nextGrant,
     scriptProfileId: savedProfile.id }); assert.ok(deletedRun.success);
@@ -722,6 +724,8 @@ test("fixed script profiles persist per directory and every selected run still n
     scriptProfileId: savedProfile.id }); assert.ok(!removed.success && removed.error.code === "WORKSPACE_PROFILE_NOT_FOUND");
   const removedRename = await f.request("conversation.workspace.command.profile.rename", { conversationId: f.conversation.id, profileId: savedProfile.id,
     name: "新名称" }); assert.ok(!removedRename.success && removedRename.error.code === "WORKSPACE_PROFILE_NOT_FOUND");
+  const removedCheck = await f.request("conversation.workspace.command.profile.check", { conversationId: f.conversation.id, profileId: savedProfile.id });
+  assert.ok(!removedCheck.success && removedCheck.error.code === "WORKSPACE_PROFILE_NOT_FOUND");
 });
 
 test("replacing a fixed script profile creates a new id and invalidates the old selection", { timeout: 30_000 }, async context => {

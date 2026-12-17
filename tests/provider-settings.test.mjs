@@ -208,6 +208,12 @@ async function fixture(run, withChat = false) {
             current.name = args.input.name;
             return { profile: structuredClone(current) };
           }
+          if (command === "conversation_workspace_command_profile_check") {
+            state.profileCheckArgs ??= []; state.profileCheckArgs.push(structuredClone(args.input));
+            const current = (state.scriptProfiles ?? []).find(profile => profile.id === args.input.profileId);
+            if (!current) throw 'WORKSPACE_PROFILE_NOT_FOUND: synthetic-profile-private';
+            return { profile: structuredClone(current), files: structuredClone(state.profileCheckFiles ?? current.files.map((path, index) => ({ path, bytes: index + 1, sha256: String(index + 1).repeat(64) }))) };
+          }
           if (command === "conversation_workspace_command_profile_duplicate") {
             state.profileDuplicateArgs ??= []; state.profileDuplicateArgs.push(structuredClone(args.input));
             const current = (state.scriptProfiles ?? []).find(profile => profile.id === args.input.profileId);
@@ -871,6 +877,7 @@ test("固定脚本配置按消息选择，未知发送保留选择并可删除",
     window.fixture.workspace = { id: 'workspace-one', name: '示例项目' };
     window.fixture.directoryGrants = { 1: { id: 'grant-1', workspaceId: 'workspace-one', name: '示例项目' } };
     window.fixture.scriptProfiles = [{ id: 'profile-fixed-1', name: '生成报告', entry: 'scripts/report.mjs', args: ['a b'], format: 'module', files: ['scripts/report.mjs', 'data.json'], fileCount: 2 }];
+    window.fixture.profileCheckFiles = [{ path: 'scripts/report.mjs', bytes: 42, sha256: 'e'.repeat(64) }, { path: 'data.json', bytes: 18, sha256: 'f'.repeat(64) }];
     Object.assign(window.fixture.statuses[1] ??= {}, { projectCommandsAvailable: true });
     window.fixture.failSubmitOnce = true;
   });
@@ -885,6 +892,11 @@ test("固定脚本配置按消息选择，未知发送保留选择并可删除",
   const detailText = await details.innerText();
   assert.match(detailText, /scripts\/report\.mjs/); assert.match(detailText, /\["a b"\]/); assert.match(detailText, /data\.json/);
   assert.match(detailText, /配置不保存源码快照或哈希/); assert.match(detailText, /查看配置不会执行脚本/);
+  await details.getByRole('button', { name: '检查当前文件', exact: true }).click();
+  await details.getByLabel('固定配置当前文件', { exact: true }).waitFor();
+  const checkText = await details.getByLabel('固定配置当前文件', { exact: true }).innerText();
+  assert.match(checkText, /scripts\/report\.mjs · 42 B · e{64}/); assert.match(checkText, /data\.json · 18 B · f{64}/);
+  assert.deepEqual(await page.evaluate(() => window.fixture.profileCheckArgs), [{ conversationId: 1, profileId: 'profile-fixed-1' }]);
   await page.setViewportSize({ width: 390, height: 844 });
   const detailsBox = await details.boundingBox(); assert.ok(detailsBox.x >= 0 && detailsBox.x + detailsBox.width <= 390 && detailsBox.y >= 0 && detailsBox.y + detailsBox.height <= 844);
   await page.setViewportSize({ width: 1280, height: 850 });
