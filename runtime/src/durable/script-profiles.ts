@@ -96,6 +96,31 @@ export async function duplicateScriptProfile(harness: Harness, workspaceKey: str
   }, BACKGROUND_CONTEXT);
 }
 
+export type ImportedScriptProfile = { name: string; files: string[]; entry: string; args: string[]; format: "module" | "commonjs" };
+
+export async function importScriptProfiles(harness: Harness, workspaceKey: string, input: ImportedScriptProfile[], signal: AbortSignal): Promise<ScriptProfileSnapshot[]> {
+  return harness.commit(async tx => {
+    signal.throwIfAborted();
+    const document = await tx.doc(Profiles);
+    const existing = await readScriptProfiles(tx, workspaceKey);
+    if (existing.length + input.length > 8) throw new RuntimeApplicationError("WORKSPACE_PROFILE_LIMIT", "This directory would have more than eight fixed script profiles.");
+    const names = new Set(existing.map(profile => profile.name.toLocaleLowerCase()));
+    for (const item of input) {
+      const key = item.name.toLocaleLowerCase();
+      if (names.has(key)) throw new RuntimeApplicationError("WORKSPACE_PROFILE_EXISTS", "A fixed script profile with this name already exists.");
+      names.add(key);
+    }
+    const imported = input.map(item => {
+      const run = runSelection.parse({ files: item.files, entry: item.entry, args: item.args, format: item.format });
+      const profile: ScriptProfileSnapshot = { id: randomUUID(), name: ProfileName.parse(item.name), workspaceKey,
+        files: run.files, entry: run.entry, args: run.args, format: run.format };
+      document.items[profile.id] = profile;
+      return profile;
+    });
+    return imported;
+  }, BACKGROUND_CONTEXT);
+}
+
 export async function deleteScriptProfile(harness: Harness, workspaceKey: string, id: string, signal: AbortSignal): Promise<{ deleted: true }> {
   return harness.commit(async tx => {
     signal.throwIfAborted();

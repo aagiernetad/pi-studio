@@ -726,6 +726,19 @@ test("fixed script profiles persist per directory and every selected run still n
     name: "新名称" }); assert.ok(!removedRename.success && removedRename.error.code === "WORKSPACE_PROFILE_NOT_FOUND");
   const removedCheck = await f.request("conversation.workspace.command.profile.check", { conversationId: f.conversation.id, profileId: savedProfile.id });
   assert.ok(!removedCheck.success && removedCheck.error.code === "WORKSPACE_PROFILE_NOT_FOUND");
+  const importInput = { name: "导入配置", files: ["report.mjs"], entry: "report.mjs", args: ["v1"], format: "module" };
+  const imported = await f.request("conversation.workspace.command.profile.import", { conversationId: f.conversation.id, profiles: [importInput] }); assert.ok(imported.success);
+  const importedProfile = (imported.result as { profiles: { id: string; name: string; entry: string; args: string[]; format: string; files: string[]; fileCount: number }[] }).profiles[0]!;
+  assert.notEqual(importedProfile.id, savedProfile.id);
+  assert.deepEqual({ name: importedProfile.name, entry: importedProfile.entry, args: importedProfile.args, format: importedProfile.format, files: importedProfile.files, fileCount: importedProfile.fileCount },
+    { name: "导入配置", entry: "report.mjs", args: ["v1"], format: "module", files: ["report.mjs"], fileCount: 1 });
+  const duplicateImport = await f.request("conversation.workspace.command.profile.import", { conversationId: f.conversation.id,
+    profiles: [{ ...importInput, name: "导入配置" }] }); assert.ok(!duplicateImport.success && duplicateImport.error.code === "WORKSPACE_PROFILE_EXISTS");
+  const invalidImport = await f.request("conversation.workspace.command.profile.import", { conversationId: f.conversation.id,
+    profiles: [{ ...importInput, name: "额外字段", id: savedProfile.id }] }); assert.ok(!invalidImport.success && invalidImport.error.code === "WORKSPACE_PROFILE_IMPORT_INVALID");
+  status = await f.request("conversation.chat.status", { conversationId: f.conversation.id }); assert.ok(status.success);
+  assert.deepEqual(((status.result as { scriptProfiles: { id: string; name: string }[] }).scriptProfiles).map(profile => ({ id: profile.id, name: profile.name })),
+    [{ id: importedProfile.id, name: "导入配置" }]);
 });
 
 test("replacing a fixed script profile creates a new id and invalidates the old selection", { timeout: 30_000 }, async context => {

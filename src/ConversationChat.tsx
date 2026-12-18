@@ -76,10 +76,11 @@ function message(cause: unknown): string {
     WORKSPACE_PROFILE_NOT_FOUND: "固定脚本配置已删除或不属于当前目录，请重新选择。",
     WORKSPACE_PROFILE_EXISTS: "该目录已有同名固定脚本配置，请换一个名称。",
     WORKSPACE_PROFILE_LIMIT: "每个目录最多保存 8 个固定脚本配置，请先删除不用的配置。",
+    WORKSPACE_PROFILE_IMPORT_INVALID: "导入内容包含无效配置或额外字段，请只导入导出的名称、入口、文件清单、参数与格式。",
   };
   return (code && messages[code]) || "提交结果尚未确认，可重试同一请求，不会重复发送。";
 }
-const rejected = (cause: unknown) => typeof cause === "string" && /^(INVALID_PARAMS|MODEL_NOT_FOUND|PROVIDER_NOT_CONFIGURED|CHAT_UNSUPPORTED|THINKING_LEVEL_UNSUPPORTED|CONVERSATION_BUSY|CONVERSATION_NOT_FOUND|REQUEST_ID_CONFLICT|CHAT_NOT_RESUMABLE|CONTEXT_EMPTY|CREDENTIAL_STORE_UNAVAILABLE|WORKSPACE_NOT_AUTHORIZED|WORKSPACE_CONTEXT_TOO_LARGE|WORKSPACE_FILE_TOO_LARGE|WORKSPACE_FILE_UNSUPPORTED|WORKSPACE_FILE_CHANGED|WORKSPACE_PATH_DENIED|WORKSPACE_CHANGED|WORKSPACE_READ_FAILED|CHECK_UNAVAILABLE|WORKSPACE_PROFILE_NOT_FOUND|WORKSPACE_PROFILE_EXISTS|WORKSPACE_PROFILE_LIMIT):/.test(cause);
+const rejected = (cause: unknown) => typeof cause === "string" && /^(INVALID_PARAMS|MODEL_NOT_FOUND|PROVIDER_NOT_CONFIGURED|CHAT_UNSUPPORTED|THINKING_LEVEL_UNSUPPORTED|CONVERSATION_BUSY|CONVERSATION_NOT_FOUND|REQUEST_ID_CONFLICT|CHAT_NOT_RESUMABLE|CONTEXT_EMPTY|CREDENTIAL_STORE_UNAVAILABLE|WORKSPACE_NOT_AUTHORIZED|WORKSPACE_CONTEXT_TOO_LARGE|WORKSPACE_FILE_TOO_LARGE|WORKSPACE_FILE_UNSUPPORTED|WORKSPACE_FILE_CHANGED|WORKSPACE_PATH_DENIED|WORKSPACE_CHANGED|WORKSPACE_READ_FAILED|CHECK_UNAVAILABLE|WORKSPACE_PROFILE_NOT_FOUND|WORKSPACE_PROFILE_EXISTS|WORKSPACE_PROFILE_LIMIT|WORKSPACE_PROFILE_IMPORT_INVALID):/.test(cause);
 
 export default function ConversationChat({ conversationId, onEntriesChanged, catalogRevision = 0, draft, onDraftUpdate }: {
   conversationId: number; onEntriesChanged: () => void; catalogRevision?: number;
@@ -104,6 +105,9 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
   const [scriptProfileDetails, setScriptProfileDetails] = useState(false);
   const [scriptProfileCheck, setScriptProfileCheck] = useState<ScriptProfileCheck | null>(null);
   const [scriptProfileCheckError, setScriptProfileCheckError] = useState("");
+  const [profileTransfer, setProfileTransfer] = useState(false);
+  const [profileImportText, setProfileImportText] = useState("");
+  const [profileImportError, setProfileImportError] = useState("");
   const [skillGrantId, setSkillGrantId] = useState<string | null>(draft?.input?.skillGrantId ?? null);
   const [toolRounds, setToolRounds] = useState(draft?.input?.toolRounds ?? 3);
   const [modelsLoading, setModelsLoading] = useState(true);
@@ -267,6 +271,31 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
       }
     } catch (cause: unknown) {
       if (mounted.current) setError(message(cause));
+    } finally {
+      working.current = false;
+      if (mounted.current) setAction(null);
+    }
+  }
+
+  async function importScriptProfiles() {
+    if (working.current || !status?.workspaceGrant) return;
+    let parsed: unknown;
+    try { parsed = JSON.parse(profileImportText); }
+    catch { setProfileImportError("导入内容不是有效的 JSON。"); return; }
+    if (!Array.isArray(parsed) || !parsed.length) { setProfileImportError("导入内容须为非空配置数组。"); return; }
+    working.current = true;
+    setAction("workspace");
+    setProfileImportError("");
+    try {
+      const result = await invoke<{ profiles: ScriptProfileSummary[] }>("conversation_workspace_command_profile_import", { input: { conversationId, profiles: parsed } });
+      if (mounted.current) {
+        setStatus(previous => previous ? { ...previous, scriptProfiles: [...(previous.scriptProfiles ?? []), ...result.profiles] } : previous);
+        setScriptProfileId(result.profiles[0]?.id ?? null);
+        setProfileImportText("");
+        setProfileTransfer(false);
+      }
+    } catch (cause: unknown) {
+      if (mounted.current) setProfileImportError(message(cause));
     } finally {
       working.current = false;
       if (mounted.current) setAction(null);
@@ -496,6 +525,7 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
           </select>
         </label>}
         {commandGrantId && commandGrantId === status?.workspaceGrant?.id && selectedScriptProfile && <button type="button" disabled={disabled} onClick={() => setScriptProfileDetails(true)}>查看配置</button>}
+        {commandGrantId && commandGrantId === status?.workspaceGrant?.id && <button type="button" disabled={disabled} onClick={() => { setProfileImportError(""); setProfileTransfer(true); }}>导入/导出</button>}
         {commandGrantId && commandGrantId === status?.workspaceGrant?.id && scriptProfileId && <label className="tool-rounds" title="只修改固定配置名称；入口、文件清单、参数与格式保持不可变，重命名后旧消息中的配置选择不再可用于执行。">
           重命名
           <input className="script-profile-rename" aria-label="重命名固定配置" maxLength={40} value={scriptProfileRename} disabled={disabled} onChange={event => setScriptProfileRename(event.target.value)} />
@@ -552,6 +582,24 @@ export default function ConversationChat({ conversationId, onEntriesChanged, cat
             <pre className="transcript-content">{scriptProfileCheck.files.map(file => `${file.path} · ${file.bytes} B · ${file.sha256}`).join("\n")}</pre>
           </div>}
           {scriptProfileCheckError && <p className="error" role="alert">{scriptProfileCheckError}</p>}
+        </section>
+      </div>}
+      {profileTransfer && status?.workspaceGrant && <div className="modal-backdrop" role="presentation">
+        <section className="script-profile-details" role="dialog" aria-modal="true" aria-label="导入或导出固定配置">
+          <header><strong>导入 / 导出固定配置</strong><button type="button" aria-label="关闭导入导出" onClick={() => setProfileTransfer(false)}>×</button></header>
+          <p>导出仅包含本目录配置的名称、入口、文件清单、参数与格式，不包含 id、源码、哈希、审批或运行记录。</p>
+          <label>导出配置 JSON
+            <textarea aria-label="导出配置 JSON" readOnly rows={7} value={JSON.stringify((status.scriptProfiles ?? []).map(({ name, entry, files, args, format }) => ({ name, entry, files, args, format })), null, 2)} />
+          </label>
+          <label>导入配置 JSON
+            <textarea aria-label="导入配置 JSON" rows={7} value={profileImportText} disabled={action !== null} onChange={event => setProfileImportText(event.target.value)} />
+          </label>
+          <p className="muted">导入会校验名称、入口、文件清单、参数与格式，并拒绝额外字段；导入不会读取源码、覆盖同名配置或批准任何执行，每个目录仍最多 8 个配置。</p>
+          {profileImportError && <p className="error" role="alert">{profileImportError}</p>}
+          <div className="provider-actions">
+            <button type="button" disabled={action !== null || !profileImportText.trim()} onClick={() => void importScriptProfiles()}>{action === "workspace" ? "正在导入..." : "导入配置"}</button>
+            <button type="button" className="primary" onClick={() => setProfileTransfer(false)}>关闭</button>
+          </div>
         </section>
       </div>}
       {confirmReset && <div className="result" role="group" aria-label="确认开始新上下文">

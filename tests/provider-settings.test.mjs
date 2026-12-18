@@ -222,6 +222,13 @@ async function fixture(run, withChat = false) {
             state.scriptProfiles.push(profile);
             return { profile: structuredClone(profile) };
           }
+          if (command === "conversation_workspace_command_profile_import") {
+            state.profileImportArgs ??= []; state.profileImportArgs.push(structuredClone(args.input));
+            const imported = args.input.profiles.map((item, index) => ({ id: 'profile-import-' + (index + 1), name: item.name, entry: item.entry,
+              args: [...(item.args ?? [])], format: item.format ?? 'module', files: [...item.files], fileCount: item.files.length }));
+            state.scriptProfiles = [...(state.scriptProfiles ?? []), ...imported];
+            return { profiles: structuredClone(imported) };
+          }
           if (command === "conversation_workspace_command_profile_delete") {
             state.profileDeleteArgs ??= []; state.profileDeleteArgs.push(structuredClone(args.input));
             state.scriptProfiles = (state.scriptProfiles ?? []).filter(profile => profile.id !== args.input.profileId);
@@ -927,6 +934,16 @@ test("固定脚本配置按消息选择，未知发送保留选择并可删除",
   assert.equal(await select.inputValue(), 'profile-copy-1');
   assert.deepEqual(await page.evaluate(() => window.fixture.scriptProfiles.map(profile => ({ id: profile.id, name: profile.name, files: profile.files }))),
     [{ id: 'profile-fixed-1', name: '日报生成', files: ['scripts/report.mjs', 'data.json'] }, { id: 'profile-copy-1', name: '报告副本', files: ['scripts/report.mjs', 'data.json'] }]);
+  await chat.getByRole('button', { name: '导入/导出', exact: true }).click();
+  const transfer = page.getByRole('dialog', { name: '导入或导出固定配置', exact: true });
+  const exported = JSON.parse(await transfer.getByLabel('导出配置 JSON', { exact: true }).inputValue());
+  assert.deepEqual(exported, [
+    { name: '日报生成', entry: 'scripts/report.mjs', files: ['scripts/report.mjs', 'data.json'], args: ['a b'], format: 'module' },
+    { name: '报告副本', entry: 'scripts/report.mjs', files: ['scripts/report.mjs', 'data.json'], args: ['a b'], format: 'module' },
+  ]);
+  assert.equal(JSON.stringify(exported).includes('profile-'), false);
+  await transfer.getByRole('button', { name: '关闭导入导出', exact: true }).click();
+  await transfer.waitFor({ state: 'detached' });
   await select.selectOption('profile-fixed-1');
   await chat.getByRole('button', { name: '删除配置', exact: true }).click();
   await page.waitForFunction(() => window.fixture.profileDeleteArgs?.length === 1);
@@ -939,6 +956,15 @@ test("固定脚本配置按消息选择，未知发送保留选择并可删除",
   assert.deepEqual(await page.evaluate(() => window.fixture.profileDeleteArgs[1]), { conversationId: 1, profileId: 'profile-copy-1' });
   await page.waitForFunction(() => [...document.querySelectorAll('select')].find(item => item.getAttribute('aria-label') === '固定脚本配置')?.value === '');
   assert.match(await select.locator('option').first().innerText(), /无已保存配置/);
+  await chat.getByRole('button', { name: '导入/导出', exact: true }).click();
+  const importDialog = page.getByRole('dialog', { name: '导入或导出固定配置', exact: true });
+  const importProfiles = [{ name: '导入配置', entry: 'scripts/report.mjs', files: ['scripts/report.mjs', 'data.json'], args: ['v1'], format: 'module' }];
+  await importDialog.getByLabel('导入配置 JSON', { exact: true }).fill(JSON.stringify(importProfiles));
+  await importDialog.getByRole('button', { name: '导入配置', exact: true }).click();
+  await page.waitForFunction(() => window.fixture.profileImportArgs?.length === 1);
+  assert.deepEqual(await page.evaluate(() => window.fixture.profileImportArgs[0]), { conversationId: 1, profiles: importProfiles });
+  await page.waitForFunction(() => [...document.querySelectorAll('option')].some(item => item.textContent === '导入配置 · scripts/report.mjs'));
+  assert.equal(await select.inputValue(), 'profile-import-1');
 }, true));
 
 test("分析助手默认关闭，未知提交保留开关，独立结果与用量保持纯文本", async () => fixture(async page => {

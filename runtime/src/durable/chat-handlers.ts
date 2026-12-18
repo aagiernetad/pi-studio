@@ -8,12 +8,12 @@ import { RuntimeHandlerRegistry } from "../handlers/registry.js";
 import { supportsConnectionTest } from "../handlers/provider-test.js";
 import { getUserConversation, requireUserConversations } from "./conversations.js";
 import type { DurableHost } from "./host.js";
-import { canCheckSource, checkSource, sourceCheckOptions, testWorkspace } from "./source-check.js";
+import { canCheckSource, checkSource, runSelection, sourceCheckOptions, testWorkspace } from "./source-check.js";
 import { admitCompaction, clearCompactionNotice, priorCompaction, requireIdle } from "./compaction.js";
 import { PlanDoc, clearPlan, planExtension } from "./plan.js";
 import { captureWorkspaceFiles, workspaceFileSelection } from "../handlers/workspace.js";
 import { readChatState, resumableReasons } from "./chat-state.js";
-import { deleteScriptProfile, duplicateScriptProfile, publicScriptProfile, readScriptProfile, readScriptProfiles, renameScriptProfile, saveScriptProfile } from "./script-profiles.js";
+import { deleteScriptProfile, duplicateScriptProfile, importScriptProfiles, publicScriptProfile, readScriptProfile, readScriptProfiles, renameScriptProfile, saveScriptProfile } from "./script-profiles.js";
 
 const ConversationParams = z.object({ conversationId: z.number().int().positive() }).strict();
 const SubmitParams = ConversationParams.extend({
@@ -53,6 +53,10 @@ const CommandParams = ConversationParams.extend({ commandId: z.uuid() });
 const ProfileParams = ConversationParams.extend({ profileId: z.uuid() });
 const RenameProfileParams = ProfileParams.extend({ name: z.string().trim().min(1).max(40).regex(/^[^\x00-\x1f\x7f]+$/) }).strict();
 const DuplicateProfileParams = RenameProfileParams;
+const ImportedProfile = z.object({ name: z.string().trim().min(1).max(40).regex(/^[^\x00-\x1f\x7f]+$/),
+  files: runSelection.shape.files, entry: runSelection.shape.entry, args: runSelection.shape.args, format: runSelection.shape.format }).strict();
+const ImportProfileParams = ConversationParams.extend({ profiles: z.array(z.unknown()).min(1).max(8) }).strict()
+  .refine(input => Buffer.byteLength(JSON.stringify(input.profiles), "utf8") <= 64 * 1024, { message: "Imported profiles must be at most 64 KiB." });
 const DecideCommandParams = CommandParams.extend({
   approved: z.boolean(),
   saveProfileName: z.string().trim().min(1).max(40).regex(/^[^\x00-\x1f\x7f]+$/).optional(),
@@ -166,6 +170,22 @@ export function registerChatHandlers(registry: RuntimeHandlerRegistry, host: Dur
     const result = host.workspace.decideRunApproval(conversation.id, input.commandId, input.approved, context.signal);
     context.emit("conversation.workspace.changed", { conversationId: conversation.id });
     return { ...result, ...(saved ? { profile: publicScriptProfile(saved.profile), ...(saved.replacedProfileId ? { replacedProfileId: saved.replacedProfileId } : {}) } : {}) };
+  });
+  registry.register("conversation.workspace.command.profile.import", async (request, context) => {
+    const input = params(ImportProfileParams, request.params);
+    const conversation = await visible(input.conversationId);
+    const workspaceKey = host.workspace.profileKey();
+    if (!workspaceKey) throw new RuntimeApplicationError("WORKSPACE_CHANGED", "Workspace selection changed.");
+    const profiles = input.profiles.map(value => {
+      const item = ImportedProfile.safeParse(value);
+      if (!item.success) throw new RuntimeApplicationError("WORKSPACE_PROFILE_IMPORT_INVALID", "Imported fixed script profile is invalid.");
+      const run = runSelection.safeParse({ files: item.data.files, entry: item.data.entry, args: item.data.args, format: item.data.format });
+      if (!run.success) throw new RuntimeApplicationError("WORKSPACE_PROFILE_IMPORT_INVALID", "Imported fixed script profile is invalid.");
+      return { name: item.data.name, files: run.data.files, entry: run.data.entry, args: run.data.args, format: run.data.format };
+    });
+    const imported = await importScriptProfiles(host.harness, workspaceKey, profiles, context.signal);
+    context.emit("conversation.workspace.changed", { conversationId: conversation.id });
+    return { profiles: imported.map(publicScriptProfile) };
   });
   registry.register("conversation.workspace.command.profile.delete", async (request, context) => {
     const input = params(ProfileParams, request.params);
